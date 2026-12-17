@@ -7,7 +7,7 @@
   <a href="https://fastapi.tiangolo.com/"><img src="https://img.shields.io/badge/Framework-FastAPI-009688?style=flat-square&logo=fastapi" alt="FastAPI"></a>
   <a href="https://vuejs.org/"><img src="https://img.shields.io/badge/Frontend-Vue%203%20%2B%20Vite-4FC08D?style=flat-square&logo=vuedotjs" alt="Vue 3"></a>
   <a href="https://docs.astral.sh/uv/"><img src="https://img.shields.io/badge/Python-3.11%2B%20%7C%20uv-261230?style=flat-square&logo=python" alt="Python uv"></a>
-  <a href="./LICENSE"><img src="https://img.shields.io/badge/License-MIT-green?style=flat-square" alt="License"></a>
+  <img src="https://img.shields.io/badge/License-MIT-green?style=flat-square" alt="License">
 </p>
 
 <p align="center">
@@ -194,13 +194,13 @@ This service does not store your Google account password. It uses standard web s
 
 ## Third-Party Client Setup Guide (NextChat / Cherry Studio / One API)
 
-> [!WARNING]
-> **Strictly Gemini Protocol Required**!
-> This project is a dedicated reverse proxy strictly adhering to the Google Gemini API specification. It **does NOT provide OpenAI-compatible routes** (such as `/v1/chat/completions`). In all third-party clients, you MUST select **Google Gemini** (or **Gemini**) as the model provider type.
+> [!NOTE]
+> **Gemini & OpenAI Protocols Supported**
+> This project provides native Google Gemini API endpoints (`/v1beta/...`) as well as OpenAI-compatible routes (`/v1/chat/completions`, `/v1/models`). Choose **Google Gemini** for full native features, or **OpenAI** when connecting OpenAI-only clients.
 
 | Setting | Value | Description |
 |---|---|---|
-| **Provider / Model Type** | **Google Gemini** | Do NOT select OpenAI or custom OpenAI formats |
+| **Provider / Model Type** | **Google Gemini** or **OpenAI** | Native `/v1beta` or `/v1/chat/completions` |
 | **API Base URL** | `http://localhost:8080` | If the client mandates a version prefix, enter `http://localhost:8080/v1beta` |
 | **API Key** | Any string (e.g. `aistudio-api`) | If `api_keys` is not set in `config.yaml`, any non-empty string works; otherwise enter your configured key |
 | **Supported Models** | `gemini-3.7-flash`<br/>`gemini-3.8-flash`<br/>`gemini-4-argon`<br/>`gemini-3.1-flash-image` | Supports all active models discovered dynamically from Google AI Studio |
@@ -423,4 +423,4 @@ During reverse engineering, attestation protocol analysis, and gateway implement
 
 ## License
 
-This project is licensed under the [MIT License](./LICENSE).
+This project is licensed under the MIT License.

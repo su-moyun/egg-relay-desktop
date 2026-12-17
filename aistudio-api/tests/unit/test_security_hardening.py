@@ -414,3 +414,17 @@ async def test_import_bundle_rejects_path_outside_data_dir_even_with_auth(
     with pytest.raises(HTTPException) as exc_inner:
         await import_bundle(req_inside, account_service=None)  # type: ignore[arg-type]
     assert exc_inner.value.status_code == 400
+
+
+def test_main_cli_defaults_to_loopback_host(monkeypatch):
+    from aistudio_api import main as cli_main
+
+    monkeypatch.delenv("AISTUDIO_HOST", raising=False)
+    parser = cli_main.build_parser()
+    args = parser.parse_args(["server"])
+    assert args.host == "127.0.0.1"
+
+    monkeypatch.setenv("AISTUDIO_HOST", "0.0.0.0")
+    args_env = cli_main.build_parser().parse_args(["server"])
+    assert args_env.host == "0.0.0.0"
+

@@ -1015,7 +1015,7 @@ async def logging_and_dump_middleware(request, call_next):
                         ):
                             logger.warning(
                                 "工具包裹请求耗时 %.0f 秒，已接近上游 125 秒空闲断连阈值；"
-                                "长正文建议改用「续写-%s」",
+                                "长正文建议改用「流式扛截断-%s」或直连模式",
                                 _stream_secs,
                                 (req_model or "")[4:],
                             )

@@ -220,3 +220,134 @@ async def test_relay_info_endpoint(monkeypatch):
         assert data["default_port"] == 3001
         assert isinstance(data["local_online"], bool)
 
+
+def test_error_code_counts_by_model_filters_cycle_and_ok(monkeypatch):
+    import time
+
+    from aistudio_api.application import request_log
+
+    monkeypatch.setattr(request_log, "persist_enabled", lambda: False)
+    with request_log._lock:
+        saved_entries = list(request_log._entries)
+        saved_seq = request_log._seq
+        request_log._entries.clear()
+        request_log._seq = 0
+    try:
+        current_cycle = request_log.cycle_key_for_ts()
+        request_log.record(
+            method="POST",
+            path="/v1/chat/completions",
+            model="gemini-4-neon",
+            status=429,
+            duration_ms=10.0,
+            error="rate limit",
+        )
+        request_log.record(
+            method="POST",
+            path="/v1/chat/completions",
+            model="抗截断-gemini-4-neon",
+            status=502,
+            duration_ms=12.0,
+            error="bad gateway",
+        )
+        # 成功请求不应计入错误统计
+        request_log.record(
+            method="POST",
+            path="/v1/chat/completions",
+            model="gemini-4-neon",
+            status=200,
+            duration_ms=5.0,
+            content_chars=42,
+            has_output=True,
+        )
+        # 其他配额周期的记录不应计入当前周期
+        eid_old = request_log.record(
+            method="POST",
+            path="/v1/chat/completions",
+            model="gemini-4-neon",
+            status=503,
+            duration_ms=8.0,
+            error="old cycle",
+        )
+        request_log.update(eid_old, ts=time.time() - 3 * 86400)
+
+        counts = request_log.error_code_counts_by_model(current_cycle)
+        assert counts == {
+            "gemini-4-neon": {"429": 1},
+            "抗截断-gemini-4-neon": {"502": 1},
+        }
+    finally:
+        with request_log._lock:
+            request_log._entries.clear()
+            request_log._entries.extend(saved_entries)
+            request_log._seq = saved_seq
+
+
+@pytest.mark.asyncio
+async def test_stats_quotas_aggregates_error_codes_across_prefixes(monkeypatch):
+    from aistudio_api.api.state import runtime_state
+    from aistudio_api.application import model_filter, moon_upstream, request_log
+    from aistudio_api.config import settings
+    from aistudio_api.infrastructure.gateway.model_discovery import model_discovery
+
+    monkeypatch.setattr(runtime_state, "account_service", None)
+    monkeypatch.setattr(runtime_state, "rotator", None)
+    monkeypatch.setattr(runtime_state, "client", None)
+    monkeypatch.setattr(settings, "web_password", None)
+    monkeypatch.setattr(request_log, "persist_enabled", lambda: False)
+    monkeypatch.setattr(model_filter, "is_allowed", lambda _m: True)
+    monkeypatch.setattr(
+        moon_upstream,
+        "load_upstreams",
+        lambda: [{"id": "u1", "prefix": "up-", "enabled": True}],
+    )
+
+    async def _fake_get_models(session=None):
+        return [{"id": "gemini-4-neon"}]
+
+    monkeypatch.setattr(model_discovery, "get_models", _fake_get_models)
+
+    with request_log._lock:
+        saved_entries = list(request_log._entries)
+        saved_seq = request_log._seq
+        request_log._entries.clear()
+        request_log._seq = 0
+    try:
+        for raw_m, code in (
+            ("抗截断-gemini-4-neon", 429),
+            ("流式扛截断-gemini-4-neon-缓存", 429),
+            ("up-gemini-4-neon", 502),
+            ("up-抗截断-gemini-4-neon", 500),
+        ):
+            request_log.record(
+                method="POST",
+                path="/v1/chat/completions",
+                model=raw_m,
+                status=code,
+                duration_ms=10.0,
+                error=f"err {code}",
+            )
+        request_log.record(
+            method="POST",
+            path="/v1/chat/completions",
+            model="gemini-4-neon",
+            status=200,
+            duration_ms=5.0,
+            content_chars=16,
+            has_output=True,
+        )
+
+        async with _client() as client:
+            resp = await client.get("/stats/quotas")
+        assert resp.status_code == 200
+        rows = {row["model"]: row for row in resp.json()["models"]}
+        assert "gemini-4-neon" in rows
+        assert rows["gemini-4-neon"]["error_calls"] == 4
+        assert rows["gemini-4-neon"]["error_codes"] == {"429": 2, "502": 1, "500": 1}
+    finally:
+        with request_log._lock:
+            request_log._entries.clear()
+            request_log._entries.extend(saved_entries)
+            request_log._seq = saved_seq
+
+

@@ -16,8 +16,8 @@ def build_parser() -> argparse.ArgumentParser:
     server_parser.add_argument("--port", type=int, default=settings.port)
     server_parser.add_argument(
         "--host",
-        default=os.getenv("AISTUDIO_HOST", "0.0.0.0"),
-        help="Bind address; AISTUDIO_HOST=127.0.0.1 keeps it local-only",
+        default=os.getenv("AISTUDIO_HOST", "127.0.0.1"),
+        help="Bind address (default 127.0.0.1 local-only; override with AISTUDIO_HOST)",
     )
     return parser
 
@@ -35,7 +35,7 @@ def main():
     host = getattr(args, "host", None)
 
     port_val = port if port is not None else settings.port
-    host_val = host if host is not None else os.getenv("AISTUDIO_HOST", "0.0.0.0")
+    host_val = host if host is not None else os.getenv("AISTUDIO_HOST", "127.0.0.1")
     sys.argv = [
         "aistudio-api-server",
         "--port",

@@ -17,7 +17,7 @@
 | 功能 | 说明 |
 |---|---|
 | OpenAI 兼容层 | `/v1/chat/completions`、`/v1/models`，SillyTavern 等客户端可直接用 |
-| 抗截断 | 三种模式：工具包裹 / 断点续写 / 直连，用模型名前缀选择 |
+| 抗截断 | 支持 `流式扛截断-`（分段工具）/ `抗截断-`（工具包裹）/ 直连，用模型名前缀选择 |
 | 多账号轮换 | **每个模型一个独立号池指针**，A 模型用 1 号后只影响 A |
 | 请求监控页 | Vue 页面，5 个可折叠分区，历史落盘 |
 | 响应缓存 | 每模型保留最新正文，可武装成"下次直接返回" |
@@ -133,9 +133,9 @@ POST /api/accounts/cdp-import       # 一键抓取并导入
 ```
 Base URL: http://127.0.0.1:8080
 API Key:  <AISTUDIO_WEB_PASSWORD>
-模型名:    抗截断-gemini-4-argon   （工具包裹）
-          续写-gemini-4-argon     （断点续写）
-          gemini-4-argon          （直连）
+模型名:    流式扛截断-gemini-4-argon （流式分段工具，推荐长正文）
+          抗截断-gemini-4-argon     （工具包裹）
+          gemini-4-argon            （直连）
 ```
 
 ---
@@ -369,7 +369,7 @@ H2 心跳       installed=true, interval=30s, pings_sent=14
 | `scripts/verify_rotation.py` | 轮换验证 |
 | `scripts/revive_accounts.py` | 清失效标记 |
 | `src/aistudio_api/application/model_alias.py` | 模型名前缀解析 |
-| `src/aistudio_api/application/anti_truncation.py` | 三种抗截断模式 |
+| `src/aistudio_api/application/reply_tool.py` | 流式分段工具包裹（`流式扛截断-`） |
 | `src/aistudio_api/application/transport_tool.py` | 工具包裹实现 |
 | `src/aistudio_api/application/account_rotator.py` | 多账号轮换 + 配额日 |
 | `src/aistudio_api/application/request_log.py` | 请求历史（落盘 + 错误提取） |

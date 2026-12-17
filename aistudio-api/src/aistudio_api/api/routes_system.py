@@ -249,14 +249,17 @@ async def stats_quotas(
     )
 
     def _error_model_key(raw_model: str) -> str:
-        try:
-            base = response_cache.normalize_model(raw_model)
-        except Exception:  # noqa: BLE001
-            base = raw_model
-        base = str(base or "").strip().removeprefix("models/").lower()
+        def _norm(val: str) -> str:
+            try:
+                normalized = response_cache.normalize_model(val)
+            except Exception:  # noqa: BLE001
+                normalized = val
+            return str(normalized or "").strip().removeprefix("models/").lower()
+
+        base = _norm(raw_model)
         for prefix in upstream_prefixes:
             if base.startswith(prefix):
-                return base[len(prefix) :]
+                return _norm(base[len(prefix) :])
         return base
 
     error_code_counts: dict[str, dict[str, int]] = {}

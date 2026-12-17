@@ -1,14 +1,12 @@
 """模型别名：用前缀选择「抗截断方案」。
 
-约定（2026-11-21 更新，新增续写前缀）：
+约定：
 
     抗截断-gemini-4-argon   → 工具包裹（transport_tool）
                               正文塞进 functionCall.args 一次性交付。
                               ⚠ 生成超过 ~125 秒会踩上游空闲断连，适合短正文。
 
-    续写-gemini-4-argon     → 断点续写（continuation）
-                              普通流式返回，逐字到达，连接不会空闲。
-                              适合长正文；代价是截断时多打一次上游。
+    流式扛截断-gemini-4-argon → 流式分段工具包裹（由 ``reply_tool.py`` 处理）
 
     gemini-4-argon          → 直连，不做任何抗截断处理
 
@@ -17,7 +15,6 @@
 
 支持的前缀（大小写不敏感）：
     抗截断-   antitrunc-   anti-truncation-      → transport_tool
-    续写-     continue-    continuation-         → continuation
 """
 
 from __future__ import annotations
@@ -42,12 +39,10 @@ def _strip_models_prefix(name: str) -> str:
 def split_model_alias(name: str) -> tuple[str, str | None]:
     """拆出 (真实模型名, 模式)。
 
-    模式取值：``"transport_tool"`` / ``"continuation"`` / ``None``（无前缀 = 直连）
+    模式取值：``"transport_tool"`` / ``None``（无前缀 = 直连）
 
     >>> split_model_alias("抗截断-gemini-4-argon")
     ('gemini-4-argon', 'transport_tool')
-    >>> split_model_alias("续写-gemini-4-argon")
-    ('gemini-4-argon', 'continuation')
     >>> split_model_alias("models/抗截断-gemini-4-argon")
     ('gemini-4-argon', 'transport_tool')
     >>> split_model_alias("gemini-4-argon")
@@ -79,8 +74,6 @@ def aliases_for(base_model: str) -> list[tuple[str, str | None]]:
     """列出某个真实模型对外暴露的别名：(显示名, 模式)。
 
     只暴露两个：``抗截断-`` 和裸名（直连）。
-    ``续写-`` 前缀仍然能被 ``split_model_alias`` 解析（老客户端不至于 404），
-    但**不再出现在模型列表里**。
     """
     clean = _strip_models_prefix((base_model or "").strip())
     return [

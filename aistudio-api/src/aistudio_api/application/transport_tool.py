@@ -4,14 +4,7 @@
 合成一个「只负责搬运文本」的函数 `transport_text`，用 `toolConfig.mode=ANY` 强制模型调用它，
 让正文写进 `functionCall.args.content`；网关再把这段参数还原成普通 text part 交给客户端。
 
-与本项目 `anti_truncation.py`（续写方案）的区别：
-
-| | 续写 continuation | 工具包裹 transport_tool |
-|---|---|---|
-| 原理 | 断了再要一段 | 换通道，正文走函数参数 |
-| 触发 | 只有 `finishReason=MAX_TOKENS` 才续 | 每次请求都包裹 |
-| 客户端看到 | 多轮拼接后的完整正文 | 一次性完整正文 |
-| 风险 | 每轮多一次请求 | 请求结构变形；客户端有工具时需跳过 |
+注：历史上的 `continuation`（`续写-`）方案已移除，长正文流式分段请使用 `reply_tool.py`（`流式扛截断-`）。
 
 实测（本机 AI Studio Wire 链路，gemini-3.5-flash-lite）：
 

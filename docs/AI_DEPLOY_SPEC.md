@@ -86,7 +86,7 @@
    ```
    > **避坑**：若不加 `--unattended`，Windows 无交互桌面会话时 `tailscaled` 会停在 `unexpected state: NoState`。
 
-2. **用户态端口转发（`ts-forward-8080.py`，无需管理员权限）**：
+2. **用户态端口转发（[keeper/ts_forward.py](../keeper/ts_forward.py)，无需管理员权限）**：
    监听 `<HOME_TS_IP>:8080` 并双向异步转发至 `127.0.0.1:8080`，使 `aistudio-api` 继续只绑定本地回环端口。
    ```python
    import asyncio, os

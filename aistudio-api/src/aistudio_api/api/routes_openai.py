@@ -476,8 +476,8 @@ async def list_models(
 ):
     """列出模型（只暴露 3.6 / 3.8 / 4 系列）。
 
-    ``/v1beta/models`` 已经为每个模型展开了三个变体
-    （``抗截断-<model>`` / ``续写-<model>`` / ``<model>``），
+    ``/v1beta/models`` 已经为每个模型展开了可用变体
+    （``抗截断-<model>`` / ``<model>``），
     这里只做字段映射 + 版本过滤，**不再二次加前缀**。
 
     过滤环境变量：``AISTUDIO_OPENAI_MODEL_VERSIONS``（默认 ``3.6,3.8,4``，设 ``all`` 放开）

@@ -8,6 +8,7 @@ services:
     volumes:
       - aistudio-api-data:/app/data
     environment:
+      - AISTUDIO_HOST=0.0.0.0
       - AISTUDIO_DATA_DIR=/app/data
       - AISTUDIO_ACCOUNTS_DIR=/app/data/accounts
       - AISTUDIO_STATS_FILE=/app/data/stats.json

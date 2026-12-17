@@ -82,8 +82,8 @@ async def list_models(
     discovered = await model_discovery.get_models(session=session)
     models = [_to_gemini_model(item) for item in discovered]
 
-    # 为每个模型展开三种别名：工具包裹 / 断点续写 / 直连。
-    # 三者指向同一份上游模型，只是抗截断策略不同。
+    # 为每个模型展开可用变体：工具包裹（抗截断-）/ 直连。
+    # 两者指向同一份上游模型，只是抗截断策略不同。
     from aistudio_api.application.model_alias import aliases_for
 
     expanded: list[GeminiModelResponse] = []
