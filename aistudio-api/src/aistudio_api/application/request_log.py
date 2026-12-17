@@ -433,6 +433,34 @@ def list_entries(
     return items[:limit]
 
 
+def error_code_counts_by_model(cycle: str | None = None) -> dict[str, dict[str, int]]:
+    """按原始 model 字段 × 错误码汇总指定配额周期内的失败请求数。
+
+    - 周期分界与 ``list_entries(cycle=...)`` 完全一致（默认按本地 16:00）。
+    - 只看 ``ok is False`` 的记录；错误码取 ``status``（流式错误已对齐为上游状态码）。
+    - 返回 ``{model_lower: {code: count}}``，model 未做别名归一化，由调用方处理。
+    """
+    reset_hour = cycle_reset_hour()
+    target = (cycle or "").strip() or cycle_key_for_ts(reset_hour=reset_hour)
+    counts: dict[str, dict[str, int]] = {}
+    with _lock:
+        items = [dict(e) for e in _entries]
+    for entry in items:
+        if _entry_cycle_key(entry, reset_hour=reset_hour) != target:
+            continue
+        if entry.get("ok", True):
+            continue
+        raw_model = str(entry.get("model") or "").strip().removeprefix("models/")
+        model_key = raw_model.lower() or "-"
+        try:
+            code = str(int(entry.get("status")))
+        except (TypeError, ValueError):
+            code = "unknown"
+        bucket = counts.setdefault(model_key, {})
+        bucket[code] = bucket.get(code, 0) + 1
+    return counts
+
+
 def get(entry_id: int) -> dict[str, Any] | None:
     with _lock:
         for entry in _entries:

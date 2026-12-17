@@ -10,6 +10,8 @@ interface ModelQuotaRow {
   total_calls: number
   used_calls: number
   remaining_calls: number
+  error_calls?: number
+  error_codes?: Record<string, number>
   has_token_limit: boolean
   total_tokens: number | null
   used_tokens: number
@@ -36,8 +38,9 @@ async function load() {
   error.value = ''
   try {
     data.value = await request<QuotasPayload>('/stats/quotas')
-  } catch (e: any) {
-    error.value = e?.response?.data?.detail || e?.message || '加载失败'
+  } catch (e: unknown) {
+    const err = e as { response?: { data?: { detail?: string } }; message?: string }
+    error.value = err?.response?.data?.detail || err?.message || '加载失败'
   } finally {
     loading.value = false
   }
@@ -71,6 +74,12 @@ function fmtCountdown(sec: number): string {
   const h = Math.floor(sec / 3600)
   const m = Math.floor((sec % 3600) / 60)
   return `${h} 小时 ${m} 分钟`
+}
+
+function errorCodeEntries(row: ModelQuotaRow): [string, number][] {
+  return Object.entries(row.error_codes || {}).sort(
+    (a, b) => b[1] - a[1] || Number(a[0]) - Number(b[0]),
+  )
 }
 
 function pct(rem: number | null, total: number | null): number {
@@ -180,6 +189,18 @@ function pct(rem: number | null, total: number | null): number {
                     class="h-full bg-brand-500 rounded-full transition-all"
                     :style="{ width: pct(row.remaining_calls, row.total_calls) + '%' }"
                   />
+                </div>
+                <div
+                  v-if="row.error_calls"
+                  class="mt-2 flex flex-wrap items-center gap-1 text-[11px] leading-none text-rose-600"
+                >
+                  <span class="font-medium">错误 {{ fmtNum(row.error_calls) }} 次</span>
+                  <span
+                    v-for="[code, cnt] in errorCodeEntries(row)"
+                    :key="code"
+                    class="inline-flex items-center px-1.5 py-0.5 rounded-md bg-rose-50 border border-rose-100 font-mono"
+                    :title="`错误码 ${code}：${cnt} 次`"
+                  >{{ code }}×{{ cnt }}</span>
                 </div>
               </td>
               <td class="py-3 px-3">

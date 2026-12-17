@@ -42,18 +42,11 @@ onMounted(() => {
 </script>
 
 <template>
-  <div class="space-y-6">
-    <!-- Top Title -->
-    <div>
-      <h2 class="text-xl font-bold text-gray-900 tracking-tight">
-        系统与模型规则配置
-      </h2>
-    </div>
-
-    <!-- Server Runtime Status Cards -->
+  <div class="space-y-5">
+    <!-- 运行状态概览 -->
     <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
-      <div class="bg-white border border-gray-200/80 rounded-2xl p-4 shadow-xs">
-        <div class="flex items-center gap-2 text-xs font-semibold text-gray-500 uppercase tracking-wider mb-2">
+      <div class="bg-white border border-gray-200/80 rounded-2xl px-4 py-3 shadow-xs">
+        <div class="flex items-center gap-2 text-xs font-semibold text-gray-500 uppercase tracking-wider mb-1.5">
           <Server class="w-4 h-4 text-blue-600" />
           <span>服务端口</span>
         </div>
@@ -68,8 +61,8 @@ onMounted(() => {
         </div>
       </div>
 
-      <div class="bg-white border border-gray-200/80 rounded-2xl p-4 shadow-xs">
-        <div class="flex items-center gap-2 text-xs font-semibold text-gray-500 uppercase tracking-wider mb-2">
+      <div class="bg-white border border-gray-200/80 rounded-2xl px-4 py-3 shadow-xs">
+        <div class="flex items-center gap-2 text-xs font-semibold text-gray-500 uppercase tracking-wider mb-1.5">
           <Cpu class="w-4 h-4 text-emerald-600" />
           <span>日志输出模式</span>
         </div>
@@ -81,8 +74,8 @@ onMounted(() => {
         </div>
       </div>
 
-      <div class="bg-white border border-gray-200/80 rounded-2xl p-4 shadow-xs">
-        <div class="flex items-center gap-2 text-xs font-semibold text-gray-500 uppercase tracking-wider mb-2">
+      <div class="bg-white border border-gray-200/80 rounded-2xl px-4 py-3 shadow-xs">
+        <div class="flex items-center gap-2 text-xs font-semibold text-gray-500 uppercase tracking-wider mb-1.5">
           <Globe class="w-4 h-4 text-amber-600" />
           <span>网络代理状态</span>
         </div>
@@ -103,8 +96,8 @@ onMounted(() => {
         </div>
       </div>
 
-      <div class="bg-white border border-gray-200/80 rounded-2xl p-4 shadow-xs">
-        <div class="flex items-center gap-2 text-xs font-semibold text-gray-500 uppercase tracking-wider mb-2">
+      <div class="bg-white border border-gray-200/80 rounded-2xl px-4 py-3 shadow-xs">
+        <div class="flex items-center gap-2 text-xs font-semibold text-gray-500 uppercase tracking-wider mb-1.5">
           <Lock class="w-4 h-4 text-rose-600" />
           <span>控制台鉴权状态</span>
         </div>
@@ -127,7 +120,8 @@ onMounted(() => {
         </div>
       </div>
     </div>
-    <!-- Restrained Auth Reminder if Auth is disabled -->
+
+    <!-- 控制台处于免密模式时的提醒 -->
     <div
       v-if="config && !config.auth_enabled"
       class="px-4 py-3 bg-amber-50/70 border border-amber-200/80 rounded-xl flex items-center justify-between gap-3 text-xs text-amber-900"
@@ -138,30 +132,27 @@ onMounted(() => {
       </div>
     </div>
 
-
-
-    <!-- 下游联网搜索开关 -->
-    <SearchCard />
-
-    <!-- OpenAI 模型白名单 -->
-    <!-- 思考强度 -->
-    <ThinkingCard />
-
-    <ModelFilterCard />
-
-    <!-- 账号 × 模型 权限 -->
-    <AccountAclCard />
-
-    <!-- Logging & Debug Config Card -->
-    <LogConfigCard
-      v-if="config"
-      :initial-config="config"
-      @saved="loadConfig"
-    />
-    <!-- API Key Management Card -->
+    <!-- 高频入口：客户端 API 密钥（置顶，便于随时创建 / 复制） -->
     <ApiKeyManagerCard />
 
-    <!-- Visual & YAML Model Config Editor -->
+    <!-- 常用配置：左右两列独立堆叠，展开一侧不会把另一侧撑高 -->
+    <div class="grid grid-cols-1 lg:grid-cols-2 gap-5 items-start">
+      <div class="space-y-5 min-w-0">
+        <SearchCard />
+        <ThinkingCard />
+        <LogConfigCard
+          v-if="config"
+          :initial-config="config"
+          @saved="loadConfig"
+        />
+      </div>
+      <div class="space-y-5 min-w-0">
+        <ModelFilterCard />
+        <AccountAclCard />
+      </div>
+    </div>
+
+    <!-- 高级：调度、额度与模型规则 YAML（整宽置底） -->
     <VisualConfigEditor
       v-if="config"
       :initial-yaml="config.yaml_content"

@@ -52,7 +52,7 @@ async function loadApiKeys() {
   }
 }
 
-const { collapsed, toggle } = useCollapse('api-keys')
+const { collapsed, toggle } = useCollapse('api-keys-v2')
 
 onMounted(() => {
   loadApiKeys()

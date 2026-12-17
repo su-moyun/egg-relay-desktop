@@ -235,6 +235,41 @@ async def stats_quotas(
             seen.add(fallback_m)
             model_ids.append(fallback_m)
 
+    # 当前配额周期内，按模型汇总失败请求的错误码数量（来自请求记录环形缓冲）
+    from aistudio_api.application import moon_upstream, request_log, response_cache
+
+    upstream_prefixes = sorted(
+        {
+            str(u.get("prefix") or "").strip().lower()
+            for u in moon_upstream.load_upstreams()
+            if str(u.get("prefix") or "").strip()
+        },
+        key=len,
+        reverse=True,
+    )
+
+    def _error_model_key(raw_model: str) -> str:
+        try:
+            base = response_cache.normalize_model(raw_model)
+        except Exception:  # noqa: BLE001
+            base = raw_model
+        base = str(base or "").strip().removeprefix("models/").lower()
+        for prefix in upstream_prefixes:
+            if base.startswith(prefix):
+                return base[len(prefix) :]
+        return base
+
+    error_code_counts: dict[str, dict[str, int]] = {}
+    for raw_model, codes in request_log.error_code_counts_by_model(
+        current_la
+    ).items():
+        key = _error_model_key(raw_model)
+        if not key:
+            continue
+        bucket = error_code_counts.setdefault(key, {})
+        for code, cnt in codes.items():
+            bucket[code] = bucket.get(code, 0) + cnt
+
     rows: list[dict[str, object]] = []
     for mid in model_ids:
         clean_m = mid.removeprefix("models/").lower()
@@ -288,6 +323,8 @@ async def stats_quotas(
                 "total_calls": total_calls,
                 "used_calls": used_calls,
                 "remaining_calls": remaining_calls,
+                "error_calls": sum(error_code_counts.get(clean_m, {}).values()),
+                "error_codes": dict(error_code_counts.get(clean_m, {})),
                 "has_token_limit": has_token_limit,
                 "total_tokens": total_tokens if has_token_limit else None,
                 "used_tokens": used_tokens,
