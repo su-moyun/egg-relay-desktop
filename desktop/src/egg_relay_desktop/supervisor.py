@@ -130,6 +130,26 @@ class WorkerState:
         return self.proc is not None and self.proc.poll() is None
 
 
+def _format_http_error(prefix: str, response: httpx.Response) -> str:
+    """Extract a readable error message without truncating Windows log paths."""
+    detail = ""
+    try:
+        payload = response.json()
+    except ValueError:
+        payload = None
+    if isinstance(payload, Mapping):
+        for key in ("message", "detail", "error"):
+            value = payload.get(key)
+            if isinstance(value, str) and value.strip():
+                detail = value.strip()
+                break
+    if not detail:
+        detail = str(getattr(response, "text", "") or "").strip()
+    if len(detail) > 600:
+        detail = detail[:600] + "..."
+    return f"{prefix}: HTTP {response.status_code} {detail}".rstrip()
+
+
 class RelaySupervisor:
     """Start, monitor, reconfigure and gracefully stop both backend workers."""
 
@@ -641,8 +661,7 @@ class RelaySupervisor:
             response = client.request(method, path, params=params, json=json_body)
         if response.status_code >= 400:
             raise RuntimeError(
-                f"gateway {method} {path} 失败: HTTP {response.status_code} "
-                f"{response.text[:200]}"
+                _format_http_error(f"gateway {method} {path} 失败", response)
             )
         try:
             data = response.json()
@@ -663,8 +682,7 @@ class RelaySupervisor:
             response = client.get(path)
         if response.status_code >= 400:
             raise RuntimeError(
-                f"aistudio-api GET {path} 失败: HTTP {response.status_code} "
-                f"{response.text[:200]}"
+                _format_http_error(f"aistudio-api GET {path} 失败", response)
             )
         try:
             return response.json()

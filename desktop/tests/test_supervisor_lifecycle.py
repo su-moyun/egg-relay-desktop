@@ -270,6 +270,27 @@ def test_get_quick_tunnel_status_new_and_legacy_gateway(tmp_path, monkeypatch):
         supervisor.rotate_quick_tunnel("bogus")
 
 
+def test_format_http_error_preserves_long_log_path():
+    import httpx
+    from egg_relay_desktop.supervisor import _format_http_error
+
+    long_path = (
+        r"C:\Users\VeryLongWindowsUserName\AppData\Local\EggRelay"
+        r"\PortableBundleWithLongDirectoryName\cloudflared\quick-gw.log"
+    )
+    resp = httpx.Response(
+        504,
+        json={
+            "success": False,
+            "message": f"20 秒内没拿到新临时地址，请查看日志: {long_path}",
+        },
+    )
+    formatted = _format_http_error("gateway POST /__gateway/quick-url/rotate 失败", resp)
+    assert "HTTP 504" in formatted
+    assert long_path in formatted
+    assert "{" not in formatted
+
+
 def test_runtime_status_includes_quick_tunnel_object(tmp_path, monkeypatch):
     paths = resolve_app_paths(tmp_path / "root")
     supervisor = RelaySupervisor(

@@ -18,11 +18,13 @@ import hmac
 import json
 import logging
 import os
+import re
 import secrets
 import subprocess
 import sys
 import threading
 import time
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable, Mapping
 from urllib.parse import urlsplit
@@ -112,8 +114,417 @@ def open_folder_path(path: Path | str) -> None:
         subprocess.Popen(["xdg-open", str(target)])
 
 
+def reveal_file_in_explorer(file_path: Path | str) -> None:
+    """Open the system file manager with the target file selected."""
+    target = Path(file_path)
+    if not target.exists():
+        raise FileNotFoundError(f"文件不存在: {target}")
+    if sys.platform.startswith("win"):
+        subprocess.Popen(["explorer.exe", f"/select,{target}"])
+    elif sys.platform == "darwin":
+        subprocess.Popen(["open", "-R", str(target)])
+    else:
+        subprocess.Popen(["xdg-open", str(target.parent)])
+
+
 def _now() -> float:
     return round(time.time(), 3)
+
+
+_WIN_LOG_PATH_RE = re.compile(
+    r'([A-Za-z]:(?:\\|/)+(?:[^\\/:*?"<>|\r\n{}\[\]()（）\'"`,;；，。！？】]+(?:\\|/))*[^\\/:*?"<>|\r\n{}\[\]()（）\'"`,;；，。！？】]+\.(?:log|txt))(?=$|[\s"\'`)\]}},;；，。！？）\]】])',
+    re.IGNORECASE,
+)
+_POSIX_LOG_PATH_RE = re.compile(
+    r'(?<![A-Za-z0-9_:])(/(?:[^/\r\n{}\[\]()（）\'"`,;；，。！？】\s]+/)*[^/\r\n{}\[\]()（）\'"`,;；，。！？】\s]+\.(?:log|txt))(?=$|[\s"\'`)\]}},;；，。！？）\]】])',
+    re.IGNORECASE,
+)
+
+
+def extract_log_path_from_message(message: str) -> str:
+    """Extract and normalize a log file path embedded inside an error message."""
+    text = str(message or "").strip()
+    if not text:
+        return ""
+    normalized = re.sub(r"(?<!^)\\{2,}", r"\\", text)
+    match = _WIN_LOG_PATH_RE.search(normalized)
+    if match:
+        return re.sub(r"\\{2,}", r"\\", match.group(1)).strip()
+    match = _POSIX_LOG_PATH_RE.search(normalized)
+    if match:
+        return match.group(1).strip()
+    return ""
+
+
+def build_desktop_log_paths(paths: AppPaths) -> dict[str, str]:
+    """Return user-facing log file and folder paths exposed by the Hub."""
+    return {
+        "logs_dir": str(paths.logs_dir),
+        "desktop_log": str(paths.logs_dir / "desktop.log"),
+        "supervisor_log": str(paths.logs_dir / "supervisor.log"),
+        "gateway_log": str(paths.logs_dir / "gateway.log"),
+        "aistudio_log": str(paths.logs_dir / "aistudio-api.log"),
+        "cloudflared_dir": str(paths.cloudflared_dir),
+        "quick_gw_log": str(paths.cloudflared_dir / "quick-gw.log"),
+        "data_dir": str(paths.data_dir),
+    }
+
+
+def resolve_error_log_path(
+    message: str,
+    paths: AppPaths,
+    *,
+    error_code: str = "",
+    category: str = "",
+) -> str:
+    """Resolve the best log file or folder path to copy for an error message."""
+    extracted = extract_log_path_from_message(message)
+    if extracted:
+        return extracted
+    text = str(message or "").lower()
+    code = str(error_code or "").lower()
+    cat = str(category or "").lower()
+    log_map = build_desktop_log_paths(paths)
+    if (
+        cat == "tunnel"
+        or code == "tunnel_error"
+        or any(
+            kw in text
+            for kw in ("quick-url", "quick_tunnel", "quick-gw", "cloudflared", "trycloudflare", "隧道")
+        )
+    ):
+        return log_map["quick_gw_log"]
+    if (
+        cat == "gateway"
+        or code in ("key_error", "open_admin_error")
+        or any(kw in text for kw in ("gateway", "网关", "密钥", "/admin"))
+    ):
+        return log_map["gateway_log"]
+    if (
+        cat in ("aistudio", "proxy")
+        or code in ("proxy_error", "import_error")
+        or any(kw in text for kw in ("aistudio", "cookie", "代理", "测通"))
+    ):
+        return log_map["aistudio_log"]
+    if (
+        cat == "login"
+        or code in ("login_busy",)
+        or any(kw in text for kw in ("登录", "webview", "edge"))
+    ):
+        return log_map["desktop_log"]
+    if (
+        cat == "supervisor"
+        or code in ("worker_not_ready", "state_error")
+        or "supervisor" in text
+    ):
+        return log_map["supervisor_log"]
+    return log_map["logs_dir"]
+
+
+_DIAGNOSTIC_REDACTED = "[REDACTED]"
+_SECRET_SK_RE = re.compile(r"\bsk-[A-Za-z0-9_-]{6,}\b")
+_SECRET_GOOGLE_KEY_RE = re.compile(r"\bAIza[0-9A-Za-z_-]{16,}\b")
+_SECRET_PORTAL_RE = re.compile(r"(/portal-)[A-Za-z0-9_-]{4,}")
+_SECRET_BEARER_RE = re.compile(r"(?i)(Bearer\s+)[A-Za-z0-9._~+/=-]{6,}")
+_SECRET_HEADER_RE = re.compile(
+    r"(?im)^(\s*(?:Authorization|X-Egg-Desktop-Token|Cookie|Set-Cookie)\s*[:=]\s*)([^\r\n]+)$"
+)
+_SECRET_COOKIE_PAIR_RE = re.compile(
+    r"((?:gw_admin|SAPISID|APISID|HSID|SSID|SID|__Secure-1PSID|__Secure-3PSID|__Secure-1PAPISID|__Secure-3PAPISID)=)([^;\s\"'\r\n]+)"
+)
+_SECRET_QUERY_RE = re.compile(
+    r"(?i)([?&](?:key|token|secret|password|auth)=)([^&\s\"'\r\n]+)"
+)
+
+
+def sanitize_diagnostic_text(text: str, *, secrets_obj: Any = None) -> str:
+    """Mask API keys, cookies, passwords, and portal tokens in diagnostic output."""
+    cleaned = str(text or "")
+    if not cleaned:
+        return ""
+    if secrets_obj is not None:
+        for attr in (
+            "web_password",
+            "admin_password",
+            "upstream_api_key",
+            "admin_secret",
+            "admin_portal_token",
+        ):
+            val = str(getattr(secrets_obj, attr, "") or "")
+            if len(val) >= 4:
+                cleaned = cleaned.replace(val, _DIAGNOSTIC_REDACTED)
+    cleaned = _SECRET_PORTAL_RE.sub(rf"\g<1>{_DIAGNOSTIC_REDACTED}", cleaned)
+    cleaned = _SECRET_SK_RE.sub(f"sk-{_DIAGNOSTIC_REDACTED}", cleaned)
+    cleaned = _SECRET_GOOGLE_KEY_RE.sub(f"AIza{_DIAGNOSTIC_REDACTED}", cleaned)
+    cleaned = _SECRET_BEARER_RE.sub(rf"\g<1>{_DIAGNOSTIC_REDACTED}", cleaned)
+    cleaned = _SECRET_HEADER_RE.sub(rf"\g<1>{_DIAGNOSTIC_REDACTED}", cleaned)
+    cleaned = _SECRET_COOKIE_PAIR_RE.sub(rf"\g<1>{_DIAGNOSTIC_REDACTED}", cleaned)
+    cleaned = _SECRET_QUERY_RE.sub(rf"\g<1>{_DIAGNOSTIC_REDACTED}", cleaned)
+    return cleaned
+
+
+def _mask_email(email: str) -> str:
+    raw = str(email or "").strip()
+    if "@" not in raw:
+        return raw
+    local, domain = raw.split("@", 1)
+    if len(local) <= 2:
+        masked = local[:1] + "***"
+    else:
+        masked = local[:2] + "***"
+    return f"{masked}@{domain}"
+
+
+def _resolve_safe_diagnostic_log_file(candidate: str, paths: AppPaths) -> Path | None:
+    """Resolve ``candidate`` only if it is an existing file inside app directories."""
+    raw = str(candidate or "").strip()
+    if not raw:
+        return None
+    try:
+        resolved = Path(raw).expanduser().resolve()
+    except OSError:
+        return None
+    if not resolved.is_file():
+        return None
+    allowed_roots = []
+    for base in (paths.user_data_dir, paths.logs_dir, paths.cloudflared_dir):
+        with contextlib.suppress(OSError):
+            allowed_roots.append(base.resolve())
+    for root in allowed_roots:
+        with contextlib.suppress(ValueError):
+            if resolved.is_relative_to(root):
+                return resolved
+    return None
+
+
+def _read_tail_lines(path: Path, *, max_lines: int = 120, max_bytes: int = 32768) -> str:
+    try:
+        size = path.stat().st_size
+        with path.open("rb") as fh:
+            if size > max_bytes:
+                fh.seek(-max_bytes, os.SEEK_END)
+            raw = fh.read()
+    except OSError as exc:
+        return f"[读取失败: {exc}]"
+    text = raw.decode("utf-8", errors="replace").strip()
+    if not text:
+        return "[文件为空]"
+    lines = text.splitlines()
+    if len(lines) > max_lines:
+        omitted = len(lines) - max_lines
+        lines = [f"... (已省略前 {omitted} 行) ..."] + lines[-max_lines:]
+    return "\n".join(lines)
+
+
+def build_diagnostic_report(
+    paths: AppPaths,
+    supervisor: Any,
+    *,
+    settings: DesktopSettings | None = None,
+    focus_log_path: str = "",
+    error_message: str = "",
+) -> str:
+    """Assemble a sanitized, Discord-friendly plain-text diagnostic report."""
+    secrets_obj = getattr(supervisor, "secrets", None)
+    cfg = settings
+    if cfg is None:
+        sup_settings = getattr(supervisor, "settings", None)
+        if isinstance(sup_settings, DesktopSettings):
+            cfg = sup_settings
+
+    status: dict[str, Any] = {}
+    getter = getattr(supervisor, "get_runtime_status", None)
+    if callable(getter):
+        with contextlib.suppress(Exception):
+            status = getter() or {}
+
+    effective_proxy = ""
+    proxy_resolver = getattr(supervisor, "effective_proxy", None)
+    if callable(proxy_resolver):
+        with contextlib.suppress(Exception):
+            effective_proxy = str(proxy_resolver() or "")
+    if not effective_proxy and cfg is not None:
+        effective_proxy = cfg.proxy_url if cfg.proxy_mode == "custom" else cfg.proxy_mode
+
+    qt = status.get("quick_tunnel")
+    if not isinstance(qt, Mapping):
+        qt = {}
+    accounts = status.get("google_accounts")
+    account_count = len(accounts) if isinstance(accounts, list) else 0
+    account_summaries = []
+    if isinstance(accounts, list):
+        for acc in accounts[:10]:
+            if isinstance(acc, Mapping):
+                account_summaries.append(
+                    f"{_mask_email(str(acc.get('email') or 'unknown'))} ({acc.get('tier') or 'Free'})"
+                )
+    api_keys = status.get("api_keys")
+    key_count = len(api_keys) if isinstance(api_keys, list) else 0
+
+    lines: list[str] = [
+        "=== Egg Relay 桌面版诊断报告（已脱敏，可直接发给开发者/Discord）===",
+        f"导出时间: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}",
+        f"应用版本: {APP_NAME} v{APP_VERSION}",
+        f"运行平台: {sys.platform} / Python {sys.version.split()[0]}",
+        f"数据目录: {paths.data_dir}",
+        f"日志目录: {paths.logs_dir}",
+    ]
+    if error_message:
+        lines.extend(["", "--- 当前报错信息 ---", str(error_message).strip()])
+
+    lines.extend(
+        [
+            "",
+            "--- 运行状态概览 ---",
+            f"服务运行中: {bool(status.get('running'))}",
+            f"上游 AI 服务健康: {bool(status.get('ai_healthy'))} (port={status.get('ai_port')})",
+            f"网关服务健康: {bool(status.get('gateway_healthy'))} (port={status.get('gateway_port')})",
+            f"代理模式: {getattr(cfg, 'proxy_mode', status.get('proxy_mode', 'unknown'))} | 生效代理: {effective_proxy or 'direct'}",
+            f"隧道协议配置: {getattr(cfg, 'cloudflared_protocol', 'auto')}",
+            f"Quick Tunnel: running={bool(qt.get('running'))}, registered={bool(qt.get('registered'))}, connections={qt.get('connections', 0)}, protocol={qt.get('protocol', '')}",
+            f"Quick Tunnel 最近错误: {qt.get('last_error') or '无'}",
+            f"已导入账号数: {account_count}" + (f" [{', '.join(account_summaries)}]" if account_summaries else ""),
+            f"已配置分发密钥数: {key_count}",
+        ]
+    )
+
+    state_errors = status.get("errors")
+    if isinstance(state_errors, Mapping) and state_errors:
+        lines.append(f"状态提示错误: {dict(state_errors)}")
+
+    candidate_logs: list[tuple[str, Path, int]] = []
+    seen_paths: set[Path] = set()
+
+    focus_file = _resolve_safe_diagnostic_log_file(focus_log_path, paths)
+    if focus_file is None and error_message:
+        extracted = extract_log_path_from_message(error_message)
+        focus_file = _resolve_safe_diagnostic_log_file(extracted, paths)
+    if focus_file is not None:
+        resolved_focus = focus_file.resolve()
+        seen_paths.add(resolved_focus)
+        candidate_logs.append((f"关联日志 ({focus_file.name})", focus_file, 240))
+
+    default_logs = [
+        ("cloudflared/quick-gw.log", paths.cloudflared_dir / "quick-gw.log", 180),
+        ("logs/gateway.log", paths.logs_dir / "gateway.log", 120),
+        ("logs/aistudio-api.log", paths.logs_dir / "aistudio-api.log", 120),
+        ("logs/supervisor.log", paths.logs_dir / "supervisor.log", 120),
+        ("logs/desktop.log", paths.logs_dir / "desktop.log", 120),
+    ]
+    for label, path, max_lines in default_logs:
+        try:
+            resolved = path.resolve()
+        except OSError:
+            continue
+        if resolved in seen_paths or not path.is_file():
+            continue
+        seen_paths.add(resolved)
+        candidate_logs.append((label, path, max_lines))
+
+    if not candidate_logs:
+        lines.extend(["", "--- 日志内容 ---", "（当前目录下尚无已生成的日志文件）"])
+    else:
+        for label, log_file, max_lines in candidate_logs:
+            lines.extend(
+                [
+                    "",
+                    f"--- {label} ({log_file}) ---",
+                    _read_tail_lines(log_file, max_lines=max_lines),
+                ]
+            )
+
+    raw_report = "\n".join(lines).rstrip() + "\n"
+    return sanitize_diagnostic_text(raw_report, secrets_obj=secrets_obj)
+
+
+def copy_text_to_clipboard(text: str) -> None:
+    """Copy text to the OS clipboard (Windows ctypes + clip.exe fallback)."""
+    payload = str(text or "")
+    if not payload:
+        raise ValueError("待复制内容为空")
+    if sys.platform.startswith("win"):
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            user32 = ctypes.WinDLL("user32", use_last_error=True)
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+
+            user32.OpenClipboard.argtypes = [wintypes.HWND]
+            user32.OpenClipboard.restype = wintypes.BOOL
+            user32.EmptyClipboard.argtypes = []
+            user32.EmptyClipboard.restype = wintypes.BOOL
+            user32.SetClipboardData.argtypes = [wintypes.UINT, wintypes.HANDLE]
+            user32.SetClipboardData.restype = wintypes.HANDLE
+            user32.CloseClipboard.argtypes = []
+            user32.CloseClipboard.restype = wintypes.BOOL
+
+            kernel32.GlobalAlloc.argtypes = [wintypes.UINT, ctypes.c_size_t]
+            kernel32.GlobalAlloc.restype = wintypes.HGLOBAL
+            kernel32.GlobalLock.argtypes = [wintypes.HGLOBAL]
+            kernel32.GlobalLock.restype = wintypes.LPVOID
+            kernel32.GlobalUnlock.argtypes = [wintypes.HGLOBAL]
+            kernel32.GlobalUnlock.restype = wintypes.BOOL
+            kernel32.GlobalFree.argtypes = [wintypes.HGLOBAL]
+            kernel32.GlobalFree.restype = wintypes.HGLOBAL
+
+            cf_unicodetext = 13
+            gmem_moveable = 0x0002
+            raw = (payload + "\0").encode("utf-16-le")
+            h_mem = kernel32.GlobalAlloc(gmem_moveable, len(raw))
+            if not h_mem:
+                raise OSError("GlobalAlloc failed")
+            ptr = kernel32.GlobalLock(h_mem)
+            if not ptr:
+                kernel32.GlobalFree(h_mem)
+                raise OSError("GlobalLock failed")
+            try:
+                ctypes.memmove(ptr, raw, len(raw))
+            finally:
+                kernel32.GlobalUnlock(h_mem)
+
+            opened = False
+            for _ in range(5):
+                if user32.OpenClipboard(None):
+                    opened = True
+                    break
+                time.sleep(0.02)
+            if not opened:
+                kernel32.GlobalFree(h_mem)
+                raise OSError("OpenClipboard failed")
+            try:
+                if not user32.EmptyClipboard():
+                    kernel32.GlobalFree(h_mem)
+                    raise OSError("EmptyClipboard failed")
+                if not user32.SetClipboardData(cf_unicodetext, h_mem):
+                    kernel32.GlobalFree(h_mem)
+                    raise OSError("SetClipboardData failed")
+            finally:
+                user32.CloseClipboard()
+            return
+        except Exception:
+            creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            subprocess.run(
+                ["clip.exe"],
+                input=payload.encode("utf-16-le"),
+                check=True,
+                creationflags=creationflags,
+            )
+            return
+    if sys.platform == "darwin":
+        subprocess.run(["pbcopy"], input=payload.encode("utf-8"), check=True)
+        return
+    for cmd in (
+        ["wl-copy"],
+        ["xclip", "-selection", "clipboard"],
+        ["xsel", "--clipboard", "--input"],
+    ):
+        try:
+            subprocess.run(cmd, input=payload.encode("utf-8"), check=True)
+            return
+        except FileNotFoundError:
+            continue
+    raise RuntimeError("当前系统缺少可用剪贴板工具")
 
 
 class HubServer:
@@ -420,6 +831,7 @@ class HubServer:
             "wizard_completed": bool(settings.wizard_completed),
             "start_page": settings.start_page,
             "extension_dir": str(extension_dir) if extension_dir else "",
+            "paths": build_desktop_log_paths(self.paths),
             "login": self.login_status(),
             "errors": errors,
         }
@@ -509,19 +921,29 @@ class HubServer:
     def _begin_login(self, mode: str) -> dict[str, Any] | None:
         """Try to acquire the login gate; return error payload when busy."""
         if not self._login_gate.acquire(blocking=False):
+            msg = "已有登录采集任务正在进行，请稍候"
             return {
                 "ok": False,
                 "busy": True,
                 "error": "login_busy",
-                "message": "已有登录采集任务正在进行，请稍候",
+                "message": msg,
+                "log_path": resolve_error_log_path(
+                    msg, self.paths, error_code="login_busy", category="login"
+                ),
+                "logs_dir": str(self.paths.logs_dir),
                 "state": self.login_status(),
             }
         if not self._ai_worker_ready():
             self._login_gate.release()
+            msg = "本地 AI 服务尚未就绪，请稍后再试"
             return {
                 "ok": False,
                 "error": "worker_not_ready",
-                "message": "本地 AI 服务尚未就绪，请稍后再试",
+                "message": msg,
+                "log_path": resolve_error_log_path(
+                    msg, self.paths, error_code="worker_not_ready", category="supervisor"
+                ),
+                "logs_dir": str(self.paths.logs_dir),
             }
         with self._state_lock:
             self._login_state.update(
@@ -547,6 +969,12 @@ class HubServer:
         accounts = result.get("accounts")
         if not isinstance(accounts, list):
             accounts = []
+        message_text = str(result.get("message") or "")
+        log_path = ""
+        if not result.get("ok") and status not in ("success", "idle", "running"):
+            log_path = resolve_error_log_path(
+                message_text, self.paths, category="login"
+            )
         with self._state_lock:
             self._login_state.update(
                 {
@@ -554,7 +982,9 @@ class HubServer:
                     "mode": mode,
                     "phase": status,
                     "ok": bool(result.get("ok")),
-                    "message": str(result.get("message") or ""),
+                    "message": message_text,
+                    "log_path": log_path,
+                    "logs_dir": str(self.paths.logs_dir),
                     "accounts": [a for a in accounts if isinstance(a, Mapping)],
                     "imported_count": int(
                         result.get("imported_count") or len(accounts)
@@ -867,6 +1297,64 @@ class HubServer:
             "message": "正在打开 Web 控制台",
         }
 
+    def export_diagnostics(self, body: Mapping[str, Any]) -> dict[str, Any]:
+        """Generate a sanitized .txt diagnostic report for Discord sharing."""
+        mode = str(body.get("mode") or "file").strip().lower()
+        if mode not in ("file", "clipboard"):
+            raise ValueError("导出模式必须是 file 或 clipboard")
+        error_message = str(body.get("error_message") or "").strip()
+        focus_log_path = str(body.get("log_path") or "").strip()
+        reveal = bool(body.get("reveal", True))
+        report = build_diagnostic_report(
+            self.paths,
+            self.supervisor,
+            settings=self._current_settings(),
+            focus_log_path=focus_log_path,
+            error_message=error_message,
+        )
+        if mode == "clipboard":
+            copy_text_to_clipboard(report)
+            return {
+                "ok": True,
+                "mode": "clipboard",
+                "content": report,
+                "chars": len(report),
+                "message": "已复制脱敏诊断日志，可直接粘贴到 Discord 发送",
+            }
+        self.paths.logs_dir.mkdir(parents=True, exist_ok=True)
+        stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+        target = self.paths.logs_dir / f"egg-relay-diagnostic-{stamp}.txt"
+        suffix = 1
+        while target.exists():
+            target = self.paths.logs_dir / f"egg-relay-diagnostic-{stamp}-{suffix}.txt"
+            suffix += 1
+        target.write_text(report, encoding="utf-8")
+        revealed = False
+        if reveal:
+            try:
+                reveal_file_in_explorer(target)
+                revealed = True
+            except Exception:  # noqa: BLE001
+                revealed = False
+        return {
+            "ok": True,
+            "mode": "file",
+            "path": str(target),
+            "filename": target.name,
+            "size": target.stat().st_size,
+            "revealed": revealed,
+            "content": report,
+            "message": f"已导出脱敏诊断报告 {target.name}（可直接拖进 Discord 发送）",
+        }
+
+    def copy_text(self, body: Mapping[str, Any]) -> dict[str, Any]:
+        """Copy text to the local OS clipboard as a reliable WebView fallback."""
+        text = str(body.get("text") or "")
+        if not text.strip():
+            raise ValueError("待复制内容不能为空")
+        copy_text_to_clipboard(text)
+        return {"ok": True, "copied": True, "message": "已复制到剪贴板"}
+
     def activate_window(self) -> dict[str, Any]:
         """Invoke the host desktop activation callback to show the main window."""
         handled = False
@@ -885,14 +1373,22 @@ class HubServer:
 
     # ------------------------------------------------------------------ FastAPI app
 
-    @staticmethod
     def _json_error(
-        message: str, *, status_code: int = 400, error: str = "bad_request", **extra: Any
+        self,
+        message: str,
+        *,
+        status_code: int = 400,
+        error: str = "bad_request",
+        **extra: Any,
     ) -> JSONResponse:
         payload: dict[str, Any] = {
             "ok": False,
             "error": error,
             "message": message,
+            "log_path": resolve_error_log_path(
+                message, self.paths, error_code=error
+            ),
+            "logs_dir": str(self.paths.logs_dir),
         }
         payload.update(extra)
         return JSONResponse(payload, status_code=status_code)
@@ -1178,6 +1674,43 @@ class HubServer:
                     str(exc), status_code=400, error="open_admin_error"
                 )
 
+        @app.post("/api/desktop/actions/copy-text")
+        async def _copy_text(request: Request) -> Any:
+            try:
+                body = await self._read_json(request)
+            except ValueError as exc:
+                return self._json_error(str(exc))
+            try:
+                return await run_in_threadpool(self.copy_text, body)
+            except ValueError as exc:
+                return self._json_error(str(exc))
+            except Exception as exc:  # noqa: BLE001
+                return self._json_error(
+                    f"复制失败: {exc}",
+                    status_code=500,
+                    error="clipboard_error",
+                )
+
+        @app.post("/api/desktop/diagnostics/export")
+        async def _export_diagnostics(request: Request) -> Any:
+            raw_body = await request.body()
+            body: dict[str, Any] = {}
+            if raw_body.strip():
+                try:
+                    body = await self._read_json(request)
+                except ValueError as exc:
+                    return self._json_error(str(exc))
+            try:
+                return await run_in_threadpool(self.export_diagnostics, body)
+            except ValueError as exc:
+                return self._json_error(str(exc))
+            except Exception as exc:  # noqa: BLE001
+                return self._json_error(
+                    f"导出诊断日志失败: {exc}",
+                    status_code=500,
+                    error="diagnostic_export_error",
+                )
+
         @app.post("/api/desktop/activate")
         async def _activate() -> Any:
             try:
@@ -1370,6 +1903,7 @@ h1 { font-size: 22px; margin: 0; letter-spacing: .3px; }
 .empty { padding: 16px; border: 1px dashed var(--border); border-radius: 10px; color: var(--muted); font-size: 13.5px; text-align: center; }
 .progress { margin-top: 12px; padding: 11px 13px; border-radius: 10px; background: var(--soft); font-size: 13.5px; line-height: 1.5; }
 .progress.running { border-left: 3px solid var(--primary); }
+.progress.err { background: rgba(220, 38, 38, .12); color: var(--err); border-left: 3px solid var(--err); }
 .hidden { display: none !important; }
 details.manual { margin-top: 14px; border-top: 1px dashed var(--border); padding-top: 12px; }
 details.manual summary { cursor: pointer; color: var(--muted); font-size: 13px; }
@@ -1386,16 +1920,58 @@ textarea { resize: vertical; font-family: ui-monospace, Consolas, monospace; }
 .result { margin-top: 12px; padding: 10px 12px; border-radius: 10px; font-size: 13px; }
 .result.ok { background: rgba(5, 150, 105, .14); color: var(--ok); }
 .result.err { background: rgba(220, 38, 38, .12); color: var(--err); }
+.err-copyable { cursor: pointer; transition: background .15s ease, border-color .15s ease; }
+.kv-row.err-copyable { background: rgba(220, 38, 38, .10); border: 1px solid rgba(220, 38, 38, .28); }
+.kv-row.err-copyable:hover, .result.err.err-copyable:hover, .progress.err.err-copyable:hover {
+  background: rgba(220, 38, 38, .18);
+}
+.err-copy-hint { display: block; margin-top: 4px; font-size: 11.5px; color: var(--err); font-weight: 600; }
 .chips { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
 .chip { font-size: 12px; padding: 4px 9px; border-radius: 999px; background: var(--soft); border: 1px solid var(--border); cursor: pointer; }
 .toast {
   position: fixed; left: 50%; bottom: 24px; transform: translate(-50%, 20px);
-  background: #111827; color: #fff; padding: 10px 18px; border-radius: 999px; font-size: 13.5px;
-  opacity: 0; pointer-events: none; transition: all .2s ease; z-index: 99; max-width: 86vw;
+  background: #111827; color: #fff; padding: 10px 18px; border-radius: 14px; font-size: 13.5px;
+  opacity: 0; pointer-events: none; transition: all .2s ease; z-index: 99; max-width: min(680px, 92vw);
+  box-shadow: 0 12px 28px rgba(15, 23, 42, .28); word-break: break-word; line-height: 1.45;
 }
-.toast.show { opacity: 1; transform: translate(-50%, 0); }
-.toast.ok { background: #065f46; }
-.toast.err { background: #991b1b; }
+.toast.show { opacity: 1; transform: translate(-50%, 0); pointer-events: auto; }
+.toast.ok { background: #065f46; border-radius: 999px; }
+.toast.err { background: #991b1b; padding: 12px 16px; border: 1px solid rgba(254, 202, 202, .35); }
+.toast.err.clickable { cursor: pointer; }
+.toast.err.clickable:hover { background: #b91c1c; }
+.toast-row { display: flex; align-items: flex-start; gap: 10px; }
+.toast-main { flex: 1; min-width: 0; }
+.toast-msg { font-weight: 500; overflow-wrap: anywhere; }
+.toast-tip {
+  margin-top: 6px; padding-top: 6px; border-top: 1px dashed rgba(255, 255, 255, .28);
+  font-size: 12px; color: #fee2e2; display: flex; align-items: center; gap: 6px; flex-wrap: wrap;
+}
+.toast-tip code {
+  font-family: ui-monospace, Consolas, monospace; font-size: 11.5px;
+  background: rgba(0, 0, 0, .24); padding: 2px 6px; border-radius: 6px; word-break: break-all;
+}
+.toast-close {
+  border: 0; background: rgba(255, 255, 255, .14); color: #fff; width: 22px; height: 22px;
+  border-radius: 999px; cursor: pointer; font-size: 14px; line-height: 22px; text-align: center;
+  flex: 0 0 auto; padding: 0;
+}
+.toast-close:hover { background: rgba(255, 255, 255, .26); }
+.toast-actions { margin-top: 7px; display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.toast-btn {
+  border: 1px solid rgba(255, 255, 255, .36); background: rgba(255, 255, 255, .14); color: #fff;
+  padding: 3px 9px; border-radius: 999px; font-size: 11.5px; font-weight: 600; cursor: pointer;
+}
+.toast-btn:hover { background: rgba(255, 255, 255, .26); }
+.err-mini-actions { display: inline-flex; align-items: center; gap: 6px; flex-wrap: wrap; margin-top: 6px; }
+.err-mini-btn {
+  border: 1px solid rgba(220, 38, 38, .35); background: rgba(255, 255, 255, .82); color: #991b1b;
+  padding: 2px 8px; border-radius: 999px; font-size: 11.5px; font-weight: 600; cursor: pointer;
+}
+.err-mini-btn:hover { background: #fee2e2; }
+@media (prefers-color-scheme: dark) {
+  .err-mini-btn { background: rgba(15, 23, 42, .6); color: #fecaca; border-color: rgba(248, 113, 113, .4); }
+  .err-mini-btn:hover { background: rgba(153, 27, 27, .45); }
+}
 footer { text-align: center; color: var(--muted); font-size: 12px; margin-top: 26px; }
 </style>
 </head>
@@ -1430,6 +2006,7 @@ footer { text-align: center; color: var(--muted); font-size: 12px; margin-top: 2
         <button class="btn" id="tunnel-btn" onclick="toggleTunnel()">开启临时公网隧道</button>
         <button class="btn" onclick="openFolder('data')">打开数据目录</button>
         <button class="btn" onclick="openFolder('logs')">打开日志目录</button>
+        <button class="btn" onclick="exportDiagnostics('file', '', '')">导出诊断报告 (.txt)</button>
       </div>
     </section>
 
@@ -1504,12 +2081,231 @@ function esc(value) {
     return ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c];
   });
 }
-function toast(message, kind) {
+const WIN_LOG_RE = /([A-Za-z]:(?:\\\\|\\/)+(?:[^\\\\\\/:*?"<>|\\r\\n{}\\[\\]()（）'"`,;；，。！？】]+(?:\\\\|\\/))*[^\\\\\\/:*?"<>|\\r\\n{}\\[\\]()（）'"`,;；，。！？】]+\\.(?:log|txt))(?=$|[\\s"'`)\\]},;；，。！？）\\]】])/i;
+const POSIX_LOG_RE = /(?:^|[^A-Za-z0-9_:])(\\/(?:[^\\/\\r\\n{}\\[\\]()（）'"`,;；，。！？】\\s]+\\/)*[^\\/\\r\\n{}\\[\\]()（）'"`,;；，。！？】\\s]+\\.(?:log|txt))(?=$|[\\s"'`)\\]},;；，。！？）\\]】])/i;
+
+function extractLogPathFromMessage(message) {
+  const raw = String(message || "").trim();
+  if (!raw) { return ""; }
+  const normalized = raw.replace(/\\\\{2,}/g, "\\\\");
+  const winMatch = normalized.match(WIN_LOG_RE);
+  if (winMatch && winMatch[1]) {
+    return winMatch[1].replace(/\\\\{2,}/g, "\\\\").trim();
+  }
+  const posixMatch = normalized.match(POSIX_LOG_RE);
+  if (posixMatch && posixMatch[1]) {
+    return posixMatch[1].trim();
+  }
+  return "";
+}
+
+function resolveErrorLogPath(message, explicitPath, category) {
+  const extracted = extractLogPathFromMessage(message);
+  if (extracted) { return extracted; }
+  if (explicitPath) { return String(explicitPath); }
+  const paths = (pageState.data && pageState.data.paths) || {};
+  const text = String(message || "").toLowerCase();
+  const cat = String(category || "").toLowerCase();
+  if (cat === "tunnel" || /quick-url|quick_tunnel|quick-gw|cloudflared|trycloudflare|隧道/.test(text)) {
+    return paths.quick_gw_log || paths.logs_dir || "";
+  }
+  if (cat === "gateway" || /gateway|网关|密钥|\\/admin/.test(text)) {
+    return paths.gateway_log || paths.logs_dir || "";
+  }
+  if (cat === "aistudio" || cat === "proxy" || /aistudio|cookie|代理|测通/.test(text)) {
+    return paths.aistudio_log || paths.logs_dir || "";
+  }
+  if (cat === "login" || /登录|webview|edge/.test(text)) {
+    return paths.desktop_log || paths.logs_dir || "";
+  }
+  if (cat === "supervisor" || /supervisor|worker/.test(text)) {
+    return paths.supervisor_log || paths.logs_dir || "";
+  }
+  return paths.logs_dir || paths.desktop_log || "";
+}
+
+function hideToast() {
   const el = $("toast");
-  el.textContent = message;
-  el.className = "toast show" + (kind ? " " + kind : "");
   clearTimeout(el._timer);
-  el._timer = setTimeout(function () { el.className = "toast"; }, 3400);
+  el.className = "toast";
+  el.onclick = null;
+  el.onmouseenter = null;
+  el.onmouseleave = null;
+  el.title = "";
+}
+
+function scheduleToastHide(delayMs) {
+  const el = $("toast");
+  clearTimeout(el._timer);
+  el._timer = setTimeout(hideToast, delayMs);
+}
+
+function toast(message, kind, options) {
+  const el = $("toast");
+  const opts = options || {};
+  clearTimeout(el._timer);
+  el.innerHTML = "";
+  el.onclick = null;
+  el.onmouseenter = null;
+  el.onmouseleave = null;
+  el.title = "";
+
+  const isErr = kind === "err";
+  const logPath = isErr ? resolveErrorLogPath(message, opts.logPath, opts.category) : "";
+
+  const row = document.createElement("div");
+  row.className = "toast-row";
+  const main = document.createElement("div");
+  main.className = "toast-main";
+  const msgEl = document.createElement("div");
+  msgEl.className = "toast-msg";
+  msgEl.textContent = String(message || "");
+  main.appendChild(msgEl);
+
+  if (isErr && logPath) {
+    const tip = document.createElement("div");
+    tip.className = "toast-tip";
+    const label = document.createElement("span");
+    label.textContent = "点击此报错直接复制日志路径：";
+    const code = document.createElement("code");
+    code.textContent = logPath;
+    tip.appendChild(label);
+    tip.appendChild(code);
+    main.appendChild(tip);
+  }
+  if (isErr) {
+    const actions = document.createElement("div");
+    actions.className = "toast-actions";
+    const btnTxt = document.createElement("button");
+    btnTxt.type = "button";
+    btnTxt.className = "toast-btn";
+    btnTxt.textContent = "导出 .txt 发群";
+    btnTxt.onclick = function (event) {
+      event.stopPropagation();
+      exportDiagnostics("file", message, logPath);
+    };
+    const btnCopy = document.createElement("button");
+    btnCopy.type = "button";
+    btnCopy.className = "toast-btn";
+    btnCopy.textContent = "复制脱敏日志";
+    btnCopy.onclick = function (event) {
+      event.stopPropagation();
+      exportDiagnostics("clipboard", message, logPath);
+    };
+    actions.appendChild(btnTxt);
+    actions.appendChild(btnCopy);
+    main.appendChild(actions);
+  }
+  row.appendChild(main);
+
+  if (isErr) {
+    const closeBtn = document.createElement("button");
+    closeBtn.type = "button";
+    closeBtn.className = "toast-close";
+    closeBtn.textContent = "×";
+    closeBtn.title = "关闭";
+    closeBtn.setAttribute("aria-label", "关闭");
+    closeBtn.onclick = function (event) {
+      event.stopPropagation();
+      hideToast();
+    };
+    row.appendChild(closeBtn);
+  }
+
+  el.appendChild(row);
+  el.className = "toast show" + (kind ? " " + kind : "") + (isErr && logPath ? " clickable" : "");
+
+  if (isErr && logPath) {
+    el.title = "点击直接复制日志路径：" + logPath;
+    el.onclick = function () {
+      copyText(logPath, "已复制日志路径：" + logPath);
+    };
+  }
+
+  const autoHideMs = isErr ? 12000 : 3400;
+  if (isErr) {
+    el.onmouseenter = function () { clearTimeout(el._timer); };
+    el.onmouseleave = function () {
+      if (el.classList.contains("show")) { scheduleToastHide(4500); }
+    };
+  }
+  scheduleToastHide(autoHideMs);
+}
+
+function showErrorToast(errOrMsg, category) {
+  if (errOrMsg && typeof errOrMsg === "object") {
+    const payload = errOrMsg.payload || {};
+    toast(errOrMsg.message || payload.message || "操作失败", "err", {
+      logPath: payload.log_path || "",
+      category: category || ""
+    });
+    return;
+  }
+  toast(String(errOrMsg || "操作失败"), "err", { category: category || "" });
+}
+
+function appendDiagnosticMiniButtons(container, message, logPath) {
+  if (!container) { return; }
+  const bar = document.createElement("div");
+  bar.className = "err-mini-actions";
+  const btnTxt = document.createElement("button");
+  btnTxt.type = "button";
+  btnTxt.className = "err-mini-btn";
+  btnTxt.textContent = "导出 .txt 发群";
+  btnTxt.onclick = function (event) {
+    event.stopPropagation();
+    exportDiagnostics("file", message, logPath);
+  };
+  const btnCopy = document.createElement("button");
+  btnCopy.type = "button";
+  btnCopy.className = "err-mini-btn";
+  btnCopy.textContent = "复制脱敏日志";
+  btnCopy.onclick = function (event) {
+    event.stopPropagation();
+    exportDiagnostics("clipboard", message, logPath);
+  };
+  bar.appendChild(btnTxt);
+  bar.appendChild(btnCopy);
+  container.appendChild(bar);
+}
+
+function bindCopyableError(el, message, explicitPath, category) {
+  if (!el) { return ""; }
+  const logPath = resolveErrorLogPath(message, explicitPath, category);
+  if (!logPath) {
+    el.classList.remove("err-copyable");
+    el.onclick = null;
+    el.title = "";
+    return "";
+  }
+  el.classList.add("err-copyable");
+  el.title = "点击直接复制日志路径：" + logPath;
+  el.onclick = function () {
+    copyText(logPath, "已复制日志路径：" + logPath);
+  };
+  return logPath;
+}
+
+async function exportDiagnostics(mode, errorMessage, logPath) {
+  try {
+    const result = await api("/api/desktop/diagnostics/export", {
+      mode: mode || "file",
+      error_message: String(errorMessage || ""),
+      log_path: String(logPath || ""),
+      reveal: true
+    });
+    if (mode === "clipboard") {
+      toast(result.message || "已复制脱敏诊断日志", "ok");
+      return;
+    }
+    if (result.path) {
+      await copyText(result.path, result.message || ("已导出并复制路径：" + result.path));
+    } else {
+      toast(result.message || "已导出脱敏诊断报告", "ok");
+    }
+  } catch (err) {
+    showErrorToast(err, "desktop");
+  }
 }
 async function api(path, body) {
   const headers = { "X-Egg-Desktop-Token": HUB_TOKEN };
@@ -1536,7 +2332,7 @@ async function refreshState() {
     pageState.data = data;
     renderState(data);
   } catch (err) {
-    toast(err.message, "err");
+    showErrorToast(err, "supervisor");
   }
 }
 
@@ -1569,13 +2365,26 @@ function renderState(data) {
     '<div class="kv-row"><span>隧道连接状态</span><b>' + esc(tunnelStateLabel) +
       (qtUrl ? " · 连接数 " + esc(qtConnections) + " · 协议 " + esc(String(qtProtocol).toUpperCase()) : "") +
       '</b></div>' +
-    (qtLastError ? '<div class="kv-row"><span>隧道最近错误</span><b class="small">' +
-      esc(qtLastError) + '</b></div>' : "") +
+    (qtLastError ? '<div id="qt-last-error-row" class="kv-row err-copyable"><span>隧道最近错误</span><b class="small">' +
+      esc(qtLastError) + '<span class="err-copy-hint">点击复制日志路径</span></b></div>' : "") +
     '<div class="kv-row"><span>扩展目录</span><b class="mono small">' +
       esc(data.extension_dir || "未找到") + '</b></div>' +
     (data.wizard_completed ? '<div class="kv-row"><span>向导状态</span><b>已完成</b></div>' : "") +
-    (errorKeys.length ? '<div class="kv-row"><span>提示</span><b class="small">' +
-      esc(errorKeys.map(function (k) { return errors[k]; }).join("；")) + '</b></div>' : "");
+    (errorKeys.length ? '<div id="state-errors-row" class="kv-row err-copyable"><span>提示</span><b class="small">' +
+      esc(errorKeys.map(function (k) { return errors[k]; }).join("；")) +
+      '<span class="err-copy-hint">点击复制日志路径</span></b></div>' : "");
+
+  if (qtLastError) {
+    const qtRow = $("qt-last-error-row");
+    const qtLogPath = bindCopyableError(qtRow, qtLastError, "", "tunnel");
+    appendDiagnosticMiniButtons(qtRow ? qtRow.querySelector("b") : null, qtLastError, qtLogPath);
+  }
+  if (errorKeys.length) {
+    const joinedErrors = errorKeys.map(function (k) { return errors[k]; }).join("；");
+    const errRow = $("state-errors-row");
+    const errLogPath = bindCopyableError(errRow, joinedErrors, "", "");
+    appendDiagnosticMiniButtons(errRow ? errRow.querySelector("b") : null, joinedErrors, errLogPath);
+  }
 
   $("tunnel-btn").textContent = data.tunnel_active ? "停止临时公网隧道" : "开启临时公网隧道";
   const protocolSelect = $("tunnel-protocol");
@@ -1639,7 +2448,7 @@ function useSuggestion(index) {
 async function saveProxy(doTest, doSave) {
   const mode = $("proxy-mode").value;
   const proxyUrl = $("proxy-url").value.trim();
-  if (mode === "custom" && !proxyUrl) { toast("请填写自定义代理地址", "err"); return; }
+  if (mode === "custom" && !proxyUrl) { toast("请填写自定义代理地址", "err", { category: "proxy" }); return; }
   const body = { mode: mode, proxy_url: mode === "custom" ? proxyUrl : "", test: Boolean(doTest), save: Boolean(doSave), restart: true };
   try {
     const result = await api("/api/desktop/proxy", body);
@@ -1647,17 +2456,39 @@ async function saveProxy(doTest, doSave) {
     toast(result.message || "完成", "ok");
     await refreshState();
   } catch (err) {
-    toast(err.message, "err");
+    showErrorToast(err, "proxy");
   }
 }
 function renderProxyResult(result) {
   const el = $("proxy-result");
   const test = result && result.test;
-  if (!test) { el.className = "result hidden"; return; }
-  el.className = "result " + (test.ok ? "ok" : "err");
-  el.textContent = test.ok
-    ? "连接 Google AI Studio 成功" + (test.latency_ms ? "（" + test.latency_ms + " ms）" : "")
-    : "测通失败：" + (test.error || "未知错误");
+  if (!test) {
+    el.className = "result hidden";
+    el.onclick = null;
+    el.title = "";
+    return;
+  }
+  if (test.ok) {
+    el.className = "result ok";
+    el.onclick = null;
+    el.title = "";
+    el.textContent = "连接 Google AI Studio 成功" + (test.latency_ms ? "（" + test.latency_ms + " ms）" : "");
+    return;
+  }
+  const errText = "测通失败：" + (test.error || "未知错误");
+  el.className = "result err";
+  el.innerHTML = "";
+  const msgNode = document.createElement("div");
+  msgNode.textContent = errText;
+  el.appendChild(msgNode);
+  const logPath = bindCopyableError(el, errText, result && result.log_path, "proxy");
+  if (logPath) {
+    const hint = document.createElement("span");
+    hint.className = "err-copy-hint";
+    hint.textContent = "点击直接复制日志路径：" + logPath;
+    el.appendChild(hint);
+  }
+  appendDiagnosticMiniButtons(el, errText, logPath);
 }
 
 async function startLogin(mode) {
@@ -1667,10 +2498,10 @@ async function startLogin(mode) {
     pollLogin();
   } catch (err) {
     if (err.payload && err.payload.busy) {
-      toast("已有登录任务进行中", "err");
+      showErrorToast(err, "login");
       pollLogin();
     } else {
-      toast(err.message, "err");
+      showErrorToast(err, "login");
     }
   }
 }
@@ -1696,8 +2527,23 @@ function renderLogin(status) {
   if (status.message) { parts.push(esc(status.message)); }
   if (status.cookie_count) { parts.push("已读取 Cookie：" + esc(status.cookie_count)); }
   if (status.imported_count) { parts.push("已导入账号：" + esc(status.imported_count)); }
+  const isErr = !status.running && (status.status === "error" || status.status === "timeout");
   el.innerHTML = parts.join(" · ");
-  el.className = "progress " + (status.running ? "running" : "");
+  el.className = "progress " + (status.running ? "running" : (isErr ? "err" : ""));
+  if (isErr) {
+    const logPath = bindCopyableError(el, status.message || "", status.log_path, "login");
+    if (logPath) {
+      const hint = document.createElement("span");
+      hint.className = "err-copy-hint";
+      hint.textContent = "点击直接复制日志路径：" + logPath;
+      el.appendChild(hint);
+    }
+    appendDiagnosticMiniButtons(el, status.message || "", logPath);
+  } else {
+    el.classList.remove("err-copyable");
+    el.onclick = null;
+    el.title = "";
+  }
   $("btn-login-webview").disabled = Boolean(status.running);
   $("btn-login-edge").disabled = Boolean(status.running);
 }
@@ -1717,7 +2563,10 @@ async function loadLoginStatus() {
       if (status.status === "success") {
         toast(status.message || "登录导入成功", "ok");
       } else if (status.status && status.status !== "idle") {
-        toast(status.message || "登录采集未完成", "err");
+        toast(status.message || "登录采集未完成", "err", {
+          logPath: status.log_path || "",
+          category: "login"
+        });
       }
       await refreshState();
     }
@@ -1729,7 +2578,7 @@ async function loadLoginStatus() {
 async function importJson() {
   const textarea = $("cookie-json");
   const text = textarea.value.trim();
-  if (!text) { toast("请先粘贴 Cookie JSON", "err"); return; }
+  if (!text) { toast("请先粘贴 Cookie JSON", "err", { category: "aistudio" }); return; }
   const prefix = $("name-prefix").value.trim() || "Google Account";
   try {
     const result = await api("/api/desktop/accounts/import-json", { cookies: text, name_prefix: prefix });
@@ -1737,21 +2586,21 @@ async function importJson() {
     textarea.value = "";
     await refreshState();
   } catch (err) {
-    toast(err.message, "err");
+    showErrorToast(err, "aistudio");
   }
 }
 
 async function createKey() {
   const input = $("key-name");
   const name = input.value.trim();
-  if (!name) { toast("请填写密钥名称", "err"); return; }
+  if (!name) { toast("请填写密钥名称", "err", { category: "gateway" }); return; }
   try {
     const result = await api("/api/desktop/keys/create", { name: name });
     input.value = "";
     toast(result.message || "密钥已创建", "ok");
     await refreshState();
   } catch (err) {
-    toast(err.message, "err");
+    showErrorToast(err, "gateway");
   }
 }
 async function toggleKey(id) {
@@ -1760,7 +2609,7 @@ async function toggleKey(id) {
     toast(result.message || "已更新", "ok");
     await refreshState();
   } catch (err) {
-    toast(err.message, "err");
+    showErrorToast(err, "gateway");
   }
 }
 function copyKey(index) {
@@ -1768,12 +2617,51 @@ function copyKey(index) {
   if (!keys[index]) { return; }
   copyText(keys[index].key || "");
 }
-async function copyText(text) {
+function fallbackExecCopy(text) {
   try {
-    await navigator.clipboard.writeText(text);
-    toast("已复制到剪贴板", "ok");
+    const ta = document.createElement("textarea");
+    ta.value = String(text || "");
+    ta.setAttribute("readonly", "");
+    ta.style.position = "fixed";
+    ta.style.top = "-9999px";
+    ta.style.left = "-9999px";
+    document.body.appendChild(ta);
+    ta.focus();
+    ta.select();
+    const ok = document.execCommand && document.execCommand("copy");
+    document.body.removeChild(ta);
+    return Boolean(ok);
   } catch (err) {
-    toast("复制失败，请手动复制", "err");
+    return false;
+  }
+}
+async function copyText(text, successMsg) {
+  const value = String(text || "");
+  if (!value) { return; }
+  let copied = false;
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    try {
+      await navigator.clipboard.writeText(value);
+      copied = true;
+    } catch (err) {
+      copied = false;
+    }
+  }
+  if (!copied) {
+    copied = fallbackExecCopy(value);
+  }
+  if (!copied) {
+    try {
+      const result = await api("/api/desktop/actions/copy-text", { text: value });
+      copied = Boolean(result && result.copied);
+    } catch (err) {
+      copied = false;
+    }
+  }
+  if (copied) {
+    toast(successMsg || "已复制到剪贴板", "ok");
+  } else {
+    toast("复制失败，请手动复制", "err", { category: "desktop" });
   }
 }
 
@@ -1787,7 +2675,8 @@ async function toggleTunnel() {
     toast(result.message || (active ? "已停止" : "已开启"), "ok");
     await refreshState();
   } catch (err) {
-    toast(err.message, "err");
+    showErrorToast(err, "tunnel");
+    await refreshState();
   }
 }
 
@@ -1796,7 +2685,7 @@ async function openFolder(target) {
     const result = await api("/api/desktop/actions/open-folder", { target: target });
     toast(result.message || "已打开目录", "ok");
   } catch (err) {
-    toast(err.message, "err");
+    showErrorToast(err, "desktop");
   }
 }
 async function markWizardDone() {
@@ -1805,7 +2694,7 @@ async function markWizardDone() {
     toast(result.message || "向导已完成", "ok");
     await refreshState();
   } catch (err) {
-    toast(err.message, "err");
+    showErrorToast(err, "desktop");
   }
 }
 async function openAdmin() {
@@ -1817,7 +2706,7 @@ async function openAdmin() {
       toast("已在主窗口打开统一 Web 控制台", "ok");
     }
   } catch (err) {
-    toast(err.message, "err");
+    showErrorToast(err, "gateway");
   }
 }
 

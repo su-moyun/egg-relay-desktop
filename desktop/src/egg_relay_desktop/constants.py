@@ -11,7 +11,7 @@ from typing import Final
 
 APP_NAME: Final = "Egg Relay"
 APP_SLUG: Final = "egg-relay"
-APP_VERSION: Final = "0.1.0"
+APP_VERSION: Final = "0.1.1"
 
 # Data directory resolution
 EGG_RELAY_DATA_DIR_ENV: Final = "EGG_RELAY_DATA_DIR"

@@ -704,6 +704,189 @@ def test_hub_login_edge_channel_and_worker_not_ready(hub_env, monkeypatch):
     fake.is_running = True
 
 
+def test_hub_error_log_path_extraction_and_copy_action(hub_env, monkeypatch):
+    hub, fake, paths, client, opened = hub_env
+
+    # 1. Pure path extractor handles escaped Windows, unescaped spaces/Unicode, and POSIX paths.
+    escaped_msg = (
+        r'gateway POST /__gateway/quick-url/rotate 失败: HTTP 504 '
+        r'{"success":false,"message":"20 秒内没拿到新临时地址，请查看日志: '
+        r'C:\\Users\\Admin\\AppData\\Local\\EggRelay\\cloudflared\\quick-gw.log"}'
+    )
+    assert (
+        hub_server.extract_log_path_from_message(escaped_msg)
+        == r"C:\Users\Admin\AppData\Local\EggRelay\cloudflared\quick-gw.log"
+    )
+    assert (
+        hub_server.extract_log_path_from_message(
+            r"请查看日志: D:\Egg Relay\测试目录\logs\desktop.log）"
+        )
+        == r"D:\Egg Relay\测试目录\logs\desktop.log"
+    )
+    assert (
+        hub_server.extract_log_path_from_message(
+            "See /var/log/egg-relay/gateway.log for details"
+        )
+        == "/var/log/egg-relay/gateway.log"
+    )
+    assert hub_server.extract_log_path_from_message("https://example.com/v1/chat") == ""
+
+    # 2. /api/desktop/state exposes desktop log paths without secrets.
+    state = client.get("/api/desktop/state", headers=_AUTH).json()
+    assert state["paths"]["logs_dir"] == str(paths.logs_dir)
+    assert state["paths"]["quick_gw_log"] == str(paths.cloudflared_dir / "quick-gw.log")
+    assert state["paths"]["gateway_log"] == str(paths.logs_dir / "gateway.log")
+    assert state["paths"]["aistudio_log"] == str(paths.logs_dir / "aistudio-api.log")
+    assert state["paths"]["desktop_log"] == str(paths.logs_dir / "desktop.log")
+    assert state["paths"]["supervisor_log"] == str(paths.logs_dir / "supervisor.log")
+
+    # 3. Error responses embed extracted log_path or fallback log_path.
+    def fail_tunnel(*_args, **_kwargs):
+        raise RuntimeError(
+            r"gateway POST /__gateway/quick-url/rotate 失败: HTTP 504 "
+            r"20 秒内没拿到新临时地址，请查看日志: C:\Users\Admin\AppData\Local\EggRelay\cloudflared\quick-gw.log"
+        )
+
+    monkeypatch.setattr(fake, "rotate_quick_tunnel", fail_tunnel)
+    r_tunnel = client.post("/api/desktop/tunnel/start", headers=_AUTH, json={})
+    assert r_tunnel.status_code == 500
+    err_body = r_tunnel.json()
+    assert err_body["log_path"] == r"C:\Users\Admin\AppData\Local\EggRelay\cloudflared\quick-gw.log"
+    assert err_body["logs_dir"] == str(paths.logs_dir)
+
+    r_key_err = client.post("/api/desktop/keys/create", headers=_AUTH, json={"name": "  "})
+    assert r_key_err.status_code == 400
+    assert r_key_err.json()["log_path"] == str(paths.logs_dir / "gateway.log")
+
+    # 4. Rendered HTML wires click-to-copy error toast and inline error handlers.
+    html = client.get("/").text
+    assert "resolveErrorLogPath" in html
+    assert "bindCopyableError" in html
+    assert "点击此报错直接复制日志路径：" in html
+    assert "/api/desktop/actions/copy-text" in html
+
+    # 5. Native clipboard fallback endpoint validates input and copies text.
+    copied: list[str] = []
+    monkeypatch.setattr(
+        hub_server, "copy_text_to_clipboard", lambda value: copied.append(value)
+    )
+    assert (
+        client.post(
+            "/api/desktop/actions/copy-text", headers=_AUTH, json={"text": "   "}
+        ).status_code
+        == 400
+    )
+    r_copy = client.post(
+        "/api/desktop/actions/copy-text",
+        headers=_AUTH,
+        json={"text": str(paths.cloudflared_dir / "quick-gw.log")},
+    )
+    assert r_copy.status_code == 200
+    assert r_copy.json()["copied"] is True
+    assert copied == [str(paths.cloudflared_dir / "quick-gw.log")]
+
+
+def test_hub_diagnostic_export_sanitization_and_discord_txt(hub_env, tmp_path, monkeypatch):
+    hub, fake, paths, client, opened = hub_env
+
+    # Write sample logs containing secrets/cookies that must be redacted.
+    quick_log = paths.cloudflared_dir / "quick-gw.log"
+    quick_log.parent.mkdir(parents=True, exist_ok=True)
+    quick_log.write_text(
+        '{"level":"info","message":"Requesting new quick Tunnel on trycloudflare.com..."}\n'
+        'Cookie: SID=secret-sid-123; SAPISID=secret-sapi-456\n'
+        'Authorization: Bearer my-secret-bearer-token\n'
+        'url=https://127.0.0.1/portal-bbbbbbbbbbbbbbbb?key=secret-query-val\n'
+        'leak=sk-friend-secret-123456 web=web-pw admin=admin-pw\n',
+        encoding="utf-8",
+    )
+    gw_log = paths.logs_dir / "gateway.log"
+    gw_log.write_text("gateway started ok\n", encoding="utf-8")
+
+    # Outside file must never be read even if passed as log_path.
+    outside_secret = tmp_path / "outside-secret.log"
+    outside_secret.write_text("TOP_SECRET_OUTSIDE_DATA\n", encoding="utf-8")
+
+    revealed_files: list[str] = []
+    copied_reports: list[str] = []
+    monkeypatch.setattr(
+        hub_server, "reveal_file_in_explorer", lambda p: revealed_files.append(str(p))
+    )
+    monkeypatch.setattr(
+        hub_server, "copy_text_to_clipboard", lambda txt: copied_reports.append(txt)
+    )
+
+    # 1. File export generates a .txt report in logs_dir, reveals it, and redacts secrets.
+    r_file = client.post(
+        "/api/desktop/diagnostics/export",
+        headers=_AUTH,
+        json={
+            "mode": "file",
+            "error_message": f"请查看日志: {quick_log}",
+            "log_path": str(outside_secret),
+            "reveal": True,
+        },
+    )
+    assert r_file.status_code == 200
+    body = r_file.json()
+    assert body["ok"] is True
+    assert body["mode"] == "file"
+    assert body["filename"].startswith("egg-relay-diagnostic-")
+    assert body["filename"].endswith(".txt")
+    assert body["revealed"] is True
+    assert revealed_files == [body["path"]]
+
+    exported_text = (paths.logs_dir / body["filename"]).read_text(encoding="utf-8")
+    assert exported_text == body["content"]
+    assert "Requesting new quick Tunnel on trycloudflare.com" in exported_text
+    assert "gateway started ok" in exported_text
+    # Secrets, cookies, tokens, and outside files must never appear.
+    for forbidden in (
+        "TOP_SECRET_OUTSIDE_DATA",
+        "secret-sid-123",
+        "secret-sapi-456",
+        "my-secret-bearer-token",
+        "bbbbbbbbbbbbbbbb",
+        "sk-friend-secret-123456",
+        "secret-query-val",
+        "web-pw",
+        "admin-pw",
+        "sk-aistudio-test",
+    ):
+        assert forbidden not in exported_text
+    assert "[REDACTED]" in exported_text
+    # Email is masked rather than printed in full.
+    assert "a@example.com" not in exported_text
+    assert "a***@example.com" in exported_text
+
+    # 2. Clipboard mode writes sanitized text directly to clipboard.
+    r_clip = client.post(
+        "/api/desktop/diagnostics/export",
+        headers=_AUTH,
+        json={"mode": "clipboard", "log_path": str(quick_log)},
+    )
+    assert r_clip.status_code == 200
+    clip_body = r_clip.json()
+    assert clip_body["mode"] == "clipboard"
+    assert copied_reports and copied_reports[-1] == clip_body["content"]
+    assert "Requesting new quick Tunnel on trycloudflare.com" in copied_reports[-1]
+
+    # 3. Invalid mode rejected and UI exposes export controls.
+    assert (
+        client.post(
+            "/api/desktop/diagnostics/export",
+            headers=_AUTH,
+            json={"mode": "zip"},
+        ).status_code
+        == 400
+    )
+    html = client.get("/").text
+    assert "/api/desktop/diagnostics/export" in html
+    assert "导出 .txt 发群" in html
+    assert "复制脱敏日志" in html
+    assert "导出诊断报告 (.txt)" in html
+
+
 def test_hub_activate_endpoint_requires_auth_and_triggers_callback(tmp_path):
     paths = resolve_app_paths(tmp_path / "activate-hub")
     paths.ensure_user_dirs()

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import os
+import sys
 from typing import Any
 
 import pytest
@@ -249,7 +251,7 @@ def test_app_closing_minimizes_to_tray_and_request_exit_order(tmp_path):
     assert events == []
 
 
-def test_tray_menu_labels_and_callback_dispatch(tmp_path):
+def test_tray_menu_labels_and_callback_dispatch(tmp_path, monkeypatch):
     actions: list[str] = []
     tray = TrayController(
         resolve_app_paths(tmp_path / "tray-data"),
@@ -269,7 +271,37 @@ def test_tray_menu_labels_and_callback_dispatch(tmp_path):
     image = tray._load_image()
     assert getattr(image, "size", (0, 0)) == (256, 256) or image.size[0] > 0
 
-    menu = tray.build_menu()
+    try:
+        menu = tray.build_menu()
+    except Exception as exc:
+        if not sys.platform.startswith("linux") or os.environ.get("DISPLAY"):
+            raise
+        if "Display" not in type(exc).__name__ and "display" not in str(exc).lower():
+            raise
+        import types
+
+        class _StubMenuItem:
+            def __init__(self, text, action=None, default=False):
+                self.text = text
+                self._action = action
+                self.default = default
+
+            def __call__(self, icon=None):
+                if callable(self._action):
+                    self._action(icon, self)
+
+        class _StubMenu:
+            SEPARATOR = object()
+
+            def __init__(self, *items):
+                self.items = items
+
+        monkeypatch.setitem(
+            sys.modules,
+            "pystray",
+            types.SimpleNamespace(Menu=_StubMenu, MenuItem=_StubMenuItem),
+        )
+        menu = tray.build_menu()
     items = list(menu.items)
     texts: list[str] = []
     for item in items:
