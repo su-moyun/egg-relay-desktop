@@ -5,7 +5,9 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import hmac
+import json
 import os
+import re
 import signal
 import socket
 import subprocess
@@ -150,6 +152,131 @@ def _format_http_error(prefix: str, response: httpx.Response) -> str:
     if len(detail) > 600:
         detail = detail[:600] + "..."
     return f"{prefix}: HTTP {response.status_code} {detail}".rstrip()
+
+
+_QUICK_URL_EXTRACT_RE = re.compile(
+    r"https://(?!api\.)[a-z0-9-]+\.trycloudflare\.com", re.IGNORECASE
+)
+_QUICK_REG_CHECK_RE = re.compile(r"Registered tunnel connection\b")
+
+
+def _select_latest_quick_log(target: Path) -> Path | None:
+    if target.is_file():
+        return target
+    if not target.is_dir():
+        return None
+    candidates = [
+        target / name for name in ("quick-gw.log", "quick-gw.alt.log") if (target / name).is_file()
+    ]
+    if not candidates:
+        return None
+    return max(candidates, key=lambda p: p.stat().st_mtime_ns)
+
+
+def inspect_quick_tunnel_log(target: Path) -> dict[str, Any]:
+    """Parse structured JSON or text lines from ``quick-gw.log`` for diagnostics."""
+    log_file = _select_latest_quick_log(Path(target))
+    result: dict[str, Any] = {
+        "log_file": str(log_file) if log_file is not None else "",
+        "url": "",
+        "registered": False,
+        "last_error": "",
+        "suggested_protocol": "",
+        "stalled_at_request": False,
+    }
+    if log_file is None:
+        return result
+    try:
+        text = log_file.read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return result
+    if not text.strip():
+        return result
+
+    url_match = _QUICK_URL_EXTRACT_RE.search(text)
+    if url_match:
+        result["url"] = url_match.group(0).rstrip("/")
+    result["registered"] = bool(_QUICK_REG_CHECK_RE.search(text))
+
+    last_error = ""
+    suggested_protocol = ""
+    saw_request = False
+    udp_failed = False
+    tcp_passed = False
+
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        if "Requesting new quick Tunnel" in line:
+            saw_request = True
+        parsed: dict[str, Any] | None = None
+        if line.startswith("{") and line.endswith("}"):
+            with contextlib.suppress(ValueError, TypeError):
+                obj = json.loads(line)
+                if isinstance(obj, dict):
+                    parsed = obj
+        if parsed is not None:
+            level = str(parsed.get("level") or "").strip().lower()
+            msg = str(parsed.get("message") or "").strip()
+            err = str(parsed.get("error") or "").strip()
+            details = str(parsed.get("details") or "").strip()
+            component = str(parsed.get("component") or "").strip()
+            status = str(parsed.get("status") or "").strip().lower()
+            sug = str(parsed.get("suggested_protocol") or "").strip().lower()
+            if sug in ("quic", "http2"):
+                suggested_protocol = sug
+            if component == "UDP Connectivity" and status == "fail":
+                udp_failed = True
+            if component == "TCP Connectivity" and status == "pass":
+                tcp_passed = True
+            if level == "error":
+                if msg and err:
+                    last_error = f"{msg}: {err}"
+                else:
+                    last_error = err or msg or line
+            elif status == "fail" and details:
+                last_error = last_error or f"{component}: {details}"
+            continue
+
+        low = line.lower()
+        if "udp connectivity" in low and "fail" in low:
+            udp_failed = True
+        if "tcp connectivity" in low and "pass" in low:
+            tcp_passed = True
+        if any(
+            marker in low
+            for marker in (
+                "err ",
+                "tls handshake with edge error",
+                "unable to establish connection",
+                "failed to dial",
+                "failed to request quick tunnel",
+                "context deadline exceeded",
+                "no recent network activity",
+                "serve tunnel error",
+                "connection refused",
+                "connection reset",
+                "i/o timeout",
+            )
+        ):
+            last_error = line
+
+    if not suggested_protocol and udp_failed and tcp_passed:
+        suggested_protocol = "http2"
+    if not suggested_protocol and last_error:
+        low_err = last_error.lower()
+        if "quic" in low_err or "no recent network activity" in low_err:
+            suggested_protocol = "http2"
+        elif "tls handshake with edge error" in low_err or "eof" in low_err:
+            suggested_protocol = "quic"
+
+    result["last_error"] = last_error
+    result["suggested_protocol"] = suggested_protocol
+    result["stalled_at_request"] = bool(
+        saw_request and not result["url"] and not result["registered"] and not last_error
+    )
+    return result
 
 
 class RelaySupervisor:
@@ -797,7 +924,13 @@ class RelaySupervisor:
 
         protocol = str(data.get("protocol") or "").strip().lower()
         last_error = str(data.get("last_error") or data.get("error") or "")
-        return {
+        suggested_protocol = ""
+        if not last_error or (running and not registered):
+            local_info = inspect_quick_tunnel_log(self.paths.cloudflared_dir)
+            if not last_error:
+                last_error = str(local_info.get("last_error") or "")
+            suggested_protocol = str(local_info.get("suggested_protocol") or "")
+        status_dict: dict[str, Any] = {
             "url": url,
             "api_url": api_url,
             "running": running,
@@ -806,11 +939,15 @@ class RelaySupervisor:
             "protocol": protocol,
             "last_error": last_error,
         }
+        if suggested_protocol:
+            status_dict["suggested_protocol"] = suggested_protocol
+        return status_dict
 
     def rotate_quick_tunnel(self, protocol: str | None = None) -> dict[str, Any]:
-        """Ask the gateway to rotate the quick tunnel, optionally with protocol."""
+        """Ask the gateway to rotate the quick tunnel, with auto protocol fallback."""
         payload: dict[str, Any] | None = None
         params: dict[str, Any] | None = None
+        normalized: str | None = None
         if protocol is not None:
             normalized = str(protocol).strip().lower()
             if normalized not in CLOUDFLARED_PROTOCOLS:
@@ -818,13 +955,64 @@ class RelaySupervisor:
             payload = {"protocol": normalized}
             # 同时带 query 与 JSON body，兼容新旧网关的不同读取方式。
             params = {"protocol": normalized}
-        return self._gateway_json(
-            "POST",
-            "/__gateway/quick-url/rotate",
-            params=params,
-            json_body=payload,
-            timeout=35.0,
-        )
+        try:
+            return self._gateway_json(
+                "POST",
+                "/__gateway/quick-url/rotate",
+                params=params,
+                json_body=payload,
+                timeout=50.0,
+            )
+        except RuntimeError as exc:
+            err_text = str(exc)
+            local_info = inspect_quick_tunnel_log(self.paths.cloudflared_dir)
+            suggested = str(local_info.get("suggested_protocol") or "").strip().lower()
+            local_err = str(local_info.get("last_error") or "").strip()
+            combined_low = f"{err_text}\n{local_err}".lower()
+
+            if not suggested:
+                if "quic" in combined_low or "no recent network activity" in combined_low:
+                    suggested = "http2"
+                elif "tls handshake with edge error" in combined_low or "eof" in combined_low:
+                    suggested = "quic"
+
+            can_fallback = normalized in (None, "auto")
+            if can_fallback and suggested in ("http2", "quic"):
+                self._log(
+                    f"quick tunnel rotate failed under auto; retrying with protocol={suggested} "
+                    f"(reason={local_err or err_text[:120]})"
+                )
+                try:
+                    retried = self._gateway_json(
+                        "POST",
+                        "/__gateway/quick-url/rotate",
+                        params={"protocol": suggested},
+                        json_body={"protocol": suggested},
+                        timeout=35.0,
+                    )
+                    if isinstance(retried, dict) and not retried.get("protocol"):
+                        retried["protocol"] = suggested
+                    return retried
+                except RuntimeError as retry_exc:
+                    exc = retry_exc
+                    err_text = str(retry_exc)
+                    local_info = inspect_quick_tunnel_log(self.paths.cloudflared_dir)
+                    local_err = str(local_info.get("last_error") or "").strip()
+
+            hints: list[str] = []
+            if local_err and local_err not in err_text:
+                hints.append(f"日志报错：{local_err}")
+            if local_info.get("stalled_at_request"):
+                hints.append(
+                    "停在请求 trycloudflare.com（cloudflared 不读取 HTTP_PROXY 环境变量，"
+                    "请检查是否开启 TUN 并确认分流规则未设置 PROCESS-NAME,cloudflared.exe,DIRECT）"
+                )
+            elif suggested in ("http2", "quic"):
+                proto_label = "HTTP/2" if suggested == "http2" else suggested.upper()
+                hints.append(f"建议在协议下拉框手动切为 {proto_label} 重试")
+            if hints:
+                raise RuntimeError(f"{err_text}（{'；'.join(hints)}）") from exc
+            raise
 
     def stop_quick_tunnel(self) -> dict[str, Any]:
         """Ask the gateway to stop the quick tunnel and clear the URL file."""

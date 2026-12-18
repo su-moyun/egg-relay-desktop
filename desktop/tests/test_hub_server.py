@@ -885,6 +885,24 @@ def test_hub_diagnostic_export_sanitization_and_discord_txt(hub_env, tmp_path, m
     assert clip_body["mode"] == "clipboard"
     assert copied_reports and copied_reports[-1] == clip_body["content"]
     assert "Requesting new quick Tunnel on trycloudflare.com" in copied_reports[-1]
+    assert "cloudflared 不读取 HTTP_PROXY 环境变量" in exported_text
+
+    # Diagnostic report enriches JSON QUIC errors and suggests HTTP/2 when gateway last_error is blank.
+    quick_log.write_text(
+        '{"level":"error","error":"failed to dial to edge with quic: timeout: no recent network activity","message":"Failed to dial a quic connection"}\n'
+        '{"level":"info","hard_fail":false,"suggested_protocol":"http2","message":"precheck complete"}\n',
+        encoding="utf-8",
+    )
+    fake.quick_last_error = ""
+    r_quic_diag = client.post(
+        "/api/desktop/diagnostics/export",
+        headers=_AUTH,
+        json={"mode": "clipboard"},
+    )
+    assert r_quic_diag.status_code == 200
+    diag_content = r_quic_diag.json()["content"]
+    assert "Failed to dial a quic connection" in diag_content
+    assert "协议切换为 HTTP/2" in diag_content
 
     # 3. Invalid mode rejected and UI exposes export controls.
     assert (

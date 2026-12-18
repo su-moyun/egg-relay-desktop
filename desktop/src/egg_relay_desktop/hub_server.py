@@ -61,7 +61,7 @@ from .proxy import (
     probe_local_proxy_ports,
     test_google_connectivity,
 )
-from .supervisor import RelaySupervisor, find_free_port
+from .supervisor import RelaySupervisor, find_free_port, inspect_quick_tunnel_log
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -351,6 +351,9 @@ def build_diagnostic_report(
     qt = status.get("quick_tunnel")
     if not isinstance(qt, Mapping):
         qt = {}
+    local_qt = inspect_quick_tunnel_log(paths.cloudflared_dir)
+    qt_last_error = str(qt.get("last_error") or local_qt.get("last_error") or "").strip()
+    qt_suggested = str(qt.get("suggested_protocol") or local_qt.get("suggested_protocol") or "").strip()
     accounts = status.get("google_accounts")
     account_count = len(accounts) if isinstance(accounts, list) else 0
     account_summaries = []
@@ -385,11 +388,23 @@ def build_diagnostic_report(
             f"隧道协议配置: {getattr(cfg, 'cloudflared_protocol', 'auto')}",
             f"隧道代理模式: {getattr(cfg, 'cloudflared_proxy_mode', 'direct')}",
             f"Quick Tunnel: running={bool(qt.get('running'))}, registered={bool(qt.get('registered'))}, connections={qt.get('connections', 0)}, protocol={qt.get('protocol', '')}",
-            f"Quick Tunnel 最近错误: {qt.get('last_error') or '无'}",
+            f"Quick Tunnel 最近错误: {qt_last_error or '无'}",
             f"已导入账号数: {account_count}" + (f" [{', '.join(account_summaries)}]" if account_summaries else ""),
             f"已配置分发密钥数: {key_count}",
         ]
     )
+
+    if local_qt.get("stalled_at_request"):
+        lines.append(
+            "诊断提示: cloudflared 停在 Requesting new quick Tunnel on trycloudflare.com..."
+            "（cloudflared 不读取 HTTP_PROXY 环境变量，请开启代理 TUN 模式并检查未配置 "
+            "PROCESS-NAME,cloudflared.exe,DIRECT 或直连 trycloudflare.com 的规则）"
+        )
+    elif qt_suggested:
+        proto_label = "HTTP/2" if qt_suggested.lower() == "http2" else qt_suggested.upper()
+        lines.append(
+            f"诊断提示: 当前网络预检/报错建议将隧道协议切换为 {proto_label}（如 QUIC 超时而 TCP HTTP/2 连通正常）"
+        )
 
     state_errors = status.get("errors")
     if isinstance(state_errors, Mapping) and state_errors:
@@ -1192,8 +1207,10 @@ class HubServer:
             else rotator()
         )
         url = ""
+        active_protocol = ""
         if isinstance(result, Mapping):
             url = str(result.get("url") or result.get("quick_url") or "")
+            active_protocol = str(result.get("protocol") or "").strip().lower()
         quick_tunnel: dict[str, Any] = {}
         status_getter = getattr(self.supervisor, "get_quick_tunnel_status", None)
         if callable(status_getter):
@@ -1202,23 +1219,38 @@ class HubServer:
                 if isinstance(raw_status, Mapping):
                     quick_tunnel = dict(raw_status)
                     url = url or str(quick_tunnel.get("url") or "")
+                    active_protocol = active_protocol or str(quick_tunnel.get("protocol") or "").strip().lower()
         if not url:
             getter = getattr(self.supervisor, "get_quick_tunnel_url", None)
             if callable(getter):
                 with contextlib.suppress(Exception):
                     url = str(getter() or "")
+        configured_protocol = normalize_cloudflared_protocol(
+            requested_protocol or getattr(settings, "cloudflared_protocol", "auto")
+        )
+        effective_protocol = (
+            active_protocol
+            if active_protocol in CLOUDFLARED_PROTOCOLS
+            else configured_protocol
+        )
+        fallback_note = (
+            f"（已自动切换 {effective_protocol.upper()}）"
+            if url and requested_protocol in (None, "auto") and effective_protocol != "auto"
+            else ""
+        )
         return {
             "ok": True,
             "url": url,
-            "protocol": requested_protocol
-            or normalize_cloudflared_protocol(
-                getattr(settings, "cloudflared_protocol", "auto")
-            ),
+            "protocol": effective_protocol,
             "cloudflared_proxy_mode": normalize_cloudflared_proxy_mode(
                 getattr(settings, "cloudflared_proxy_mode", "direct")
             ),
             "quick_tunnel": quick_tunnel,
-            "message": "临时公网隧道已开启" if url else "已请求开启临时公网隧道",
+            "message": (
+                f"临时公网隧道已开启{fallback_note}"
+                if url
+                else "已请求开启临时公网隧道"
+            ),
         }
 
     def stop_tunnel(self) -> dict[str, Any]:
@@ -2024,19 +2056,19 @@ footer { text-align: center; color: var(--muted); font-size: 12px; margin-top: 2
       <div class="form-row" style="margin-top: 12px">
         <label for="tunnel-protocol">临时公网隧道协议</label>
         <select id="tunnel-protocol">
-          <option value="auto">自动（auto）</option>
+          <option value="auto">自动（auto，失败自动尝试 HTTP/2）</option>
           <option value="quic">QUIC（推荐 TUN 代理）</option>
-          <option value="http2">HTTP/2</option>
+          <option value="http2">HTTP/2（已分配域名但未注册连接时选此项）</option>
         </select>
-        <div class="hint">Clash Verge TUN 等虚拟网卡环境若 HTTP/2 出现 TLS handshake timeout / EOF 连接失败，请选择 QUIC。</div>
+        <div class="hint">若提示「已分配 trycloudflare.com 但未收到 Registered tunnel connection」（UDP/QUIC 被节点或网络拦截），请切为 <b>HTTP/2</b>；若 HTTP/2 报 TLS EOF，请切为 <b>QUIC</b>。</div>
       </div>
       <div class="form-row">
         <label for="tunnel-proxy-mode">临时公网隧道网络方式</label>
         <select id="tunnel-proxy-mode">
           <option value="direct">直连 / TUN 模式（默认，清空代理变量）</option>
-          <option value="follow">跟随桌面网络代理（直连卡在 trycloudflare.com 时选此项）</option>
+          <option value="follow">跟随桌面网络代理（仅传递给支持的封装层）</option>
         </select>
-        <div class="hint">默认直连（适合裸连或已开 Clash TUN）；若未开 TUN 且直连卡在 Requesting new quick Tunnel on trycloudflare.com 超时，可切为「跟随桌面网络代理」并建议搭配 HTTP/2 协议重试。</div>
+        <div class="hint">注意：内置 cloudflared 原生不读取 HTTP_PROXY 环境变量，需依赖本机直连或 Clash TUN 路由。若卡在 Requesting new quick Tunnel，请开启 TUN 模式，并检查 Clash 分流规则<b>不要</b>包含 <code>PROCESS-NAME,cloudflared.exe,DIRECT</code>。</div>
       </div>
       <div class="row-actions">
         <button class="btn primary" onclick="openAdmin()">打开统一 Web 控制台</button>

@@ -566,3 +566,104 @@ def test_supervisor_cloudflared_proxy_mode_env_and_restart(tmp_path, monkeypatch
     assert restarted == []
     assert supervisor.update_cloudflared_proxy_mode("follow") is True
     assert restarted == ["gw"]
+
+
+def test_quick_tunnel_json_log_inspection_and_auto_http2_fallback(tmp_path, monkeypatch):
+    from egg_relay_desktop.supervisor import inspect_quick_tunnel_log
+
+    paths = resolve_app_paths(tmp_path / "qt-fallback")
+    paths.ensure_user_dirs()
+    quick_log = paths.cloudflared_dir / "quick-gw.log"
+    quick_log.write_text(
+        "\n".join(
+            [
+                '{"level":"info","time":"2026-12-18T18:49:09Z","message":"Requesting new quick Tunnel on trycloudflare.com..."}',
+                '{"level":"info","time":"2026-12-18T18:49:12Z","message":"|  https://ranges-dod-scanning-theta.trycloudflare.com  |"}',
+                '{"level":"error","event":0,"ip":"198.18.0.59","connIndex":0,"error":"failed to dial to edge with quic: timeout: no recent network activity","time":"2026-12-18T18:49:17Z","message":"Failed to dial a quic connection"}',
+                '{"level":"info","component":"UDP Connectivity","status":"fail","details":"QUIC connection failed","message":"precheck"}',
+                '{"level":"info","component":"TCP Connectivity","status":"pass","details":"HTTP/2 connection successful","message":"precheck"}',
+                '{"level":"info","hard_fail":false,"suggested_protocol":"http2","message":"precheck complete"}',
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    parsed = inspect_quick_tunnel_log(paths.cloudflared_dir)
+    assert parsed["url"] == "https://ranges-dod-scanning-theta.trycloudflare.com"
+    assert parsed["registered"] is False
+    assert parsed["suggested_protocol"] == "http2"
+    assert parsed["stalled_at_request"] is False
+    assert "Failed to dial a quic connection" in parsed["last_error"]
+    assert "no recent network activity" in parsed["last_error"]
+
+    supervisor = RelaySupervisor(
+        paths,
+        settings=DesktopSettings(proxy_mode="direct", cloudflared_protocol="auto"),
+        secrets=_dummy_secrets(),
+    )
+    supervisor._ai_port = 18080
+    supervisor._gateway_port = 13001
+
+    calls: list[tuple[str, str, dict]] = []
+
+    def fake_gateway_json(method, path, **kwargs):
+        calls.append((method, path, kwargs))
+        if path == "/__gateway/quick-url":
+            return {
+                "success": True,
+                "url": "",
+                "running": False,
+                "registered": False,
+                "connections": 0,
+                "protocol": "",
+                "last_error": "",
+            }
+        if path == "/__gateway/quick-url/rotate":
+            if len([c for c in calls if c[1] == "/__gateway/quick-url/rotate"]) == 1:
+                raise RuntimeError(
+                    "gateway POST /__gateway/quick-url/rotate 失败: HTTP 504 "
+                    "20 秒内未完成临时隧道连接注册"
+                )
+            return {
+                "success": True,
+                "url": "https://recovered-http2.trycloudflare.com",
+                "api_url": "https://recovered-http2.trycloudflare.com/v1",
+                "protocol": "http2",
+            }
+        return {}
+
+    monkeypatch.setattr(supervisor, "_gateway_json", fake_gateway_json)
+
+    # get_quick_tunnel_status enriches empty gateway last_error from local quick-gw.log.
+    status = supervisor.get_quick_tunnel_status()
+    assert "Failed to dial a quic connection" in status["last_error"]
+    assert status["suggested_protocol"] == "http2"
+
+    # rotate_quick_tunnel() detects QUIC failure and automatically retries with http2.
+    rotated = supervisor.rotate_quick_tunnel("auto")
+    assert rotated["url"] == "https://recovered-http2.trycloudflare.com"
+    assert rotated["protocol"] == "http2"
+    rotate_calls = [c for c in calls if c[1] == "/__gateway/quick-url/rotate"]
+    assert len(rotate_calls) == 2
+    assert rotate_calls[0][2]["timeout"] == 50.0
+    assert rotate_calls[0][2]["json_body"] == {"protocol": "auto"}
+    assert rotate_calls[1][2]["json_body"] == {"protocol": "http2"}
+
+    # Stalled Requesting new quick Tunnel log emits Clash/TUN guidance when rotate fails.
+    quick_log.write_text(
+        '{"level":"info","time":"2026-12-18T18:53:05Z","message":"Thank you for trying Cloudflare Tunnel."}\n'
+        '{"level":"info","time":"2026-12-18T18:53:05Z","message":"Requesting new quick Tunnel on trycloudflare.com..."}\n',
+        encoding="utf-8",
+    )
+    stalled = inspect_quick_tunnel_log(paths.cloudflared_dir)
+    assert stalled["stalled_at_request"] is True
+
+    def fail_stalled(method, path, **kwargs):
+        raise RuntimeError(
+            "gateway POST /__gateway/quick-url/rotate 失败: HTTP 504 20 秒内没拿到新临时地址"
+        )
+
+    monkeypatch.setattr(supervisor, "_gateway_json", fail_stalled)
+    with pytest.raises(RuntimeError, match="PROCESS-NAME,cloudflared\\.exe,DIRECT"):
+        supervisor.rotate_quick_tunnel("auto")
