@@ -1,0 +1,1126 @@
+"""Channel B: embedded WebView2 login window (runs in its own subprocess).
+
+The parent process never passes secrets on the command line. It writes a
+protected temporary JSON parameter file (owner-only ACL via
+:func:`secrets_mgr.write_private_text`), launches
+``worker_entry --login-window --params-file <path>`` and waits for the child
+to write a result JSON file and exit.
+
+Inside the child, the login window:
+    * uses an isolated ``storage_path`` with ``private_mode=False``;
+    * sets ``WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS=--proxy-server=...`` before
+      creating the WebView2 control when a non-direct proxy is configured;
+    * collects cookies from all three Google domains via pythonnet on the
+      WinForms UI thread (``CoreWebView2.CookieManager.GetCookiesAsync``),
+      falling back to ``window.get_cookies()`` when needed;
+    * polls every 2 seconds for a logged-in AI Studio page + credentials,
+      imports into aistudio-api and writes the account summary to the result
+      file, then closes the window.
+
+The login window is intended for interactive Google sign-in, so it runs in the
+foreground subprocess and is assigned to the parent's :class:`ProcessGuard`
+job object.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import json
+import logging
+import os
+import secrets as _secrets
+import subprocess
+import sys
+import threading
+import time
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any, Mapping, Sequence
+
+from .config_init import build_worker_base_env
+from .constants import GOOGLE_COOKIE_URLS
+from .cookie_capture import (
+    AI_STUDIO_URL,
+    DEFAULT_NAME_PREFIX,
+    collect_cookies_by_source,
+    filter_cookies,
+    format_cookie,
+    has_login_credentials,
+    import_cookies_to_aistudio,
+    is_aistudio_logged_in_url,
+)
+from .paths import AppPaths, is_frozen, resolve_app_paths
+from .process_guard import ProcessGuard
+from .proxy import normalize_proxy_url
+from .secrets_mgr import write_private_text
+
+_LOGGER = logging.getLogger(__name__)
+
+LOGIN_PARAMS_ENV = "EGG_RELAY_LOGIN_PARAMS"
+LOGIN_PARAMS_PREFIX = "login-params-"
+LOGIN_RESULT_PREFIX = "login-result-"
+DEFAULT_LOGIN_TIMEOUT = 600.0
+LOGIN_POLL_INTERVAL = 2.0
+LOGIN_WINDOW_TITLE = "登录 Google AI Studio（登录后将自动采集导入） - Egg Relay"
+_WEBVIEW_PROXY_ENV = "WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS"
+_DIRECT_PROXY_TOKENS = frozenset({"", "direct", "none", "off"})
+
+
+# ---------------------------------------------------------------------------
+# WebView2 / pywebview cookie normalization helpers (pure, unit-testable)
+# ---------------------------------------------------------------------------
+
+
+def _truthy(value: Any) -> bool:
+    if isinstance(value, bool):
+        return value
+    if value is None:
+        return False
+    return str(value).strip().lower() in ("1", "true", "yes", "on")
+
+
+def _normalize_same_site_webview(raw: Any) -> str:
+    if raw is None:
+        return "unspecified"
+    if isinstance(raw, (int, float)):
+        # CoreWebView2CookieSameSiteKind: 0=None/unset, 1=Lax, 2=Strict.
+        value = int(raw)
+        if value == 1:
+            return "lax"
+        if value == 2:
+            return "strict"
+        return "unspecified"
+    text = str(raw).strip().lower()
+    if text in ("1", "lax"):
+        return "lax"
+    if text in ("2", "strict"):
+        return "strict"
+    if text in ("none", "no_restriction", "no_restriction"):
+        return "no_restriction"
+    return "unspecified"
+
+
+def _extract_expires_value(raw: Any) -> Any:
+    """Normalize a .NET/WebView2 expiry (DateTime, epoch or string) for the parser."""
+    if raw is None:
+        return None
+    if isinstance(raw, (int, float, str)):
+        return raw
+    try:
+        year = int(getattr(raw, "Year"))
+        if year <= 1:
+            return "0001-01-01T00:00:00Z"
+        text = raw.ToUniversalTime().ToString("o")
+        return str(text)
+    except Exception:  # noqa: BLE001 - fall back to string representation
+        return str(raw)
+
+
+def _morsel_to_raw(morsel: Any, fallback_name: str = "") -> dict[str, Any]:
+    """Convert a ``SimpleCookie`` Morsel (or dict) into a raw cookie mapping."""
+    has_morsel_attrs = hasattr(morsel, "key") and hasattr(morsel, "value")
+    if not has_morsel_attrs and isinstance(morsel, Mapping):
+        return dict(morsel)
+
+    def _attr(key: str) -> str:
+        try:
+            return str(morsel[key])
+        except Exception:  # noqa: BLE001
+            return ""
+
+    name = str(getattr(morsel, "key", "") or fallback_name)
+    value = str(getattr(morsel, "value", ""))
+    return {
+        "name": name,
+        "value": value,
+        "domain": _attr("domain"),
+        "path": _attr("path") or "/",
+        "expires": _attr("expires"),
+        "secure": _truthy(_attr("secure")),
+        "httpOnly": _truthy(_attr("httponly")),
+        "sameSite": _attr("samesite"),
+    }
+
+
+def normalize_window_get_cookies(raw_cookies: Any) -> list[dict[str, Any]]:
+    """Normalize ``window.get_cookies()`` output (SimpleCookie/Morsel/dict list).
+
+    pywebview returns a list of ``http.cookies.SimpleCookie`` objects (each
+    mapping a single cookie name to a Morsel) or dicts on other backends.
+    """
+    if raw_cookies is None:
+        return []
+    if isinstance(raw_cookies, Mapping):
+        raw_cookies = [raw_cookies]
+    if not isinstance(raw_cookies, (list, tuple)):
+        raw_cookies = [raw_cookies]
+
+    normalized: list[dict[str, Any]] = []
+    for item in raw_cookies:
+        if item is None:
+            continue
+        if hasattr(item, "key") and hasattr(item, "value"):
+            normalized.append(_morsel_to_raw(item, str(getattr(item, "key", ""))))
+            continue
+        if isinstance(item, Mapping):
+            if "name" in item:
+                normalized.append(dict(item))
+                continue
+            # Mapping of name -> Morsel / value.
+            for name, value in item.items():
+                if hasattr(value, "value") and hasattr(value, "key"):
+                    normalized.append(_morsel_to_raw(value, str(name)))
+                else:
+                    normalized.append(
+                        {"name": str(name), "value": str(value or "")}
+                    )
+            continue
+        values = getattr(item, "values", None)
+        if callable(values):
+            try:
+                for morsel in item.values():
+                    normalized.append(
+                        _morsel_to_raw(
+                            morsel, str(getattr(morsel, "key", "") or "")
+                        )
+                    )
+                continue
+            except Exception:  # noqa: BLE001
+                pass
+        if hasattr(item, "key") and hasattr(item, "value"):
+            normalized.append(_morsel_to_raw(item, str(getattr(item, "key", ""))))
+    return normalized
+
+
+# ---------------------------------------------------------------------------
+# Startup params / result files
+# ---------------------------------------------------------------------------
+
+
+def build_login_params(
+    *,
+    ai_url: str,
+    web_password: str,
+    proxy: str | None = None,
+    storage_dir: Path | str,
+    result_file: Path | str,
+    start_url: str = AI_STUDIO_URL,
+    timeout: float = DEFAULT_LOGIN_TIMEOUT,
+    name_prefix: str = DEFAULT_NAME_PREFIX,
+) -> dict[str, Any]:
+    """Build the JSON-serializable startup parameter mapping."""
+    return {
+        "ai_url": str(ai_url or "").strip(),
+        "web_password": str(web_password or "").strip(),
+        "proxy": (str(proxy).strip() if proxy else ""),
+        "storage_dir": str(storage_dir),
+        "result_file": str(result_file),
+        "start_url": str(start_url or AI_STUDIO_URL),
+        "timeout": float(timeout),
+        "name_prefix": str(name_prefix or DEFAULT_NAME_PREFIX),
+    }
+
+
+def load_login_params_file(params_file: Path | str) -> dict[str, Any]:
+    """Read and immediately delete the protected login params JSON file."""
+    path = Path(params_file)
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, json.JSONDecodeError) as exc:
+        raise ValueError(f"无法读取登录参数文件: {exc}") from exc
+    finally:
+        with contextlib.suppress(OSError):
+            path.unlink()
+    if not isinstance(data, dict):
+        raise ValueError("登录参数文件格式无效")
+    return data
+
+
+def write_login_result(result_file: Path | str | None, result: Mapping[str, Any]) -> Path | None:
+    """Persist the login result JSON with owner-only permissions."""
+    if not result_file:
+        return None
+    target = Path(result_file)
+    payload = dict(result)
+    payload.setdefault(
+        "timestamp", datetime.now(UTC).strftime("%Y-%m-%d %H:%M:%S")
+    )
+    try:
+        return write_private_text(
+            target, json.dumps(payload, ensure_ascii=False, indent=2)
+        )
+    except OSError as exc:
+        _LOGGER.warning("写入登录结果文件失败: %s", exc)
+        return None
+
+
+def _effective_pythonpath(paths: AppPaths) -> str:
+    parts: list[str] = []
+    desktop_src = Path(__file__).resolve().parent.parent  # desktop/src
+    if not is_frozen() and desktop_src.is_dir():
+        parts.append(str(desktop_src))
+    existing = str(os.environ.get("PYTHONPATH") or "")
+    for item in existing.split(os.pathsep):
+        if item and item not in parts:
+            parts.append(item)
+    return os.pathsep.join(parts)
+
+
+def _login_window_command(params_file: Path, python_executable: str) -> list[str]:
+    if is_frozen():
+        return [
+            python_executable,
+            "--login-window",
+            "--params-file",
+            str(params_file),
+        ]
+    return [
+        python_executable,
+        "-m",
+        "egg_relay_desktop.worker_entry",
+        "--login-window",
+        "--params-file",
+        str(params_file),
+    ]
+
+
+def _kill_process_tree(proc: subprocess.Popen[bytes]) -> None:
+    if proc.poll() is not None:
+        return
+    if os.name == "nt":
+        with contextlib.suppress(Exception):
+            subprocess.run(
+                ["taskkill", "/PID", str(proc.pid), "/T", "/F"],
+                capture_output=True,
+                timeout=8,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                check=False,
+            )
+    else:
+        with contextlib.suppress(Exception):
+            import signal
+
+            os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
+    with contextlib.suppress(Exception):
+        proc.wait(timeout=5.0)
+    if proc.poll() is None:
+        with contextlib.suppress(Exception):
+            proc.kill()
+        with contextlib.suppress(Exception):
+            proc.wait(timeout=3.0)
+
+
+def launch_login_window(
+    paths: AppPaths | None = None,
+    *,
+    ai_base_url: str,
+    web_password: str,
+    proxy_url: str | None = None,
+    storage_dir: Path | str | None = None,
+    timeout: float = DEFAULT_LOGIN_TIMEOUT,
+    name_prefix: str = DEFAULT_NAME_PREFIX,
+    guard: ProcessGuard | None = None,
+    python_executable: str | None = None,
+    base_env: Mapping[str, str] | None = None,
+    result_file: Path | str | None = None,
+    params_file: Path | str | None = None,
+    start_url: str = AI_STUDIO_URL,
+) -> dict[str, Any]:
+    """Spawn the ``--login-window`` subprocess and wait for its result.
+
+    Secrets are written to a protected temp JSON file and removed after use.
+    The spawned process is assigned to ``guard`` (a temporary
+    :class:`ProcessGuard` is created when none is supplied). Waiting is bounded
+    by ``timeout``; on timeout the whole process tree is terminated.
+    """
+    resolved = paths or resolve_app_paths()
+    resolved.ensure_user_dirs()
+
+    ai_url = str(ai_base_url or "").strip().rstrip("/")
+    password = str(web_password or "").strip()
+    if not ai_url:
+        raise ValueError("ai_base_url 不能为空")
+    if not password:
+        raise ValueError("web_password 不能为空")
+
+    token = _secrets.token_hex(8)
+    params_path = (
+        Path(params_file)
+        if params_file is not None
+        else resolved.tmp_dir / f"{LOGIN_PARAMS_PREFIX}{token}.json"
+    )
+    result_path = (
+        Path(result_file)
+        if result_file is not None
+        else resolved.tmp_dir / f"{LOGIN_RESULT_PREFIX}{token}.json"
+    )
+    with contextlib.suppress(OSError):
+        result_path.unlink()
+
+    profile_dir = (
+        Path(storage_dir)
+        if storage_dir is not None
+        else resolved.browser_profiles_dir / "webview_login"
+    )
+    params = build_login_params(
+        ai_url=ai_url,
+        web_password=password,
+        proxy=proxy_url,
+        storage_dir=profile_dir,
+        result_file=result_path,
+        start_url=start_url,
+        timeout=timeout,
+        name_prefix=name_prefix,
+    )
+    write_private_text(
+        params_path, json.dumps(params, ensure_ascii=False, indent=2)
+    )
+
+    env = dict(base_env) if base_env is not None else build_worker_base_env()
+    env["PYTHONUTF8"] = "1"
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
+    pythonpath = _effective_pythonpath(resolved)
+    if pythonpath:
+        env["PYTHONPATH"] = pythonpath
+    env.pop(LOGIN_PARAMS_ENV, None)
+
+    command = _login_window_command(
+        params_path, python_executable or sys.executable
+    )
+    popen_kwargs: dict[str, Any] = {
+        "env": env,
+        "cwd": str(resolved.user_data_dir),
+        "stdin": subprocess.DEVNULL,
+    }
+    if os.name == "nt":
+        popen_kwargs["creationflags"] = getattr(
+            subprocess, "CREATE_NO_WINDOW", 0
+        )
+    else:
+        popen_kwargs["start_new_session"] = True
+
+    owns_guard = guard is None
+    active_guard = guard if guard is not None else ProcessGuard()
+    proc: subprocess.Popen[bytes] | None = None
+    timed_out = False
+    try:
+        log_path = resolved.logs_dir / "login-window.log"
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        log_handle = log_path.open("ab")
+        popen_kwargs["stdout"] = log_handle
+        popen_kwargs["stderr"] = log_handle
+        try:
+            proc = subprocess.Popen(command, **popen_kwargs)
+            active_guard.assign_process(proc)
+            deadline = time.monotonic() + max(5.0, float(timeout))
+            while proc.poll() is None and time.monotonic() < deadline:
+                time.sleep(0.2)
+            if proc.poll() is None:
+                timed_out = True
+                _kill_process_tree(proc)
+        finally:
+            with contextlib.suppress(Exception):
+                log_handle.close()
+        returncode = proc.poll() if proc is not None else -1
+    except Exception as exc:  # noqa: BLE001 - surface as structured result
+        with contextlib.suppress(Exception):
+            if proc is not None:
+                _kill_process_tree(proc)
+        return {
+            "ok": False,
+            "status": "error",
+            "message": f"启动内嵌登录窗口失败: {exc}",
+            "accounts": [],
+            "imported_count": 0,
+            "exit_code": -1,
+        }
+    finally:
+        with contextlib.suppress(OSError):
+            params_path.unlink()
+        if owns_guard:
+            with contextlib.suppress(Exception):
+                active_guard.close()
+
+    if timed_out:
+        with contextlib.suppress(OSError):
+            result_path.unlink()
+        return {
+            "ok": False,
+            "status": "timeout",
+            "message": "内嵌登录窗口等待超时",
+            "accounts": [],
+            "imported_count": 0,
+            "exit_code": returncode,
+        }
+
+    result: dict[str, Any] = {}
+    if result_path.is_file():
+        try:
+            decoded = json.loads(result_path.read_text(encoding="utf-8"))
+            if isinstance(decoded, dict):
+                result = decoded
+        except (OSError, ValueError, json.JSONDecodeError):
+            result = {}
+    with contextlib.suppress(OSError):
+        result_path.unlink()
+
+    if not result:
+        if returncode == 0:
+            result = {
+                "ok": True,
+                "status": "success",
+                "message": "内嵌登录窗口已完成",
+                "accounts": [],
+                "imported_count": 0,
+            }
+        elif returncode == 2:
+            result = {
+                "ok": False,
+                "status": "cancelled",
+                "message": "已关闭登录窗口，未导入账号",
+                "accounts": [],
+                "imported_count": 0,
+            }
+        else:
+            result = {
+                "ok": False,
+                "status": "error",
+                "message": f"内嵌登录窗口异常退出 (exit={returncode})",
+                "accounts": [],
+                "imported_count": 0,
+            }
+    result["exit_code"] = returncode
+    return result
+
+
+# ---------------------------------------------------------------------------
+# Worker side: login window controller
+# ---------------------------------------------------------------------------
+
+
+def _apply_webview2_proxy_env(proxy: str | None) -> str:
+    """Set ``WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS`` for non-direct proxies."""
+    raw = str(proxy or "").strip()
+    if raw.lower() in _DIRECT_PROXY_TOKENS:
+        return ""
+    normalized = normalize_proxy_url(raw)
+    if not normalized:
+        return ""
+    if normalized.startswith("socks5h://"):
+        normalized = "socks5://" + normalized[len("socks5h://") :]
+    flag = f"--proxy-server={normalized}"
+    existing = str(os.environ.get(_WEBVIEW_PROXY_ENV) or "").strip()
+    if flag not in existing.split():
+        os.environ[_WEBVIEW_PROXY_ENV] = (
+            f"{existing} {flag}".strip() if existing else flag
+        )
+    return normalized
+
+
+def _menu_classes(webview_module: Any) -> tuple[Any, Any, Any] | None:
+    menu_mod = getattr(webview_module, "menu", None)
+    if menu_mod is None:
+        return None
+    menu_cls = getattr(menu_mod, "Menu", None)
+    action_cls = getattr(menu_mod, "MenuAction", None) or getattr(
+        menu_mod, "MenuItem", None
+    )
+    separator_cls = getattr(menu_mod, "MenuSeparator", None) or getattr(
+        menu_mod, "Separator", None
+    )
+    if menu_cls is None or action_cls is None:
+        return None
+    return menu_cls, action_cls, separator_cls
+
+
+class _LoginApi:
+    """JS bridge exposed as ``window.pywebview.api`` inside the login window."""
+
+    def __init__(self, controller: LoginWindowController) -> None:
+        self._controller = controller
+
+    def sync_now(self) -> dict[str, Any]:
+        self._controller.request_manual_sync()
+        return {"ok": True, "message": "正在提取 Cookie，请稍候..."}
+
+
+class LoginWindowController:
+    """Owns the embedded WebView2 login window and its cookie polling loop."""
+
+    def __init__(self, params: Mapping[str, Any]) -> None:
+        self.ai_url = str(params.get("ai_url") or "").strip().rstrip("/")
+        self.web_password = str(params.get("web_password") or "").strip()
+        self.proxy = str(params.get("proxy") or "").strip()
+        self.storage_dir = Path(str(params.get("storage_dir") or "")).expanduser()
+        self.result_file = params.get("result_file")
+        self.start_url = str(params.get("start_url") or AI_STUDIO_URL)
+        self.timeout = float(params.get("timeout") or DEFAULT_LOGIN_TIMEOUT)
+        self.name_prefix = str(
+            params.get("name_prefix") or DEFAULT_NAME_PREFIX
+        )
+        if not self.ai_url:
+            raise ValueError("ai_url 不能为空")
+        if not self.web_password:
+            raise ValueError("web_password 不能为空")
+        if self.proxy.lower() not in _DIRECT_PROXY_TOKENS:
+            # Validate early so bad config fails before opening the window.
+            self.proxy = normalize_proxy_url(self.proxy) or ""
+
+        self._window: Any = None
+        self._stop_event = threading.Event()
+        self._done_event = threading.Event()
+        self._manual_sync_event = threading.Event()
+        self._state_lock = threading.Lock()
+        self._last_cookie_count = 0
+        self._last_attempt_fingerprint = ""
+        self._last_attempt_at = 0.0
+        self._last_message = ""
+        self._result: dict[str, Any] = {
+            "ok": False,
+            "status": "cancelled",
+            "message": "登录窗口已关闭，未导入账号",
+            "accounts": [],
+            "imported_count": 0,
+            "cookie_count": 0,
+        }
+
+    # ------------------------------------------------------------------ properties
+
+    @property
+    def result(self) -> dict[str, Any]:
+        with self._state_lock:
+            return dict(self._result)
+
+    @property
+    def window(self) -> Any:
+        return self._window
+
+    # ------------------------------------------------------------------ lifecycle
+
+    def request_manual_sync(self) -> None:
+        """Trigger an immediate cookie extraction (from JS bridge/menu)."""
+        self._manual_sync_event.set()
+
+    def request_stop(self) -> None:
+        self._stop_event.set()
+
+    def _close_window(self) -> None:
+        window = self._window
+        if window is None:
+            return
+        for action in ("destroy", "hide"):
+            method = getattr(window, action, None)
+            if callable(method):
+                try:
+                    method()
+                    break
+                except Exception:  # noqa: BLE001
+                    continue
+
+    def run(self) -> dict[str, Any]:
+        """Create the WebView2 window, run pywebview and return the result."""
+        self.storage_dir.mkdir(parents=True, exist_ok=True)
+        _apply_webview2_proxy_env(self.proxy)
+
+        import webview  # imported lazily so tests/headless can import module
+
+        icon_path = ""
+        paths = resolve_app_paths()
+        for candidate in (paths.icon_ico, paths.icon_png):
+            if candidate is not None and candidate.is_file():
+                icon_path = str(candidate)
+                break
+
+        api = _LoginApi(self)
+        menu = None
+        classes = _menu_classes(webview)
+        if classes is not None:
+            menu_cls, action_cls, separator_cls = classes
+            items: list[Any] = [
+                action_cls("我已登录，立即提取 Cookie", self.request_manual_sync),
+                action_cls("取消登录并关闭窗口", self._request_cancel),
+            ]
+            if separator_cls is not None:
+                items.insert(1, separator_cls())
+            with contextlib.suppress(Exception):
+                menu = [menu_cls("工具", items)]
+
+        create_kwargs: dict[str, Any] = {
+            "title": LOGIN_WINDOW_TITLE,
+            "url": self.start_url,
+            "js_api": api,
+            "width": 1000,
+            "height": 780,
+            "min_size": (780, 560),
+            "confirm_close": False,
+            "text_select": True,
+            "background_color": "#FFFFFF",
+        }
+        window = None
+        try:
+            if menu is not None:
+                window = webview.create_window(menu=menu, **create_kwargs)
+            else:
+                window = webview.create_window(**create_kwargs)
+        except TypeError:
+            # Older pywebview without create_window(menu=...) support.
+            window = webview.create_window(**create_kwargs)
+        self._window = window
+        window.events.loaded += self._on_loaded
+        window.events.closed += self._on_closed
+
+        poll_thread = threading.Thread(
+            target=self._poll_loop,
+            name="egg-relay-login-poll",
+            daemon=True,
+        )
+        poll_thread.start()
+
+        start_kwargs: dict[str, Any] = {
+            "private_mode": False,
+            "storage_path": str(self.storage_dir),
+        }
+        if icon_path:
+            start_kwargs["icon"] = icon_path
+        try:
+            webview.start(**start_kwargs)
+        finally:
+            self._stop_event.set()
+            self._done_event.set()
+            poll_thread.join(timeout=2.0)
+        return self.result
+
+    def _request_cancel(self) -> None:
+        with self._state_lock:
+            if self._result.get("status") != "success":
+                self._result = {
+                    "ok": False,
+                    "status": "cancelled",
+                    "message": "已取消登录并关闭窗口",
+                    "accounts": [],
+                    "imported_count": 0,
+                    "cookie_count": self._last_cookie_count,
+                }
+        self._stop_event.set()
+        self._close_window()
+
+    def _on_closed(self) -> None:
+        self._stop_event.set()
+        self._done_event.set()
+
+    def _on_loaded(self) -> None:
+        self._inject_login_banner()
+
+    # ------------------------------------------------------------------ UI helpers
+
+    def _inject_login_banner(self) -> None:
+        """Inject a non-intrusive floating bar with a manual extraction button."""
+        window = self._window
+        if window is None:
+            return
+        banner_js = """
+(function() {
+  try {
+    if (document.getElementById('egg-relay-login-bar')) return;
+    var bar = document.createElement('div');
+    bar.id = 'egg-relay-login-bar';
+    bar.textContent = '登录 AI Studio 后将自动采集导入';
+    bar.onclick = function() {
+      try {
+        if (window.pywebview && window.pywebview.api && window.pywebview.api.sync_now) {
+          window.pywebview.api.sync_now();
+          bar.textContent = '正在提取 Cookie...';
+        }
+      } catch (e) {}
+    };
+    bar.style.cssText = 'position:fixed;z-index:2147483647;left:50%;bottom:18px;' +
+      'transform:translateX(-50%);padding:10px 18px;border-radius:999px;' +
+      'background:#1d4ed8;color:#fff;font:14px/1.4 system-ui,sans-serif;' +
+      'box-shadow:0 6px 24px rgba(0,0,0,.25);cursor:pointer;user-select:none;';
+    (document.body || document.documentElement).appendChild(bar);
+  } catch (e) {}
+})();
+"""
+        with contextlib.suppress(Exception):
+            window.evaluate_js(banner_js)
+
+    def _current_url(self) -> str:
+        window = self._window
+        if window is None:
+            return ""
+        getter = getattr(window, "get_current_url", None)
+        if callable(getter):
+            try:
+                url = getter()
+                if url:
+                    return str(url)
+            except Exception:  # noqa: BLE001
+                pass
+        try:
+            url = window.evaluate_js("window.location.href")
+            return str(url or "")
+        except Exception:  # noqa: BLE001
+            return ""
+
+    # ------------------------------------------------------------------ CookieManager
+
+    @staticmethod
+    def _find_core_webview(native: Any) -> Any:
+        candidates = [
+            getattr(native, "browser", None),
+            getattr(native, "webview", None),
+            getattr(native, "web_view", None),
+            native,
+        ]
+        for obj in candidates:
+            if obj is None:
+                continue
+            core = getattr(obj, "CoreWebView2", None)
+            if core is not None:
+                return core
+            for attr in ("webview", "web_view", "browser"):
+                nested = getattr(obj, attr, None)
+                if nested is None:
+                    continue
+                core = getattr(nested, "CoreWebView2", None)
+                if core is not None:
+                    return core
+        return None
+
+    @staticmethod
+    def _invoke_on_ui(native: Any, func: Any) -> None:
+        """Run ``func`` on the WinForms UI thread, waiting briefly for completion."""
+        invoke_required = bool(getattr(native, "InvokeRequired", False))
+        if not invoke_required:
+            func()
+            return
+        try:
+            from System import Func, Type
+
+            native.Invoke(Func[Type](func))
+            return
+        except Exception as exc:  # noqa: BLE001
+            raise RuntimeError(f"无法在 UI 线程执行 Cookie 查询: {exc}") from exc
+
+    @staticmethod
+    def _core_cookie_to_raw(cookie: Any) -> dict[str, Any]:
+        return {
+            "name": str(getattr(cookie, "Name", "") or ""),
+            "value": str(getattr(cookie, "Value", "") or ""),
+            "domain": str(getattr(cookie, "Domain", "") or ""),
+            "path": str(getattr(cookie, "Path", "/") or "/"),
+            "expires": _extract_expires_value(getattr(cookie, "Expires", None)),
+            "session": bool(getattr(cookie, "IsSession", False)),
+            "secure": bool(getattr(cookie, "IsSecure", False)),
+            "httpOnly": bool(getattr(cookie, "IsHttpOnly", False)),
+            "sameSite": _normalize_same_site_webview(
+                getattr(cookie, "SameSite", None)
+            ),
+        }
+
+    def _collect_cookie_manager(self, url: str, timeout: float = 9.0) -> list[dict[str, Any]]:
+        """Query ``CoreWebView2.CookieManager.GetCookiesAsync(url)`` on the UI thread."""
+        window = self._window
+        native = getattr(window, "native", None) if window is not None else None
+        if native is None:
+            raise RuntimeError("WebView2 窗口尚未就绪")
+
+        holder: dict[str, Any] = {}
+
+        def _on_ui() -> None:
+            try:
+                from System.Windows.Forms import Application
+
+                core = self._find_core_webview(native)
+                if core is None:
+                    raise RuntimeError("未找到 WebView2 CoreWebView2 实例")
+                manager = core.CookieManager
+                task = manager.GetCookiesAsync(url)
+                deadline = time.monotonic() + timeout
+                while not bool(task.IsCompleted) and time.monotonic() < deadline:
+                    Application.DoEvents()
+                    time.sleep(0.01)
+                if not bool(task.IsCompleted):
+                    raise TimeoutError("GetCookiesAsync 超时")
+                if bool(task.IsFaulted):
+                    raise RuntimeError(f"GetCookiesAsync 失败: {task.Exception}")
+                cookie_list = task.Result
+                items: list[dict[str, Any]] = []
+                count = int(getattr(cookie_list, "Count", 0) or 0)
+                if count:
+                    for index in range(count):
+                        items.append(self._core_cookie_to_raw(cookie_list[index]))
+                else:
+                    try:
+                        for cookie in cookie_list:
+                            items.append(self._core_cookie_to_raw(cookie))
+                    except Exception:  # noqa: BLE001
+                        pass
+                holder["items"] = items
+            except Exception as exc:  # noqa: BLE001
+                holder["error"] = exc
+
+        self._invoke_on_ui(native, _on_ui)
+        if "error" in holder:
+            raise RuntimeError(str(holder["error"]))
+        return list(holder.get("items") or [])
+
+    def _collect_window_get_cookies(self) -> list[dict[str, Any]]:
+        window = self._window
+        if window is None:
+            return []
+        getter = getattr(window, "get_cookies", None)
+        if not callable(getter):
+            return []
+        try:
+            raw = getter()
+        except Exception as exc:  # noqa: BLE001
+            _LOGGER.debug("window.get_cookies() 兜底失败: %s", exc)
+            return []
+        return normalize_window_get_cookies(raw)
+
+    def collect_cookies(self) -> list[dict[str, Any]]:
+        """Collect filtered Google cookies from all three domains.
+
+        Primary path: pythonnet CookieManager queries for each domain URL.
+        Fallback path: ``window.get_cookies()`` merged when primary results
+        are missing or lack login credentials.
+        """
+        buckets: dict[str, list[dict[str, Any]]] = {}
+        errors: list[str] = []
+        for url in GOOGLE_COOKIE_URLS:
+            try:
+                buckets[url] = self._collect_cookie_manager(url)
+            except Exception as exc:  # noqa: BLE001
+                errors.append(str(exc))
+                buckets[url] = []
+        if errors:
+            _LOGGER.debug("CookieManager 部分查询失败: %s", errors)
+        cookies = collect_cookies_by_source(buckets)
+
+        if not has_login_credentials(cookies):
+            fallback_raw = self._collect_window_get_cookies()
+            if fallback_raw:
+                try:
+                    current_url = self._current_url()
+                except Exception:  # noqa: BLE001
+                    current_url = ""
+                fallback_filtered = filter_cookies(
+                    fallback_raw,
+                    source_url=(
+                        current_url
+                        if current_url.startswith("http")
+                        else None
+                    ),
+                    dedup="name",
+                )
+                seen = {
+                    (
+                        str(item.get("name") or ""),
+                        str(item.get("domain") or "").lower(),
+                        str(item.get("path") or "/"),
+                    )
+                    for item in cookies
+                }
+                for item in fallback_filtered:
+                    key = (
+                        str(item.get("name") or ""),
+                        str(item.get("domain") or "").lower(),
+                        str(item.get("path") or "/"),
+                    )
+                    if key in seen:
+                        continue
+                    seen.add(key)
+                    cookies.append(item)
+        return cookies
+
+    # ------------------------------------------------------------------ polling / import
+
+    def _do_import(self, cookies: Sequence[Mapping[str, Any]]) -> bool:
+        try:
+            accounts = import_cookies_to_aistudio(
+                self.ai_url,
+                self.web_password,
+                list(cookies),
+                self.name_prefix,
+            )
+        except Exception as exc:  # noqa: BLE001 - keep window open for retry
+            message = str(exc)
+            _LOGGER.warning("内嵌登录窗口导入失败: %s", message)
+            with self._state_lock:
+                self._last_message = message
+                self._result = {
+                    "ok": False,
+                    "status": "error",
+                    "message": message,
+                    "accounts": [],
+                    "imported_count": 0,
+                    "cookie_count": len(cookies),
+                }
+            return False
+        imported_count = len(accounts)
+        message = f"成功导入 {imported_count} 个 Google 账号"
+        with self._state_lock:
+            self._last_message = message
+            self._result = {
+                "ok": True,
+                "status": "success",
+                "message": message,
+                "accounts": accounts,
+                "imported_count": imported_count,
+                "cookie_count": len(cookies),
+            }
+        self._stop_event.set()
+        self._done_event.set()
+        with contextlib.suppress(Exception):
+            write_login_result(self.result_file, self.result)
+        self._close_window()
+        return True
+
+    def _cookie_fingerprint(self, cookies: Sequence[Mapping[str, Any]]) -> str:
+        pairs = sorted(
+            f"{item.get('name')}={item.get('value')}" for item in cookies
+        )
+        return "|".join(pairs)
+
+    def _set_waiting_result(self, message: str, cookie_count: int) -> None:
+        with self._state_lock:
+            if self._result.get("status") == "success":
+                return
+            self._last_message = message
+            self._result = {
+                "ok": False,
+                "status": "waiting",
+                "message": message,
+                "accounts": [],
+                "imported_count": 0,
+                "cookie_count": cookie_count,
+            }
+
+    def _poll_loop(self) -> None:
+        deadline = time.monotonic() + max(30.0, self.timeout)
+        while not self._stop_event.is_set():
+            if time.monotonic() >= deadline:
+                with self._state_lock:
+                    self._result = {
+                        "ok": False,
+                        "status": "timeout",
+                        "message": "等待 Google 登录超时，请重新打开登录窗口",
+                        "accounts": [],
+                        "imported_count": 0,
+                        "cookie_count": self._last_cookie_count,
+                    }
+                self._stop_event.set()
+                self._close_window()
+                return
+
+            manual = self._manual_sync_event.is_set()
+            if manual:
+                self._manual_sync_event.clear()
+
+            if not manual:
+                current_url = self._current_url()
+                if not is_aistudio_logged_in_url(current_url):
+                    message = "请在窗口中完成 Google 登录（停留在 AI Studio 后自动采集）"
+                    self._set_waiting_result(message, self._last_cookie_count)
+                    if self._stop_event.wait(LOGIN_POLL_INTERVAL):
+                        return
+                    continue
+
+            try:
+                cookies = self.collect_cookies()
+            except Exception as exc:  # noqa: BLE001
+                _LOGGER.warning("登录窗口采集 Cookie 失败: %s", exc)
+                self._set_waiting_result(
+                    f"读取 Cookie 失败: {exc}", self._last_cookie_count
+                )
+                if self._stop_event.wait(LOGIN_POLL_INTERVAL):
+                    return
+                continue
+
+            self._last_cookie_count = len(cookies)
+            if not has_login_credentials(cookies):
+                self._set_waiting_result(
+                    "已检测到页面，但尚未拿到完整登录 Cookie，请确认已登录 Google 账号"
+                    if manual
+                    else "等待 Google 登录凭据...",
+                    self._last_cookie_count,
+                )
+                if self._stop_event.wait(LOGIN_POLL_INTERVAL):
+                    return
+                continue
+
+            fingerprint = self._cookie_fingerprint(cookies)
+            now = time.monotonic()
+            if (
+                not manual
+                and fingerprint == self._last_attempt_fingerprint
+                and now - self._last_attempt_at < 15.0
+            ):
+                if self._stop_event.wait(LOGIN_POLL_INTERVAL):
+                    return
+                continue
+            self._last_attempt_fingerprint = fingerprint
+            self._last_attempt_at = now
+            if self._do_import(cookies):
+                return
+            if self._stop_event.wait(LOGIN_POLL_INTERVAL):
+                return
+
+    def _request_cancel_from_menu(self) -> None:
+        self._request_cancel()
+
+
+# ---------------------------------------------------------------------------
+# Worker entry
+# ---------------------------------------------------------------------------
+
+
+def _exit_code_for_result(result: Mapping[str, Any]) -> int:
+    if result.get("ok") or result.get("status") == "success":
+        return 0
+    status = str(result.get("status") or "")
+    if status in ("cancelled", "closed", "timeout"):
+        return 2
+    return 1
+
+
+def run_login_window(params_file: str | None = None) -> int:
+    """Entry point for ``worker_entry --login-window``; returns a process code."""
+    source = params_file or (os.environ.get(LOGIN_PARAMS_ENV) or "").strip()
+    if not source:
+        _LOGGER.error("缺少登录参数文件 (--params-file)")
+        return 1
+    try:
+        params = load_login_params_file(source)
+    except Exception as exc:  # noqa: BLE001
+        _LOGGER.error("读取登录参数失败: %s", exc)
+        return 1
+
+    result_file = params.get("result_file")
+    controller: LoginWindowController | None = None
+    try:
+        controller = LoginWindowController(params)
+        result = controller.run()
+    except Exception as exc:  # noqa: BLE001
+        if controller is not None:
+            result = controller.result
+        else:
+            result = {
+                "ok": False,
+                "status": "error",
+                "message": f"登录窗口启动失败: {exc}",
+                "accounts": [],
+                "imported_count": 0,
+                "cookie_count": 0,
+            }
+        result = {
+            **result,
+            "ok": False,
+            "status": "error",
+            "message": str(exc),
+        }
+        write_login_result(result_file, result)
+        return 1
+    write_login_result(result_file, result)
+    return _exit_code_for_result(result)

@@ -1,0 +1,23 @@
+# Runtime dependencies for the Egg Relay desktop package and the bundled
+# aistudio-api / gateway workers.
+fastapi>=0.115.0
+uvicorn[standard]>=0.30.0
+httpx[http2,socks]>=0.27.0
+python-dotenv>=1.0.0
+PyYAML>=6.0.0
+pydantic>=2.0.0
+python-multipart>=0.0.9
+websockets>=12.0
+Pillow>=10.0.0
+
+# Desktop GUI extras (main window, login window, system tray):
+# pywebview 6.2.1 requires proxy-tools (sdist only); build.ps1 installs with
+# `--no-binary proxy-tools` so the resolver does not silently fall back to an
+# older pywebview (3.4) release.
+pywebview==6.2.1
+pystray>=0.19.5
+pythonnet>=3.0.0 ; sys_platform == "win32"
+
+# Build / test-only dependencies (installed by desktop/build.ps1):
+# pyinstaller>=6.0
+# pytest>=8.0.0

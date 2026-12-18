@@ -1,0 +1,704 @@
+"""Unit tests for the local desktop wizard Hub server API and security."""
+
+from __future__ import annotations
+
+import contextlib
+import json
+import re
+import threading
+import time
+
+import pytest
+from fastapi.testclient import TestClient
+
+from egg_relay_desktop import hub_server
+from egg_relay_desktop.config_init import DesktopSettings
+from egg_relay_desktop.hub_server import HubServer
+from egg_relay_desktop.paths import resolve_app_paths
+from egg_relay_desktop.secrets_mgr import SecretsBundle
+
+_TOKEN = "test-hub-token"
+_AUTH = {"X-Egg-Desktop-Token": _TOKEN}
+
+
+class FakeSupervisor:
+    """Duck-typed supervisor for Hub tests (no real worker processes)."""
+
+    def __init__(self) -> None:
+        self.settings = DesktopSettings(
+            proxy_mode="custom",
+            proxy_url="http://127.0.0.1:7890",
+            wizard_completed=False,
+            start_page="hub",
+            minimize_to_tray=True,
+        )
+        self.secrets = SecretsBundle(
+            web_password="web-pw",
+            admin_password="admin-pw",
+            upstream_api_key="sk-aistudio-test",
+            admin_secret="a" * 64,
+            admin_portal_token="b" * 16,
+        )
+        self.ai_base_url = "http://127.0.0.1:18080"
+        self.gateway_base_url = "http://127.0.0.1:13001"
+        self.is_running = True
+        self.worker_pids = {"aistudio-api": 1234, "gateway": 5678}
+        self.accounts = [
+            {"id": "acc-1", "name": "Google Account 1", "email": "a@example.com", "tier": "Free"}
+        ]
+        self.keys = [
+            {"id": 7, "name": "friend-a", "key": "sk-friend-a", "status": 1}
+        ]
+        self.quick_url = ""
+        self.quick_registered = False
+        self.quick_connections = 0
+        self.quick_protocol = "auto"
+        self.quick_last_error = ""
+        self.calls: list[tuple] = []
+
+    def get_quick_tunnel_status(self):
+        url = self.quick_url
+        return {
+            "url": url,
+            "api_url": f"{url}/v1" if url else "",
+            "running": bool(url),
+            "registered": bool(self.quick_registered),
+            "connections": int(self.quick_connections),
+            "protocol": self.quick_protocol,
+            "last_error": self.quick_last_error,
+        }
+
+    def get_runtime_status(self):
+        quick_status = self.get_quick_tunnel_status()
+        return {
+            "running": bool(self.is_running),
+            "ai_port": 18080,
+            "gateway_port": 13001,
+            "ai_base_url": self.ai_base_url,
+            "gateway_base_url": self.gateway_base_url,
+            "api_base_url": f"{self.gateway_base_url}/v1",
+            "ai_pid": self.worker_pids.get("aistudio-api"),
+            "gateway_pid": self.worker_pids.get("gateway"),
+            "ai_healthy": True,
+            "gateway_healthy": True,
+            "proxy_mode": self.settings.proxy_mode,
+            "proxy_url": self.settings.proxy_url,
+            "effective_proxy": self.effective_proxy(),
+            "public_info": {
+                "gateway_url": self.gateway_base_url,
+                "api_base_url": f"{self.gateway_base_url}/v1",
+                "admin_url": f"{self.gateway_base_url}/admin",
+                "quick_tunnel_url": self.quick_url,
+            },
+            "google_accounts": list(self.accounts),
+            "quick_tunnel_url": self.quick_url,
+            "quick_tunnel": quick_status,
+            "api_keys": list(self.keys),
+            "errors": {},
+        }
+
+    def effective_proxy(self):
+        if self.settings.proxy_mode == "direct":
+            return "direct"
+        if self.settings.proxy_mode == "custom":
+            return self.settings.proxy_url
+        return "http://sys-proxy:8080"
+
+    def update_proxy(self, proxy_mode: str, proxy_url: str = ""):
+        self.calls.append(("update_proxy", proxy_mode, proxy_url))
+        self.settings.proxy_mode = proxy_mode
+        self.settings.proxy_url = proxy_url
+
+    def restart_aistudio(self):
+        self.calls.append(("restart_aistudio",))
+
+    def create_api_key(self, name: str):
+        new_id = max((int(item["id"]) for item in self.keys), default=0) + 1
+        item = {
+            "id": new_id,
+            "name": name,
+            "key": f"sk-{name}-{new_id}",
+            "status": 1,
+        }
+        self.keys.append(item)
+        self.calls.append(("create_api_key", name))
+        return dict(item)
+
+    def toggle_api_key(self, token_id: int):
+        for item in self.keys:
+            if int(item["id"]) == int(token_id):
+                item["status"] = 2 if item.get("status") != 2 else 1
+                self.calls.append(("toggle_api_key", int(token_id)))
+                return dict(item)
+        raise RuntimeError("密钥不存在")
+
+    def rotate_quick_tunnel(self, protocol=None):
+        self.quick_url = "https://demo-quick.trycloudflare.com"
+        self.quick_registered = True
+        self.quick_connections = 1
+        self.quick_protocol = protocol or self.settings.cloudflared_protocol or "auto"
+        self.quick_last_error = ""
+        self.calls.append(
+            ("rotate_quick_tunnel", protocol) if protocol else ("rotate_quick_tunnel",)
+        )
+        return {"success": True, "url": self.quick_url}
+
+    def stop_quick_tunnel(self):
+        self.quick_url = ""
+        self.quick_registered = False
+        self.quick_connections = 0
+        self.quick_last_error = ""
+        self.calls.append(("stop_quick_tunnel",))
+        return {"success": True}
+
+    def get_quick_tunnel_url(self):
+        return self.quick_url
+
+    def list_google_accounts(self):
+        return list(self.accounts)
+
+
+@pytest.fixture
+def hub_env(tmp_path):
+    paths = resolve_app_paths(tmp_path / "hub-data")
+    paths.ensure_user_dirs()
+    fake = FakeSupervisor()
+    opened: list[str] = []
+    hub = HubServer(
+        paths,
+        fake,
+        hub_token=_TOKEN,
+        on_open_admin=lambda url: opened.append(url),
+    )
+    client = TestClient(hub.app, base_url=f"http://127.0.0.1:{hub.port}")
+    try:
+        yield hub, fake, paths, client, opened
+    finally:
+        with contextlib.suppress(Exception):
+            client.close()
+        with contextlib.suppress(Exception):
+            hub.stop()
+
+
+def test_hub_security_token_host_origin_and_html(hub_env):
+    hub, fake, paths, client, opened = hub_env
+
+    # Missing/invalid token and non-loopback Host are rejected.
+    r = client.get("/api/desktop/state")
+    assert r.status_code == 401
+    assert r.json()["error"] == "missing_token"
+    assert client.get(
+        "/api/desktop/state", headers={"X-Egg-Desktop-Token": "wrong-token"}
+    ).status_code == 403
+    assert "access-control-allow-origin" not in {
+        key.lower() for key in r.headers
+    }
+    r_host = client.get("/api/desktop/state", headers={**_AUTH, "Host": "evil.example"})
+    assert r_host.status_code == 403
+    assert r_host.json()["error"] == "forbidden_host"
+    r_origin = client.get(
+        "/api/desktop/state", headers={**_AUTH, "Origin": "http://evil.example"}
+    )
+    assert r_origin.status_code == 403
+    assert r_origin.json()["error"] == "forbidden_origin"
+
+    # Same-origin with a valid token succeeds.
+    r_ok = client.get(
+        "/api/desktop/state",
+        headers={**_AUTH, "Origin": f"http://127.0.0.1:{hub.port}"},
+    )
+    assert r_ok.status_code == 200
+    data = r_ok.json()
+    assert data["ok"] is True
+    # Secrets are never exposed through state.
+    assert "web-pw" not in r_ok.text
+    assert "admin-pw" not in r_ok.text
+    assert "sk-aistudio-test" not in r_ok.text
+
+    # HTML embeds the token, has a CSP and no wildcard CORS headers.
+    r_html = client.get("/")
+    assert r_html.status_code == 200
+    assert "Egg Relay 快捷助手" in r_html.text
+    assert f'const HUB_TOKEN = "{_TOKEN}";' in r_html.text
+    assert "QUIC（推荐 TUN 代理）" in r_html.text
+    assert "隧道连接状态" in r_html.text
+    assert "已注册连接" in r_html.text
+    assert "未连接/未注册" in r_html.text
+    kv_b = re.search(r"\.kv-row b \{([^}]*)\}", r_html.text)
+    assert kv_b is not None
+    kv_rule = kv_b.group(1)
+    for expected_prop in (
+        "min-width: 0",
+        "overflow-wrap: anywhere",
+        "word-break: break-all",
+        "text-align: right",
+    ):
+        assert expected_prop in kv_rule
+    assert "content-security-policy" in {k.lower() for k in r_html.headers}
+    assert "access-control-allow-origin" not in {
+        k.lower() for k in r_html.headers
+    }
+    assert r_html.headers.get("cache-control") == "no-store"
+    assert client.get("/", headers={"Host": "evil.example"}).status_code == 403
+    assert client.get("/health").status_code == 200
+
+    # Preflight does not get CORS approval.
+    r_options = client.options("/api/desktop/state")
+    assert r_options.status_code in (401, 403, 405)
+    assert "access-control-allow-origin" not in {
+        k.lower() for k in r_options.headers
+    }
+
+    # Lazy random token generation (not the test override).
+    hub2 = HubServer(paths, fake)
+    try:
+        token_a = hub2.token
+        assert len(token_a) >= 24
+        assert hub2.token == token_a
+        hub3 = HubServer(paths, fake)
+        try:
+            assert hub3.token != token_a
+        finally:
+            hub3.stop()
+    finally:
+        hub2.stop()
+
+
+def test_hub_state_and_proxy_validation(hub_env, monkeypatch):
+    hub, fake, paths, client, opened = hub_env
+
+    state = client.get("/api/desktop/state", headers=_AUTH).json()
+    assert state["services"]["running"] is True
+    assert state["services"]["ai_port"] == 18080
+    assert state["services"]["gateway_port"] == 13001
+    assert state["services"]["ai_healthy"] is True
+    assert state["services"]["gateway_healthy"] is True
+    assert state["local_api_url"] == "http://127.0.0.1:13001/v1"
+    assert state["admin_url"] == "http://127.0.0.1:13001/admin"
+    assert state["accounts"] == fake.accounts
+    assert state["api_keys"] == fake.keys
+    assert state["quick_tunnel_url"] == ""
+    assert state["tunnel_active"] is False
+    assert state["cloudflared_protocol"] == "auto"
+    assert state["quick_tunnel"] == {
+        "url": "",
+        "api_url": "",
+        "running": False,
+        "registered": False,
+        "connections": 0,
+        "protocol": "auto",
+        "last_error": "",
+    }
+    assert state["wizard_completed"] is False
+    assert state["proxy"]["mode"] == "custom"
+    assert state["proxy"]["url"] == "http://127.0.0.1:7890"
+    assert state["proxy"]["effective"] == "http://127.0.0.1:7890"
+    assert "suggestions" in state["proxy"]
+    assert state["login"]["status"] == "idle"
+    assert isinstance(state["extension_dir"], str)
+
+    for payload in (
+        {"mode": "nonsense"},
+        {"mode": "custom", "proxy_url": "   "},
+        {"mode": "custom", "proxy_url": "ftp://127.0.0.1:21"},
+        {"mode": "custom", "proxy_url": "http://bad host:1"},
+    ):
+        r = client.post("/api/desktop/proxy", headers=_AUTH, json=payload)
+        assert r.status_code == 400, payload
+
+    tested: list[str | None] = []
+
+    def fake_connectivity(proxy_url, timeout=8.0):
+        tested.append(proxy_url)
+        return {
+            "ok": True,
+            "status": 200,
+            "latency_ms": 12.5,
+            "proxy_url": proxy_url,
+            "final_url": "https://aistudio.google.com/",
+            "error": "",
+            "error_type": "",
+        }
+
+    monkeypatch.setattr(hub_server, "test_google_connectivity", fake_connectivity)
+    monkeypatch.setattr(
+        hub_server, "detect_system_proxy", lambda: "http://sys-proxy:8080"
+    )
+
+    # Test + save without restart: settings persisted, update_proxy not called.
+    r = client.post(
+        "/api/desktop/proxy",
+        headers=_AUTH,
+        json={
+            "mode": "custom",
+            "proxy_url": "127.0.0.1:7890",
+            "test": True,
+            "save": True,
+            "restart": False,
+        },
+    )
+    assert r.status_code == 200
+    body = r.json()
+    assert body["ok"] is True
+    assert body["saved"] is True
+    assert body["restarted"] is False
+    assert body["proxy_url"] == "http://127.0.0.1:7890"
+    assert body["test"]["ok"] is True
+    assert tested[-1] == "http://127.0.0.1:7890"
+    assert fake.calls == []
+    saved = json.loads(paths.desktop_settings_file.read_text(encoding="utf-8"))
+    assert saved["proxy_mode"] == "custom"
+    assert saved["proxy_url"] == "http://127.0.0.1:7890"
+
+    # Test-only auto mode probes the detected system proxy, doesn't save.
+    r = client.post(
+        "/api/desktop/proxy",
+        headers=_AUTH,
+        json={"mode": "auto", "test": True, "save": False},
+    )
+    assert r.status_code == 200
+    assert r.json()["saved"] is False
+    assert tested[-1] == "http://sys-proxy:8080"
+
+    # Direct mode tests with None (no proxy) and saves + restarts if requested.
+    r = client.post(
+        "/api/desktop/proxy",
+        headers=_AUTH,
+        json={"mode": "direct", "test": True, "save": True, "restart": True},
+    )
+    assert r.status_code == 200
+    assert tested[-1] is None
+    assert ("update_proxy", "direct", "") in fake.calls
+    assert r.json()["restarted"] is True
+
+    # Custom save with restart hot-restarts via supervisor.update_proxy.
+    r = client.post(
+        "/api/desktop/proxy",
+        headers=_AUTH,
+        json={
+            "mode": "custom",
+            "proxy_url": "http://127.0.0.1:7897",
+            "test": False,
+            "save": True,
+            "restart": True,
+        },
+    )
+    assert r.status_code == 200
+    assert ("update_proxy", "custom", "http://127.0.0.1:7897") in fake.calls
+    assert r.json()["restarted"] is True
+
+    state = client.get("/api/desktop/state", headers=_AUTH).json()
+    assert state["proxy"]["mode"] == "custom"
+    assert state["proxy"]["url"] == "http://127.0.0.1:7897"
+
+
+def test_hub_keys_tunnel_wizard_and_tool_actions(hub_env, monkeypatch):
+    hub, fake, paths, client, opened = hub_env
+
+    r = client.post(
+        "/api/desktop/keys/create", headers=_AUTH, json={"name": "小明"}
+    )
+    assert r.status_code == 200
+    created = r.json()["key"]
+    assert created["name"] == "小明"
+    assert created["key"].startswith("sk-")
+    assert ("create_api_key", "小明") in fake.calls
+    assert client.post(
+        "/api/desktop/keys/create", headers=_AUTH, json={"name": "  "}
+    ).status_code == 400
+
+    r = client.post(
+        "/api/desktop/keys/toggle", headers=_AUTH, json={"id": created["id"]}
+    )
+    assert r.status_code == 200
+    assert r.json()["key"]["status"] == 2
+    assert ("toggle_api_key", int(created["id"])) in fake.calls
+    assert client.post(
+        "/api/desktop/keys/toggle", headers=_AUTH, json={"id": "bad"}
+    ).status_code == 400
+
+    # Tunnel start/stop delegates to supervisor and reflects in state.
+    r = client.post("/api/desktop/tunnel/start", headers=_AUTH, json={})
+    assert r.status_code == 200
+    assert r.json()["url"] == "https://demo-quick.trycloudflare.com"
+    assert ("rotate_quick_tunnel",) in fake.calls
+    state = client.get("/api/desktop/state", headers=_AUTH).json()
+    assert state["tunnel_active"] is True
+    assert state["quick_tunnel_url"] == "https://demo-quick.trycloudflare.com"
+    assert state["quick_tunnel"]["registered"] is True
+    assert state["quick_tunnel"]["connections"] == 1
+
+    # Tunnel start with protocol validates, persists to settings and forwards it.
+    r = client.post(
+        "/api/desktop/tunnel/start",
+        headers=_AUTH,
+        json={"protocol": "quic"},
+    )
+    assert r.status_code == 200
+    assert r.json()["protocol"] == "quic"
+    assert ("rotate_quick_tunnel", "quic") in fake.calls
+    assert fake.settings.cloudflared_protocol == "quic"
+    saved = json.loads(paths.desktop_settings_file.read_text(encoding="utf-8"))
+    assert saved["cloudflared_protocol"] == "quic"
+    state = client.get("/api/desktop/state", headers=_AUTH).json()
+    assert state["cloudflared_protocol"] == "quic"
+    assert state["quick_tunnel"]["protocol"] == "quic"
+    assert state["quick_tunnel"]["registered"] is True
+
+    # Invalid protocols are rejected with 400.
+    for bad_protocol in ("bogus", "h2mux"):
+        r_bad = client.post(
+            "/api/desktop/tunnel/start",
+            headers=_AUTH,
+            json={"protocol": bad_protocol},
+        )
+        assert r_bad.status_code == 400
+    # Empty body remains accepted (optional protocol).
+    r_empty = client.post("/api/desktop/tunnel/start", headers=_AUTH)
+    assert r_empty.status_code == 200
+
+    # Last error surfaces through state for diagnostics.
+    fake.quick_last_error = "TLS handshake timeout"
+    fake.quick_registered = False
+    state = client.get("/api/desktop/state", headers=_AUTH).json()
+    assert state["quick_tunnel"]["registered"] is False
+    assert state["quick_tunnel"]["last_error"] == "TLS handshake timeout"
+
+    r = client.post("/api/desktop/tunnel/stop", headers=_AUTH, json={})
+    assert r.status_code == 200
+    assert ("stop_quick_tunnel",) in fake.calls
+    state = client.get("/api/desktop/state", headers=_AUTH).json()
+    assert state["tunnel_active"] is False
+    assert state["quick_tunnel_url"] == ""
+    assert state["quick_tunnel"]["registered"] is False
+
+    # Wizard completion persists settings and honors start_page.
+    r = client.post(
+        "/api/desktop/actions/wizard-done",
+        headers=_AUTH,
+        json={"start_page": "admin"},
+    )
+    assert r.status_code == 200
+    assert r.json()["wizard_completed"] is True
+    assert r.json()["start_page"] == "admin"
+    saved = json.loads(paths.desktop_settings_file.read_text(encoding="utf-8"))
+    assert saved["wizard_completed"] is True
+    assert saved["start_page"] == "admin"
+
+    # Open admin notifies the desktop callback.
+    r = client.post("/api/desktop/actions/open-admin", headers=_AUTH, json={})
+    assert r.status_code == 200
+    body = r.json()
+    assert body["url"] == "http://127.0.0.1:13001/admin"
+    assert body["handled"] is True
+    assert opened == ["http://127.0.0.1:13001/admin"]
+
+    # Open-folder validates targets and uses the platform opener.
+    opened_paths: list[str] = []
+    monkeypatch.setattr(
+        hub_server, "open_folder_path", lambda target: opened_paths.append(str(target))
+    )
+    r = client.post(
+        "/api/desktop/actions/open-folder",
+        headers=_AUTH,
+        json={"target": "data"},
+    )
+    assert r.status_code == 200
+    assert r.json()["path"] == str(paths.data_dir)
+    assert opened_paths == [str(paths.data_dir)]
+    r = client.post(
+        "/api/desktop/actions/open-folder",
+        headers=_AUTH,
+        json={"target": "logs"},
+    )
+    assert r.status_code == 200
+    assert opened_paths[-1] == str(paths.logs_dir)
+    assert client.post(
+        "/api/desktop/actions/open-folder",
+        headers=_AUTH,
+        json={"target": "unknown"},
+    ).status_code == 400
+
+
+def test_hub_import_json_cookie_flow(hub_env, monkeypatch):
+    hub, fake, paths, client, opened = hub_env
+    captured: dict = {}
+
+    def fake_import(ai_base_url, web_password, cookies, name_prefix):
+        captured.update(
+            ai_base_url=ai_base_url,
+            web_password=web_password,
+            cookies=cookies,
+            name_prefix=name_prefix,
+        )
+        return [
+            {"id": "acc-new", "name": f"{name_prefix} 1", "email": "x@example.com"},
+            {"id": "acc-new-2", "name": f"{name_prefix} 2", "email": "y@example.com"},
+        ]
+
+    monkeypatch.setattr(hub_server, "import_cookies_to_aistudio", fake_import)
+    cookies = [
+        {"name": "SID", "value": "sid", "domain": ".google.com"},
+        {"name": "SAPISID", "value": "sapi", "domain": ".google.com"},
+        {"name": "__Secure-1PSID", "value": "psid", "domain": ".google.com"},
+        {"name": "NID", "value": "discard", "domain": ".google.com"},
+    ]
+    r = client.post(
+        "/api/desktop/accounts/import-json",
+        headers=_AUTH,
+        json={"cookies": cookies, "name_prefix": "粘贴前缀"},
+    )
+    assert r.status_code == 200
+    body = r.json()
+    assert body["ok"] is True
+    assert body["imported_count"] == 2
+    assert body["cookie_count"] == 3
+    assert captured["ai_base_url"] == "http://127.0.0.1:18080"
+    assert captured["web_password"] == "web-pw"
+    assert captured["name_prefix"] == "粘贴前缀"
+    assert {c["name"] for c in captured["cookies"]} == {
+        "SID",
+        "SAPISID",
+        "__Secure-1PSID",
+    }
+    assert all("session" in c and "expirationDate" in c for c in captured["cookies"])
+
+    # JSON string paste is also accepted.
+    r = client.post(
+        "/api/desktop/accounts/import-json",
+        headers=_AUTH,
+        json={"cookies": json.dumps(cookies)},
+    )
+    assert r.status_code == 200
+    assert captured["name_prefix"] == "Google Account"
+
+    # Invalid JSON and cookies without credentials are rejected.
+    assert client.post(
+        "/api/desktop/accounts/import-json",
+        headers=_AUTH,
+        json={"cookies": "not json at all"},
+    ).status_code == 400
+    assert client.post(
+        "/api/desktop/accounts/import-json",
+        headers=_AUTH,
+        json={"cookies": [{"name": "SID", "value": "only"}]},
+    ).status_code == 400
+
+
+def test_hub_login_webview_concurrency_and_completion(hub_env, monkeypatch):
+    hub, fake, paths, client, opened = hub_env
+    gate = threading.Event()
+    started = threading.Event()
+    captured: dict = {}
+    callbacks: list[dict] = []
+
+    def fake_launch(launch_paths, **kwargs):
+        captured["paths"] = launch_paths
+        captured.update(kwargs)
+        started.set()
+        gate.wait(timeout=5)
+        return {
+            "ok": True,
+            "status": "success",
+            "message": "成功导入 1 个 Google 账号",
+            "accounts": [{"id": "acc-1-new", "name": "Google Account 1"}],
+            "imported_count": 1,
+            "cookie_count": 6,
+        }
+
+    monkeypatch.setattr(hub_server, "launch_login_window", fake_launch)
+    hub.on_login_complete = lambda result: callbacks.append(dict(result))
+
+    r = client.post("/api/desktop/login/webview", headers=_AUTH, json={})
+    assert r.status_code == 200
+    assert r.json()["started"] is True
+    assert started.wait(3.0)
+
+    # Concurrent re-entry from either channel is rejected with 409.
+    r_busy = client.post("/api/desktop/login/edge", headers=_AUTH, json={})
+    assert r_busy.status_code == 409
+    assert r_busy.json()["error"] == "login_busy"
+
+    status = client.get("/api/desktop/login/status", headers=_AUTH).json()
+    assert status["running"] is True
+    assert status["status"] == "running"
+    assert status["mode"] == "webview"
+
+    gate.set()
+    deadline = time.time() + 5.0
+    while time.time() < deadline:
+        status = client.get("/api/desktop/login/status", headers=_AUTH).json()
+        if not status["running"]:
+            break
+        time.sleep(0.05)
+    assert status["running"] is False
+    assert status["status"] == "success"
+    assert status["ok"] is True
+    assert status["imported_count"] == 1
+    assert status["cookie_count"] == 6
+    assert status["accounts"][0]["id"] == "acc-1-new"
+    assert callbacks and callbacks[-1]["ok"] is True
+    assert captured["ai_base_url"] == "http://127.0.0.1:18080"
+    assert captured["web_password"] == "web-pw"
+    assert captured["proxy_url"] == "http://127.0.0.1:7890"
+    assert captured["paths"] == paths
+
+
+def test_hub_login_edge_channel_and_worker_not_ready(hub_env, monkeypatch):
+    hub, fake, paths, client, opened = hub_env
+    captured: dict = {}
+
+    class FakeCapture:
+        def __init__(self, capture_paths, **kwargs):
+            captured["paths"] = capture_paths
+            captured.update(kwargs)
+
+        def run(self, timeout=None):
+            progress = captured.get("on_progress")
+            if callable(progress):
+                progress(
+                    {
+                        "status": "waiting_login",
+                        "message": "请在浏览器中登录",
+                        "cookie_count": 3,
+                    }
+                )
+            return {
+                "ok": True,
+                "status": "success",
+                "message": "成功导入 1 个 Google 账号",
+                "accounts": [{"id": "acc-edge"}],
+                "imported_count": 1,
+                "cookie_count": 3,
+            }
+
+        def cancel(self):
+            return None
+
+    monkeypatch.setattr(hub_server, "EdgeCdpCapture", FakeCapture)
+    r = client.post("/api/desktop/login/edge", headers=_AUTH, json={})
+    assert r.status_code == 200
+    assert r.json()["started"] is True
+    deadline = time.time() + 5.0
+    status = {}
+    while time.time() < deadline:
+        status = client.get("/api/desktop/login/status", headers=_AUTH).json()
+        if not status["running"]:
+            break
+        time.sleep(0.05)
+    assert status["running"] is False
+    assert status["status"] == "success"
+    assert status["mode"] == "edge"
+    assert status["imported_count"] == 1
+    assert captured["paths"] == paths
+    assert captured["ai_base_url"] == "http://127.0.0.1:18080"
+    assert captured["web_password"] == "web-pw"
+    assert captured["proxy_url"] == "http://127.0.0.1:7890"
+
+    # Worker down -> login trigger returns 400 and releases the gate.
+    fake.is_running = False
+    r = client.post("/api/desktop/login/webview", headers=_AUTH, json={})
+    assert r.status_code == 400
+    assert r.json()["error"] == "worker_not_ready"
+    assert client.get("/api/desktop/login/status", headers=_AUTH).json()["running"] is False
+    fake.is_running = True

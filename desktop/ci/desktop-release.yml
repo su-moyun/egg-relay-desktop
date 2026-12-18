@@ -1,0 +1,242 @@
+name: Desktop Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version label for manual builds (e.g. 0.1.0)"
+        required: false
+        default: "0.1.0"
+  push:
+    tags:
+      - "v*"
+  pull_request:
+    paths:
+      - "desktop/**"
+      - "aistudio-api/**"
+      - "gateway/**"
+      - "extension/**"
+      - "keeper/**"
+      - ".github/workflows/desktop-release.yml"
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CLOUDFLARED_VERSION: "2026.12.2"
+  CLOUDFLARED_SHA256: "6957105ACAF646BD45A85F651057BDE93738A7124DC41D6324F8ABFE530A7264"
+
+permissions:
+  contents: read
+
+jobs:
+  tests:
+    name: Lightweight unit tests (keeper, gateway, desktop)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          version: "latest"
+          enable-cache: true
+
+      - name: Install test dependencies
+        shell: bash
+        run: |
+          uv venv --python 3.12 .venv-test
+          uv pip install --python .venv-test/bin/python \
+            --no-binary proxy-tools \
+            -r desktop/requirements.txt \
+            "pytest>=8.0"
+
+      - name: Run keeper, gateway and desktop unit tests
+        shell: bash
+        env:
+          PYTHONUTF8: "1"
+        run: |
+          # Two signer-dependent tests are covered by the Windows build job
+          # (through desktop/build.ps1 after waa-signer.exe has been built):
+          #   * test_supervisor_lifecycle.py starts real workers + waa-signer.exe
+          #   * test_resource_discovery_source_layout asserts the repo-local
+          #     aistudio-api/waa-signer/bin/waa-signer.exe exists
+          .venv-test/bin/python -m pytest \
+            keeper \
+            gateway/test_token_logs.py \
+            desktop/tests \
+            -q \
+            --ignore=desktop/tests/test_supervisor_lifecycle.py \
+            -k "not test_resource_discovery_source_layout"
+
+  build:
+    name: Build Windows desktop artifacts
+    runs-on: windows-latest
+    timeout-minutes: 120
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          version: "latest"
+          enable-cache: true
+
+      - name: Set up Go (waa-signer)
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: aistudio-api/waa-signer/go.mod
+          cache-dependency-path: aistudio-api/waa-signer/go.sum
+
+      - name: Set up Zig (waa-signer)
+        uses: goto-bus-stop/setup-zig@v2
+        with:
+          version: "0.16.0"
+
+      - name: Determine version
+        id: version
+        shell: pwsh
+        run: |
+          if ("${{ github.event_name }}" -eq "workflow_dispatch") {
+            $version = "${{ github.event.inputs.version }}"
+          } elseif ("${{ github.ref_type }}" -eq "tag") {
+            $version = "${{ github.ref_name }}"
+            if ($version.StartsWith("v")) { $version = $version.Substring(1) }
+          } else {
+            $version = "0.1.0"
+          }
+          if ([string]::IsNullOrWhiteSpace($version)) { $version = "0.1.0" }
+          "version=$version" >> $env:GITHUB_OUTPUT
+          Write-Host "Desktop version: $version"
+
+      - name: Cache cloudflared.exe
+        uses: actions/cache@v4
+        with:
+          path: desktop/.build-cache/cloudflared.exe
+          key: cloudflared-windows-amd64-${{ env.CLOUDFLARED_VERSION }}-${{ env.CLOUDFLARED_SHA256 }}
+
+      - name: Download cloudflared-windows-amd64.exe
+        shell: pwsh
+        run: |
+          $cacheDir = "desktop/.build-cache"
+          $target = Join-Path $cacheDir "cloudflared.exe"
+          New-Item -ItemType Directory -Force -Path $cacheDir | Out-Null
+          $version = $env:CLOUDFLARED_VERSION
+          $expected = $env:CLOUDFLARED_SHA256.ToUpperInvariant()
+          $url = "https://github.com/cloudflare/cloudflared/releases/download/$version/cloudflared-windows-amd64.exe"
+          if (-not (Test-Path $target)) {
+            curl.exe -L --fail --retry 3 --retry-delay 5 -o $target $url
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          $actual = (Get-FileHash -Algorithm SHA256 -Path $target).Hash.ToUpperInvariant()
+          if ($actual -ne $expected) {
+            Remove-Item -Force $target -ErrorAction SilentlyContinue
+            throw "cloudflared SHA256 mismatch: expected $expected, got $actual"
+          }
+          Write-Host "cloudflared $version SHA256 verified: $actual"
+          Get-Item $target | Select-Object FullName, Length
+
+      - name: Install Inno Setup 6
+        shell: pwsh
+        run: |
+          choco install innosetup -y --no-progress
+          $iscc = Join-Path ${env:ProgramFiles(x86)} "Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) {
+            throw "ISCC.exe not found after installing Inno Setup"
+          }
+          Write-Host "Using $iscc"
+
+      - name: Prepare waa-signer.exe
+        shell: pwsh
+        run: |
+          powershell -ExecutionPolicy Bypass -File aistudio-api\waa-signer\build.ps1
+          $signer = "aistudio-api\waa-signer\bin\waa-signer.exe"
+          if (-not (Test-Path $signer)) { throw "waa-signer.exe was not built" }
+          & $signer -check
+          if ($LASTEXITCODE -ne 0) { throw "waa-signer -check failed" }
+
+      - name: Create CI venv and install dependencies
+        shell: pwsh
+        run: |
+          uv venv --python 3.12 .venv-ci
+          uv pip install --python .venv-ci\Scripts\python.exe `
+            --no-binary proxy-tools `
+            -r desktop\requirements.txt `
+            "pyinstaller>=6.0" `
+            "pytest>=8.0"
+
+      - name: Run asset check and unit tests
+        shell: pwsh
+        env:
+          PYTHONUTF8: "1"
+        run: |
+          .venv-ci\Scripts\python.exe aistudio-api\scripts\check_assets.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          .venv-ci\Scripts\python.exe -m pytest desktop/tests -q
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Build desktop portable zip and installer
+        shell: pwsh
+        run: |
+          powershell -ExecutionPolicy Bypass -File desktop\build.ps1 `
+            -Version "${{ steps.version.outputs.version }}" `
+            -VenvPath ".venv-ci" `
+            -CloudflaredVersion "$env:CLOUDFLARED_VERSION" `
+            -CloudflaredSha256 "$env:CLOUDFLARED_SHA256" `
+            -SkipTests
+
+      - name: Generate SHA256SUMS
+        shell: pwsh
+        run: |
+          $files = @(
+            "desktop\Output\EggRelay-win-x64-portable.zip",
+            "desktop\Output\EggRelay-Setup-win-x64.exe"
+          )
+          $lines = @()
+          foreach ($file in $files) {
+            if (-not (Test-Path $file)) {
+              throw "Expected build artifact is missing: $file"
+            }
+            $hash = (Get-FileHash -Algorithm SHA256 -Path $file).Hash.ToLowerInvariant()
+            $lines += "$hash  $(Split-Path -Leaf $file)"
+          }
+          $lines | Set-Content -Encoding ASCII "desktop\Output\SHA256SUMS.txt"
+          Get-Content "desktop\Output\SHA256SUMS.txt"
+
+      - name: Upload workflow artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: EggRelay-win-x64-${{ steps.version.outputs.version }}
+          path: |
+            desktop/Output/EggRelay-win-x64-portable.zip
+            desktop/Output/EggRelay-Setup-win-x64.exe
+            desktop/Output/SHA256SUMS.txt
+          if-no-files-found: error
+
+      - name: Publish GitHub Release (tags only)
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.ref_name }}
+          name: Egg Relay Desktop ${{ steps.version.outputs.version }}
+          generate_release_notes: true
+          files: |
+            desktop/Output/EggRelay-win-x64-portable.zip
+            desktop/Output/EggRelay-Setup-win-x64.exe
+            desktop/Output/SHA256SUMS.txt

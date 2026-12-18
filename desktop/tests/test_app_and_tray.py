@@ -1,0 +1,301 @@
+"""Unit tests for app.py flow control (start URL, auto-login, exit, tray)."""
+
+from __future__ import annotations
+
+from typing import Any
+
+import pytest
+
+from egg_relay_desktop import app as app_module
+from egg_relay_desktop.config_init import DesktopSettings
+from egg_relay_desktop.paths import resolve_app_paths
+from egg_relay_desktop.secrets_mgr import SecretsBundle
+from egg_relay_desktop.tray import TrayController
+
+
+class _FakeSupervisor:
+    def __init__(self, events: list[str] | None = None) -> None:
+        self.events = events if events is not None else []
+        self.settings = DesktopSettings(
+            proxy_mode="direct", wizard_completed=False, start_page="hub"
+        )
+        self.secrets = SecretsBundle(
+            web_password="web-pw",
+            admin_password="admin-pw",
+            upstream_api_key="sk-aistudio-test",
+            admin_secret="a" * 64,
+            admin_portal_token="b" * 16,
+        )
+        self.ai_base_url = "http://127.0.0.1:8080"
+        self.gateway_base_url = "http://127.0.0.1:3001"
+        self.accounts: list[dict[str, Any]] = []
+        self.quick_url = ""
+
+    def start(self) -> None:
+        self.events.append("supervisor.start")
+
+    def stop_all(self) -> None:
+        self.events.append("supervisor.stop_all")
+
+    def list_google_accounts(self):
+        return list(self.accounts)
+
+    def get_quick_tunnel_url(self):
+        return self.quick_url
+
+    def stop_quick_tunnel(self):
+        self.quick_url = ""
+        return {"success": True}
+
+    def rotate_quick_tunnel(self):
+        self.quick_url = "https://quick.trycloudflare.com"
+        return {"success": True, "url": self.quick_url}
+
+
+class _FakeHub:
+    def __init__(self, events: list[str] | None = None) -> None:
+        self.events = events if events is not None else []
+        self.base_url = "http://127.0.0.1:5599"
+        self.started = False
+        self.stopped = False
+        self.triggered: list[str] = []
+
+    def start(self) -> None:
+        self.started = True
+        self.events.append("hub.start")
+
+    def stop(self) -> None:
+        self.stopped = True
+        self.events.append("hub.stop")
+
+    def trigger_webview_login(self):
+        self.triggered.append("webview")
+        return {"ok": True, "message": "started"}
+
+    def trigger_edge_login(self):
+        self.triggered.append("edge")
+        return {"ok": True, "message": "started"}
+
+
+class _FakeTray:
+    def __init__(self, events: list[str] | None = None) -> None:
+        self.events = events if events is not None else []
+        self.running = True
+        self.started = False
+        self.stopped = False
+        self.tunnel_active = False
+        self.notifications: list[str] = []
+
+    def start(self) -> bool:
+        self.started = True
+        return True
+
+    def stop(self) -> None:
+        self.stopped = True
+        self.events.append("tray.stop")
+
+    def set_tunnel_active(self, active: bool) -> None:
+        self.tunnel_active = bool(active)
+
+    def notify(self, message: str, title: str = "Egg Relay") -> None:
+        self.notifications.append(message)
+
+
+class _FakeWindow:
+    def __init__(self, events: list[str] | None = None) -> None:
+        self.events = events if events is not None else []
+        self.hidden = False
+        self.destroyed = False
+        self.scripts: list[str] = []
+
+    def hide(self) -> None:
+        self.hidden = True
+        self.events.append("window.hide")
+
+    def destroy(self) -> None:
+        self.destroyed = True
+        self.events.append("window.destroy")
+
+    def evaluate_js(self, script: str):
+        self.scripts.append(script)
+        return "ok"
+
+
+def _make_app(tmp_path):
+    paths = resolve_app_paths(tmp_path / "app-data")
+    events: list[str] = []
+    secrets = SecretsBundle(
+        web_password="web-pw",
+        admin_password="admin-pw",
+        upstream_api_key="sk-aistudio-test",
+        admin_secret="a" * 64,
+        admin_portal_token="b" * 16,
+    )
+    supervisor = _FakeSupervisor(events)
+    hub = _FakeHub(events)
+    tray = _FakeTray(events)
+    app = app_module.EggRelayApp(
+        paths,
+        settings=supervisor.settings,
+        secrets=secrets,
+        supervisor=supervisor,
+        hub=hub,
+        tray=tray,
+    )
+    return app, supervisor, hub, tray, events
+
+
+def test_app_resolve_start_url_follows_wizard_and_accounts(tmp_path):
+    app, supervisor, hub, tray, events = _make_app(tmp_path)
+    # First run / wizard incomplete -> hub.
+    assert app.resolve_start_url() == f"{hub.base_url}/"
+
+    supervisor.settings.wizard_completed = True
+    # No imported accounts yet -> hub.
+    assert app.resolve_start_url() == f"{hub.base_url}/"
+
+    supervisor.accounts.append({"id": "acc-1", "name": "Google Account"})
+    supervisor.settings.start_page = "hub"
+    assert app.resolve_start_url() == f"{hub.base_url}/"
+
+    supervisor.settings.start_page = "admin"
+    assert app.resolve_start_url() == "http://127.0.0.1:3001/admin"
+
+    supervisor.gateway_base_url = ""
+    assert app.resolve_start_url() == f"{hub.base_url}/"
+
+
+def test_app_auto_login_only_on_gateway_login_with_loop_guard(tmp_path):
+    app, supervisor, hub, tray, events = _make_app(tmp_path)
+    window = _FakeWindow(events)
+    app._window = window
+
+    assert app._maybe_auto_login("http://127.0.0.1:3001/login", window) is True
+    assert len(window.scripts) == 1
+    script = window.scripts[0]
+    assert "/__gateway/login" in script
+    assert "admin-pw" in script
+    assert "location.replace('/admin')" in script
+
+    assert app._maybe_auto_login("https://evil.example/login", window) is False
+    assert app._maybe_auto_login("http://127.0.0.1:9999/login", window) is False
+    assert len(window.scripts) == 1
+
+    # Loop guard: max 3 attempts for the same login page.
+    assert app._maybe_auto_login("http://127.0.0.1:3001/login", window) is True
+    assert app._maybe_auto_login("http://127.0.0.1:3001/login", window) is True
+    assert app._maybe_auto_login("http://127.0.0.1:3001/login", window) is False
+    assert len(window.scripts) == 3
+
+    # Reaching /admin resets the counter for a future logout/login cycle.
+    assert app._maybe_auto_login("http://127.0.0.1:3001/admin", window) is False
+    assert app._maybe_auto_login("http://127.0.0.1:3001/login", window) is True
+    assert len(window.scripts) == 4
+
+
+def test_app_admin_url_matches_admin_root_and_subpaths(tmp_path):
+    app, supervisor, hub, tray, events = _make_app(tmp_path)
+    supervisor.gateway_base_url = "http://127.0.0.1:3001"
+
+    assert app._is_gateway_admin_url("http://127.0.0.1:3001/admin") is True
+    assert app._is_gateway_admin_url("http://127.0.0.1:3001/admin/") is True
+    assert app._is_gateway_admin_url("http://127.0.0.1:3001/admin/settings") is True
+    assert app._is_gateway_admin_url("http://127.0.0.1:3001/login") is False
+    assert app._is_gateway_admin_url("http://127.0.0.1:3001/admin2") is False
+    assert app._is_gateway_admin_url("https://127.0.0.1:3001/admin") is False
+    assert app._is_gateway_admin_url("http://127.0.0.1:9999/admin") is False
+    assert app._is_gateway_admin_url("https://evil.example/admin") is False
+
+
+def test_app_closing_minimizes_to_tray_and_request_exit_order(tmp_path):
+    app, supervisor, hub, tray, events = _make_app(tmp_path)
+    window = _FakeWindow(events)
+    app._window = window
+    supervisor.settings.minimize_to_tray = True
+    tray.running = True
+
+    # Close button -> cancel close and hide to tray.
+    assert app._on_closing() is False
+    assert window.hidden is True
+    assert window.destroyed is False
+    assert app.exiting is False
+    assert tray.notifications
+
+    # When minimize_to_tray is disabled, close is allowed (real exit).
+    supervisor.settings.minimize_to_tray = False
+    assert app._on_closing() is True
+    assert app.exiting is True
+
+    # Reset for explicit tray exit ordering test.
+    events.clear()
+    app._exiting = False
+    app._shutdown_done = False
+    app._exit_in_progress = False
+    window.hidden = False
+    window.destroyed = False
+    app.request_exit()
+    assert events == [
+        "tray.stop",
+        "window.destroy",
+        "hub.stop",
+        "supervisor.stop_all",
+    ]
+    assert tray.stopped and hub.stopped and window.destroyed
+    # Idempotent: second call does nothing.
+    events.clear()
+    app.request_exit()
+    assert events == []
+    app.shutdown()
+    assert events == []
+
+
+def test_tray_menu_labels_and_callback_dispatch(tmp_path):
+    actions: list[str] = []
+    tray = TrayController(
+        resolve_app_paths(tmp_path / "tray-data"),
+        on_open_hub=lambda: actions.append("hub"),
+        on_open_admin=lambda: actions.append("admin"),
+        on_login_webview=lambda: actions.append("webview"),
+        on_login_edge=lambda: actions.append("edge"),
+        on_toggle_tunnel=lambda: actions.append("tunnel"),
+        on_open_data_folder=lambda: actions.append("folder"),
+        on_exit=lambda: actions.append("exit"),
+    )
+    assert tray.tunnel_active is False
+    assert tray._tunnel_label() == "开启公网隧道"
+    tray.set_tunnel_active(True)
+    assert tray._tunnel_label() == "停止公网隧道"
+
+    image = tray._load_image()
+    assert getattr(image, "size", (0, 0)) == (256, 256) or image.size[0] > 0
+
+    menu = tray.build_menu()
+    items = list(menu.items)
+    texts: list[str] = []
+    for item in items:
+        if item is menu.SEPARATOR:
+            continue
+        text = item.text
+        if callable(text):
+            text = text(item)
+        texts.append(str(text))
+    for expected in (
+        "打开快捷助手主页",
+        "打开统一 Web 控制台 (/admin)",
+        "添加 Google 账号（内嵌登录）",
+        "添加 Google 账号（Edge 自动导入）",
+        "停止公网隧道",
+        "打开数据与日志目录",
+        "彻底退出 Egg Relay",
+    ):
+        assert expected in texts, expected
+
+    # Menu action dispatch invokes the injected callback safely.
+    hub_item = next(
+        item
+        for item in items
+        if item is not menu.SEPARATOR and item.text == "打开快捷助手主页"
+    )
+    hub_item(None)
+    assert actions == ["hub"]
+    assert tray.running is False  # never started in this unit test

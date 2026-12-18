@@ -48,4 +48,13 @@ dumps/
 # Local tool/venv/cache state
 .mcp-trash/
 .venv*/
+.pytest_cache/
+
+# Desktop client build artifacts (source-only repository)
+desktop/resources/bin/
+desktop/.build-cache/
+desktop/Output/
+desktop/dist/
+desktop/build/
+!desktop/*.spec
 

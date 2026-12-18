@@ -8,13 +8,13 @@
 
 ### 方式零：桌面客户端（开箱即用，推荐普通用户）
 
-> 桌面客户端已迁移至独立仓库 **[sumoyunran/egg-relay-desktop](https://github.com/sumoyunran/egg-relay-desktop)**，本仓库仅保留本地反代 / 网关 / Docker 部署部分。
+> 本仓库 **[sumoyunran/egg-relay-desktop](https://github.com/sumoyunran/egg-relay-desktop)** 是独立的 Windows 桌面客户端仓库，包含桌面端源码、安装包脚本与发布工作流；后端核心（本地 AI Studio 反代 / 中转网关 / Docker 部署）的上游仓库为 **[sumoyunran/egg-relay](https://github.com/sumoyunran/egg-relay)**，桌面端会持续同步上游核心更新。
 
 无需安装 Python / Docker，直接下载 Windows 安装包或绿色便携版：
 
 1. 打开 [egg-relay-desktop Releases](https://github.com/sumoyunran/egg-relay-desktop/releases)，下载 `EggRelay-Setup-win-x64.exe`（安装版，默认装到当前用户目录、无需管理员）或 `EggRelay-win-x64-portable.zip`（绿色便携版，解压即用）。
 2. 双击运行 `EggRelay.exe`，按首次向导选择网络代理、添加 Google 账号（支持内嵌 WebView2 登录 / Edge 一键自动导入）、创建朋友 API 密钥，按需开启临时公网隧道（可在界面选择 `auto` / `QUIC（推荐 TUN 代理）` / `HTTP/2` 协议并查看真实注册连接状态）。
-3. 详细使用说明（首次向导、代理配置、内嵌登录与 Edge 抓取、公网隧道 404 隔离、数据目录 `%LOCALAPPDATA%\EggRelay`、便携模式 `portable.flag`、开发者本地打包）见 **[egg-relay-desktop 仓库 README](https://github.com/sumoyunran/egg-relay-desktop#readme)**。
+3. 详细使用说明（首次向导、代理配置、内嵌登录与 Edge 抓取、公网隧道 404 隔离、数据目录 `%LOCALAPPDATA%\EggRelay`、便携模式 `portable.flag`、开发者本地打包）见本地文档 **[desktop/README.md](desktop/README.md)**（GitHub 在线版：[egg-relay-desktop 仓库 README](https://github.com/sumoyunran/egg-relay-desktop#readme)）。
 
 ### 方式一：Docker Compose 一键全栈部署（推荐）
 
