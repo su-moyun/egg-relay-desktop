@@ -2,7 +2,7 @@
 
 本手册面向自建与维护整套中转系统的管理员，涵盖 **本地反代（`aistudio-api`）+ 云端中转网关（`gateway`）+ 内网穿透（Tailscale）+ 公网入口（Cloudflare Tunnel）** 的完整搭建与日常管理流程。
 
-> 💡 **普通 Windows 用户提示**：如果不想手动配置 Python、Docker 或命令行，可以直接使用独立开源的 Windows 桌面客户端仓库 **[su-moyun/egg-relay-desktop](https://github.com/su-moyun/egg-relay-desktop)**（[Releases 下载安装包或绿色便携版](https://github.com/su-moyun/egg-relay-desktop/releases)），内置图形向导、内嵌 WebView2/Edge 自动抓 Cookie、`waa-signer.exe` 与 `cloudflared.exe` 一键临时公网隧道。
+> 💡 **Windows 懒人桌面版提示**：如果不想手动配置 Python、Docker 或命令行，也可以使用独立开源的 Windows 桌面客户端仓库 **[su-moyun/egg-relay-desktop](https://github.com/su-moyun/egg-relay-desktop)**（[Releases 下载安装包或绿色便携版](https://github.com/su-moyun/egg-relay-desktop/releases)），内置图形向导、内嵌 WebView2/Edge 自动抓 Cookie、`waa-signer.exe` 与 `cloudflared.exe` 一键临时公网隧道。
 
 ---
 
@@ -36,9 +36,37 @@ Egg Relay 独立网关 (gateway/gateway.py)
 
 ## 二、环境准备与部署
 
-### 0. 方式零：Windows 桌面版（普通用户免配置推荐）
+### 0. 方式零：Windows 桌面整合版（开箱即用，免配置 Python / Docker）
 
-前往 **[su-moyun/egg-relay-desktop](https://github.com/su-moyun/egg-relay-desktop/releases)** 下载 `EggRelay-Setup-win-x64.exe`（安装版，无需管理员权限）或 `EggRelay-win-x64-portable.zip`（绿色便携版），双击 `EggRelay.exe` 按「Egg Relay 快捷助手」向导完成代理设置、WebView2/Edge 一键登录导 Cookie 与密钥创建即可使用；如需切换临时公网隧道协议（`auto` / `QUIC（推荐 TUN 代理）` / `HTTP/2`），直接在快捷助手下拉框调整即可。桌面端详细说明见桌面仓库 `desktop/README.md`。
+适合想在 Windows 本地直接当车头、不想碰命令行的用户；支持 **Windows 10 / 11 x64**（Win11 自带 WebView2 Runtime，Win10 若提示缺少请先安装微软官方 WebView2 Runtime）。
+
+1. **下载与安装**：
+   - 前往 **[su-moyun/egg-relay-desktop Releases](https://github.com/su-moyun/egg-relay-desktop/releases)** 下载：
+     - `EggRelay-Setup-win-x64.exe`：标准安装包，默认装到 `%LOCALAPPDATA%\Programs\EggRelay`（**无需管理员权限**，支持开始菜单与桌面快捷方式）。
+     - `EggRelay-win-x64-portable.zip`：绿色便携版，解压到任意目录后直接双击 `EggRelay.exe` 运行，不写注册表。
+   - 可在下载页核对 `SHA256SUMS.txt` 校验值。
+
+2. **首次向导与日常使用**：
+   - 双击 `EggRelay.exe` 启动后会自动打开本地 **「Egg Relay 快捷助手」** 向导（仅监听 `127.0.0.1` 随机端口，不对外暴露）：
+     1. **配置网络代理**：支持 `自动（跟随系统代理）`、`自定义代理`（如 `http://127.0.0.1:7890`，支持保存前点击测通）与 `直连（不使用代理）`。内嵌登录窗口也会自动沿用该代理。
+     2. **添加 Google 账号（免手动导 Cookie）**：
+        - **内嵌登录**：弹出独立 WebView2 登录窗口，登录 Google AI Studio 后自动采集所需 Cookie（含 `HttpOnly`）导入账号池，不影响日常浏览器。
+        - **Edge 自动导入**：拉起一个独立临时 profile 的 Edge，登录完成后通过本机 CDP 自动抓取 Cookie 导入。
+        - 也支持在管理后台手动粘贴 Cookie JSON，或在向导页一键打开 `extension/edge-cookie-sync/` 扩展目录加载自动同步扩展。
+     3. **创建朋友密钥与进入后台**：在向导或 `/admin` 统一管理台创建分发给朋友的 `sk-...` 密钥，并按需设置模型次数配额与联网搜索开关。
+   - **托盘常驻与单实例唤醒**：关闭主窗口会最小化到系统托盘后台运行；再次双击 `EggRelay.exe` 会直接唤醒并还原已有窗口，不会重复拉起多个托盘或后端。从托盘菜单可随时选择 **「彻底退出 Egg Relay」** 或 **「打开数据与日志目录」** 排查问题。
+
+3. **一键临时公网隧道与 404 隔离**：
+   - 在快捷助手或托盘菜单点击 **「开启临时公网隧道」**，即可使用内置 `cloudflared.exe` 生成 `https://<随机>.trycloudflare.com` 公网入口分享给朋友（`/v1` 与 `/my`）。
+   - **安全隔离**：未通过管理员认证的访客访问 `/login`、`/admin`、`/upstream` 一律返回 `404`；管理员可通过私密入口 `/portal-<随机令牌>` 登录后台。
+   - **隧道协议切换（`auto` / `QUIC` / `HTTP/2`）**：默认 `auto`（优先 QUIC，失败回落 HTTP/2）；若在 Clash Verge TUN / 虚拟网卡代理环境下日志出现 HTTP/2 `TLS handshake timeout` 或 `EOF`，请在快捷助手下拉框将协议切换为 **`QUIC（推荐 TUN 代理）`** 并重开隧道（确认允许 UDP 443 出站）。界面会实时显示 `Registered tunnel connection` 真连通状态与最近错误。
+
+4. **数据目录与便携模式**：
+   - 默认数据保存在 `%LOCALAPPDATA%\EggRelay\`（包含 `data\`、`accounts\`、`gateway\`、`secrets\`、`logs\`、`desktop_settings.json` 等；卸载程序不会自动删掉用户数据）。
+   - **便携模式**：在 `EggRelay.exe` 同级目录新建一个空文件 `portable.flag`，数据将全部读写在同级 `EggRelayData\` 目录，可随文件夹整体迁移。
+   - **自定义目录**：设置环境变量 `EGG_RELAY_DATA_DIR=<路径>` 可覆盖上述目录规则。
+
+> 桌面端构建脚本、源码结构与开发者打包说明见桌面仓库 [su-moyun/egg-relay-desktop](https://github.com/su-moyun/egg-relay-desktop) 的 `desktop/README.md`。
 
 ### 1. 获取源码（服务器 / Docker / 原生高级部署）
 ```bash
