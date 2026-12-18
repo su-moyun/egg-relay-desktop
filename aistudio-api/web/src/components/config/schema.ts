@@ -349,7 +349,7 @@ export const CONFIG_SCHEMA: Record<string, FieldDefinition> = {
     type: 'string',
     description: '各订阅等级在打分时的基础成本权重，数值越高越倾向于延后消耗（优先消耗免费号）。',
     explanation: '在都能调用的通用模型上，权重低的 Free/Plus 账号会优先承担流量，保护高阶 Pro/Ultra 账号额度留给专属付费模型。',
-    defaultValue: { Free: 0.0, Plus: 0.5, Pro: 1.0, Ultra: 2.0, Ultra_20X: 3.0 },
+    defaultValue: { Free: 0.0, Plus: 0.5, Pro_Trial: 0.9, Pro: 1.0, Ultra: 2.0, Ultra_20X: 3.0 },
     tags: ['调度策略', '等级保护'],
   },
   'rotator.cooldowns': {

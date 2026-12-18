@@ -71,16 +71,17 @@ const visibleGroups = computed(() => {
     .filter((g) => g.models.length > 0)
 })
 
-async function load() {
+async function load(forceRefresh = false) {
   loading.value = true
   error.value = ''
   try {
+    const endpoint = forceRefresh ? '/thinking-config?refresh=1' : '/thinking-config'
     const d = await request<{
       default: string
       models: Record<string, string>
       levels: string[]
       model_groups: Group[]
-    }>('/thinking-config')
+    }>(endpoint)
     defaultLevel.value = d.default || 'low'
     modelLevels.value = { ...(d.models || {}) }
     groups.value = d.model_groups || []
@@ -111,7 +112,7 @@ async function save() {
 
 const { collapsed, toggle } = useCollapse('thinking')
 
-onMounted(load)
+onMounted(() => load(false))
 </script>
 
 <template>
@@ -138,7 +139,8 @@ onMounted(load)
         type="button"
         class="text-xs px-2.5 py-1.5 rounded-lg border border-gray-200 text-gray-600 hover:bg-gray-50 cursor-pointer flex items-center gap-1 shrink-0"
         :disabled="loading"
-        @click.stop="load"
+        title="强制向 Google 上游重新拉取最新可用模型列表"
+        @click.stop="load(true)"
       >
         <RefreshCw class="w-3.5 h-3.5" :class="loading ? 'animate-spin' : ''" /> 重新读取
       </button>

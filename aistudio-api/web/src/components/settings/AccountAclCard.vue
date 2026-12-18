@@ -74,16 +74,17 @@ function summaryOf(id: string): string {
   return `仅 ${e.models.length} 个模型`
 }
 
-async function load() {
+async function load(forceRefresh = false) {
   loading.value = true
   error.value = ''
   try {
+    const endpoint = forceRefresh ? '/account-acl?refresh=1' : '/account-acl'
     const d = await request<{
       accounts: Acc[]
       model_groups: Group[]
       acl: Record<string, AclEntry>
       total_models: number
-    }>('/account-acl')
+    }>(endpoint)
     accounts.value = d.accounts || []
     groups.value = d.model_groups || []
     acl.value = { ...(d.acl || {}) }
@@ -120,7 +121,7 @@ async function save() {
 
 const { collapsed, toggle } = useCollapse('account-acl')
 
-onMounted(load)
+onMounted(() => load(false))
 </script>
 
 <template>
@@ -144,7 +145,8 @@ onMounted(load)
         type="button"
         class="text-xs px-2.5 py-1.5 rounded-lg border border-gray-200 text-gray-600 hover:bg-gray-50 cursor-pointer flex items-center gap-1 shrink-0"
         :disabled="loading"
-        @click.stop="load"
+        title="强制向 Google 上游重新拉取最新可用模型列表"
+        @click.stop="load(true)"
       >
         <RefreshCw class="w-3.5 h-3.5" :class="loading ? 'animate-spin' : ''" /> 重新读取
       </button>

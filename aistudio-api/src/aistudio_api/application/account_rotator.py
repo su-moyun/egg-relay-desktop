@@ -935,11 +935,13 @@ class AccountRotator:
         if not isinstance(raw_weights, dict):
             raise RuntimeError("rotator 配置缺少 tier_weights 配置块")
         tier_clean = (account.tier or "Free").strip()
-        matched_weight = None
-        for k, v in raw_weights.items():
-            if str(k).lower() == tier_clean.lower():
-                matched_weight = float(str(v))
-                break
+        lowered_weights = {str(k).lower(): float(str(v)) for k, v in raw_weights.items()}
+        matched_weight = lowered_weights.get(tier_clean.lower())
+        if matched_weight is None:
+            if tier_clean.lower() == "pro_trial":
+                matched_weight = lowered_weights.get("pro")
+            elif tier_clean.lower() in ("ultra_trial", "ultra_20x"):
+                matched_weight = lowered_weights.get("ultra")
         if matched_weight is None:
             matched_weight = float(str(raw_weights.get("Free", 0.0)))
         tier_weight = matched_weight

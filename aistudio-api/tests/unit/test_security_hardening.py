@@ -428,3 +428,83 @@ def test_main_cli_defaults_to_loopback_host(monkeypatch):
     args_env = cli_main.build_parser().parse_args(["server"])
     assert args_env.host == "0.0.0.0"
 
+
+@pytest.mark.parametrize(
+    ("raw_url", "expected"),
+    [
+        ("https://example.invalid/v1", "https://example.invalid"),
+        ("https://example.invalid/v1/", "https://example.invalid"),
+        ("https://example.invalid/V1/", "https://example.invalid"),
+        ("https://example.invalid/v1/models", "https://example.invalid"),
+        ("https://example.invalid/v1/chat/completions", "https://example.invalid"),
+        ("https://example.invalid/v1/v1/", "https://example.invalid"),
+        ("https://example.invalid/api/v1", "https://example.invalid/api"),
+        ("https://example.invalid/api", "https://example.invalid/api"),
+        ("https://example.invalid/v1beta", "https://example.invalid/v1beta"),
+    ],
+)
+def test_upstream_base_url_strips_trailing_v1(isolated_upstreams, raw_url, expected):
+    created = moon_upstream.create_upstream(
+        {
+            "name": "v1test",
+            "base_url": raw_url,
+            "api_key": "sk-test",
+            "prefix": "v1t-",
+        }
+    )
+    assert created["base_url"] == expected
+
+
+@pytest.mark.asyncio
+async def test_fetch_and_forward_never_duplicate_v1_in_url(isolated_upstreams, monkeypatch):
+    seen_urls: list[str] = []
+
+    class FakeClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def get(self, url, headers=None):
+            seen_urls.append(str(url))
+            return httpx.Response(
+                200,
+                json={"data": [{"id": "m1"}]},
+                request=httpx.Request("GET", url),
+            )
+
+        async def post(self, url, headers=None, json=None):
+            seen_urls.append(str(url))
+            return httpx.Response(
+                200,
+                json={"id": "ok", "choices": []},
+                request=httpx.Request("POST", url),
+            )
+
+    monkeypatch.setattr(moon_upstream.httpx, "AsyncClient", FakeClient)
+    legacy_upstream = {
+        "id": "legacy",
+        "name": "legacy",
+        "enabled": True,
+        "base_url": "https://example.invalid/v1/",
+        "api_key": "sk-test",
+        "prefix": "leg-",
+        "max_concurrency": 1,
+    }
+    models = await moon_upstream.fetch_upstream_models(legacy_upstream, force=True)
+    assert models == ["leg-m1"]
+    resp = await moon_upstream.forward_openai_chat(
+        {"model": "leg-m1", "messages": [{"role": "user", "content": "hi"}], "stream": False},
+        "leg-m1",
+        upstream=legacy_upstream,
+    )
+    assert resp.status_code == 200
+    assert seen_urls == [
+        "https://example.invalid/v1/models",
+        "https://example.invalid/v1/chat/completions",
+    ]
+

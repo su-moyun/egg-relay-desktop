@@ -232,7 +232,7 @@ function updateRotator(val: RotatorConfig) {
 
 const availableQuotaTiers = computed(() => {
   const keys = Object.keys(parsedConfig.value.tier_quotas || {}).filter((k) => k !== 'overrides')
-  return keys.length ? keys : ['Free', 'Plus', 'Pro', 'Ultra', 'Ultra_20X']
+  return keys.length ? keys : ['Free', 'Plus', 'Pro_Trial', 'Pro', 'Ultra', 'Ultra_20X']
 })
 
 async function handleResetDefaults() {

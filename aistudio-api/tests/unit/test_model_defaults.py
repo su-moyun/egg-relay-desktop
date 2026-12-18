@@ -291,6 +291,18 @@ def test_repo_config_matches_playground_quotas_and_paid_tiers(monkeypatch):
     assert resolve_tier_quota_limits("Free", "gemini-4-hydrogen", config_path=repo_config) == (
         resolve_tier_quota_limits("Free", "models/gemini-4-hydrogen", config_path=repo_config)
     )
+    assert resolve_tier_quota_limits("Free", "gemini-helium", config_path=repo_config) == (
+        resolve_tier_quota_limits("Free", "gemini-4-hydrogen", config_path=repo_config)
+    )
+    assert resolve_tier_quota_limits("Pro", "gemini-helium", config_path=repo_config) == (
+        resolve_tier_quota_limits("Pro", "gemini-4-hydrogen", config_path=repo_config)
+    )
+    assert resolve_tier_quota_limits("Pro_Trial", "gemini-helium", config_path=repo_config) == (
+        resolve_tier_quota_limits("Pro", "gemini-4-hydrogen", config_path=repo_config)
+    )
+    assert resolve_tier_quota_limits("Ultra", "gemini-helium", config_path=repo_config) == (
+        resolve_tier_quota_limits("Ultra", "gemini-4-hydrogen", config_path=repo_config)
+    )
     assert resolve_tier_quota_limits("Free", "gemini-4-hydrogen", config_path=repo_config).daily_limit == 50
     assert resolve_tier_quota_limits("Free", "gemini-4-hydrogen", config_path=repo_config).daily_token_limit == 10_000_000
     assert resolve_tier_quota_limits("Pro", "gemini-4-hydrogen", config_path=repo_config).daily_limit == 100
@@ -324,7 +336,50 @@ def test_repo_config_matches_playground_quotas_and_paid_tiers(monkeypatch):
     assert svc.is_model_allowed_for_tier("gemini-4-carbon", "Ultra") is True
     assert svc.is_paid_model("gemini-3.1-pro-preview") is True
     assert svc.is_model_allowed_for_tier("gemini-3.1-pro-preview", "Free") is False
+    assert svc.is_model_allowed_for_tier("gemini-3.1-pro-preview", "Pro_Trial") is True
     assert svc.is_model_allowed_for_tier("gemini-3.1-pro-preview", "Pro") is True
+    assert svc.is_paid_model("gemini-4-neon") is True
+    assert svc.is_model_allowed_for_tier("gemini-4-neon", "Pro_Trial") is False
+    assert svc.is_model_allowed_for_tier("gemini-4-neon", "Pro") is True
+    assert svc.is_paid_model("gemini-helium") is False
+    assert svc.is_model_allowed_for_tier("gemini-helium", "Free") is True
+    assert svc.is_model_allowed_for_tier("gemini-helium", "Pro_Trial") is True
+
+
+def test_pro_trial_inherits_legacy_config_quotas_and_blocks_neon(tmp_path, monkeypatch):
+    legacy_cfg = tmp_path / "legacy.yaml"
+    legacy_cfg.write_text(
+        """
+paid_model_rules:
+  ultra_required:
+    contains: ["veo", "ultra", "omni", "carbon"]
+    required_tiers: ["Ultra", "Ultra_20X"]
+  pro_required:
+    contains: ["argon", "neon", "image", "imagen", "gemini-3.1-pro"]
+    required_tiers: ["Pro", "Ultra", "Ultra_20X"]
+tier_quotas:
+  Free:
+    default_limit: 20
+  Pro:
+    hydrogen_models:
+      match:
+        contains: ["hydrogen"]
+      daily_limit: 100
+      daily_token_limit: 25000000
+    default_limit: 50
+""",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("AISTUDIO_CONFIG_FILE", str(legacy_cfg))
+    invalidate_config_cache()
+
+    lim = resolve_tier_quota_limits("Pro_Trial", "gemini-4-hydrogen", config_path=legacy_cfg)
+    assert lim.daily_limit == 100
+    assert lim.daily_token_limit == 25_000_000
+
+    svc = ModelDiscoveryService()
+    assert svc.is_model_allowed_for_tier("gemini-4-neon", "Pro_Trial") is False
+    assert svc.is_model_allowed_for_tier("gemini-3.1-pro-preview", "Pro_Trial") is True
 
 
 def test_validate_config_sections_rejects_invalid_quota_and_rotator():

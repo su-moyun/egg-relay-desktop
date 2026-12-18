@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import threading
 from pathlib import Path
 from typing import Any
@@ -39,10 +40,10 @@ DEFAULT_VERSIONS = ("3.6", "3.8", "4")
 DEFAULT_WHITELIST_MODELS = (
     "gemini-3.1-flash-lite",
     "gemini-3.8-flash",
-    "gemini-4-argon",
     "gemini-4-carbon",
     "gemini-4-hydrogen",
     "gemini-4-neon",
+    "gemini-helium",
 )
 _lock = threading.Lock()
 _cache: dict[str, Any] | None = None
@@ -59,12 +60,33 @@ def _default_config() -> dict[str, Any]:
             "mode": "explicit",
             "versions": list(DEFAULT_VERSIONS),
             "models": list(DEFAULT_WHITELIST_MODELS),
+            "sort_by": "released_desc",
+            "apply_order_to_v1": False,
         }
     text = raw.strip()
     if text.lower() in {"all", "*", "any"}:
-        return {"mode": "all", "versions": [], "models": []}
+        return {
+            "mode": "all",
+            "versions": [],
+            "models": [],
+            "sort_by": "released_desc",
+            "apply_order_to_v1": False,
+        }
     versions = [v.strip() for v in text.split(",") if v.strip()]
-    return {"mode": "versions", "versions": versions, "models": []}
+    return {
+        "mode": "versions",
+        "versions": versions,
+        "models": [],
+        "sort_by": "released_desc",
+        "apply_order_to_v1": False,
+    }
+
+
+def _normalize_sort_by(raw: object) -> str:
+    val = str(raw or "").strip().lower()
+    if val in {"version", "version_desc", "versions"}:
+        return "version_desc"
+    return "released_desc"
 
 
 def load() -> dict[str, Any]:
@@ -82,6 +104,8 @@ def load() -> dict[str, Any]:
                 "mode": str(data.get("mode") or "versions"),
                 "versions": [str(v) for v in (data.get("versions") or [])],
                 "models": [str(m) for m in (data.get("models") or [])],
+                "sort_by": _normalize_sort_by(data.get("sort_by")),
+                "apply_order_to_v1": bool(data.get("apply_order_to_v1", False)),
             }
         except Exception as exc:  # noqa: BLE001
             logger.warning("读取模型过滤配置失败，用默认值: %s", exc)
@@ -103,6 +127,8 @@ def save(cfg: dict[str, Any]) -> dict[str, Any]:
         "mode": mode,
         "versions": sorted({str(v).strip() for v in (cfg.get("versions") or []) if str(v).strip()}),
         "models": sorted({str(m).strip() for m in (cfg.get("models") or []) if str(m).strip()}),
+        "sort_by": _normalize_sort_by(cfg.get("sort_by")),
+        "apply_order_to_v1": bool(cfg.get("apply_order_to_v1", False)),
     }
     path = _storage_path()
     try:
@@ -112,26 +138,51 @@ def save(cfg: dict[str, Any]) -> dict[str, Any]:
     with _lock:
         _cache = normalized
     logger.info(
-        "模型过滤已更新: mode=%s versions=%s explicit=%d",
+        "模型过滤已更新: mode=%s versions=%s explicit=%d sort=%s",
         normalized["mode"],
         normalized["versions"],
         len(normalized["models"]),
+        normalized["sort_by"],
     )
     return dict(normalized)
 
 
 def is_allowed(base_model: str) -> bool:
-    """``base_model`` 是去掉抗截断前缀后的真实模型名。"""
+    """``base_model`` 是去掉抗截断前缀后的真实模型名（支持 `4系/5系/4.x` 整代通配）。"""
     cfg = load()
     mode = cfg["mode"]
     if mode == "all":
         return True
-    name = (base_model or "").lower()
+    name = (base_model or "").strip().removeprefix("models/").lower()
     if mode == "explicit":
         return name in {m.lower() for m in cfg["models"]}
+
+    from aistudio_api.application import model_catalog
+
+    custom_entry = None
+    for cid, centry in model_catalog.load_custom_models().items():
+        if cid.lower() == name:
+            custom_entry = centry
+            break
+    override_series = str(custom_entry.get("series_override") or "") if custom_entry else ""
+    info = model_catalog.classify_model_version(name, override_series=override_series or None)
+    model_ver = str(info["version"]).lower()
+    model_major = str(info["major"]).lower()
+
     for ver in cfg["versions"]:
-        v = ver.lower()
-        if f"-{v}-" in name or f"-{v}." in name or name.endswith(f"-{v}"):
+        v = ver.strip().lower()
+        if not v:
+            continue
+        if v in {"其他", "other"}:
+            if model_ver == "其他":
+                return True
+            continue
+        m_series = re.fullmatch(r"(?:major:)?(\d+)(?:系|\.x)", v)
+        if m_series:
+            if model_major == m_series.group(1):
+                return True
+            continue
+        if model_ver == v:
             return True
     return False
 

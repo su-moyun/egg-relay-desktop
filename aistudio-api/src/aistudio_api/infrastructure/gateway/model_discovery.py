@@ -206,7 +206,9 @@ class ModelDiscoveryService:
             and self._cached_models
             and (now - self._last_fetched_at < self._cache_ttl)
         ):
-            return self._cached_models
+            from aistudio_api.application import model_catalog
+
+            return model_catalog.merge_upstream_with_custom(self._cached_models)
 
         async with self._lock:
             # 双重检查
@@ -215,50 +217,89 @@ class ModelDiscoveryService:
                 and self._cached_models
                 and (time.time() - self._last_fetched_at < self._cache_ttl)
             ):
-                return self._cached_models
+                from aistudio_api.application import model_catalog
 
-            # 1. 通过直接 HTTP 协议拉取
-            effective_cookies = cookies
-            effective_auth_user = auth_user
-            effective_tier = "Free"
-            if not effective_cookies:
+                return model_catalog.merge_upstream_with_custom(self._cached_models)
+
+            # 1. 通过直接 HTTP 协议拉取（活跃账号失败或未设时，依次回退其他已启用账号）
+            candidate_sources: list[tuple[dict[str, str], str, str]] = []
+            if cookies:
+                candidate_sources.append((cookies, auth_user, "Free"))
+            else:
                 auth_file = (
                     getattr(session, "_auth_file", None)
                     if session is not None
                     else None
                 )
-                if not auth_file:
-                    try:
-                        from aistudio_api.infrastructure.account.account_store import (
-                            AccountStore,
-                        )
+                effective_auth_user = auth_user
+                effective_tier = "Free"
+                try:
+                    from aistudio_api.infrastructure.account.account_store import (
+                        AccountStore,
+                    )
 
-                        store = AccountStore()
-                        active = store.get_active_account()
-                        if active:
-                            auth_path = store.get_auth_path_optional(
-                                active.id, require_exists=True
+                    store = AccountStore()
+                    active = store.get_active_account()
+                    seen_auth_files: set[str] = set()
+                    if auth_file:
+                        loaded = load_cookies_from_auth_file(auth_file)
+                        if loaded:
+                            if session is not None and hasattr(session, "get_current_auth_user"):
+                                effective_auth_user = session.get_current_auth_user()
+                            if session is not None and hasattr(session, "get_current_tier"):
+                                effective_tier = session.get_current_tier()
+                            candidate_sources.append(
+                                (loaded, effective_auth_user, effective_tier)
                             )
-                            auth_file = str(auth_path) if auth_path else None
-                            effective_auth_user = active.auth_user or "0"
-                            effective_tier = getattr(active, "tier", "Free") or "Free"
-                    except Exception:
-                        pass
-                if auth_file:
-                    effective_cookies = load_cookies_from_auth_file(auth_file) or None
-                    if session is not None and hasattr(
-                        session, "get_current_auth_user"
-                    ):
-                        effective_auth_user = session.get_current_auth_user()
-                    if session is not None and hasattr(session, "get_current_tier"):
-                        effective_tier = session.get_current_tier()
+                            seen_auth_files.add(str(auth_file))
+                    elif active:
+                        auth_path = store.get_auth_path_optional(
+                            active.id, require_exists=True
+                        )
+                        if auth_path:
+                            loaded = load_cookies_from_auth_file(auth_path)
+                            if loaded:
+                                candidate_sources.append(
+                                    (
+                                        loaded,
+                                        active.auth_user or "0",
+                                        getattr(active, "tier", "Free") or "Free",
+                                    )
+                                )
+                                seen_auth_files.add(str(auth_path))
 
-            if effective_cookies:
+                    for acc in store.list_accounts():
+                        if not getattr(acc, "enabled", True):
+                            continue
+                        alt_path = store.get_auth_path_optional(
+                            acc.id, require_exists=True
+                        )
+                        if not alt_path or str(alt_path) in seen_auth_files:
+                            continue
+                        loaded = load_cookies_from_auth_file(alt_path)
+                        if loaded:
+                            candidate_sources.append(
+                                (
+                                    loaded,
+                                    acc.auth_user or "0",
+                                    getattr(acc, "tier", "Free") or "Free",
+                                )
+                            )
+                            seen_auth_files.add(str(alt_path))
+                except Exception:
+                    if auth_file:
+                        loaded = load_cookies_from_auth_file(auth_file)
+                        if loaded:
+                            candidate_sources.append(
+                                (loaded, effective_auth_user, effective_tier)
+                            )
+
+            for src_cookies, src_auth_user, src_tier in candidate_sources:
                 try:
                     models = await self._fetch_via_http(
-                        effective_cookies,
-                        effective_auth_user,
-                        tier=effective_tier,
+                        src_cookies,
+                        src_auth_user,
+                        tier=src_tier,
                     )
                     if models:
                         self._cached_models = models
@@ -266,20 +307,24 @@ class ModelDiscoveryService:
                         logger.info("已更新上游模型列表: count=%d", len(models))
                         try:
                             await self._fetch_quota_models_via_http(
-                                effective_cookies,
-                                effective_auth_user,
-                                tier=effective_tier,
+                                src_cookies,
+                                src_auth_user,
+                                tier=src_tier,
                             )
                         except Exception as qe:
                             logger.debug("拉取配额分组列表失败: %s", qe)
-                        return models
+                        from aistudio_api.application import model_catalog
+
+                        return model_catalog.merge_upstream_with_custom(models)
                 except Exception as e:
                     logger.debug("拉取模型列表失败: %s", e)
             if not self._cached_models:
                 self._cached_models = [dict(m) for m in _FALLBACK_MODELS]
                 self._last_fetched_at = time.time()
 
-            return self._cached_models
+            from aistudio_api.application import model_catalog
+
+            return model_catalog.merge_upstream_with_custom(self._cached_models)
 
     async def get_model_by_id(
         self, model_id: str, session: GatewaySession | None = None
@@ -303,9 +348,12 @@ class ModelDiscoveryService:
         return None
 
     def get_cached_model_info(self, model_id: str) -> Mapping[str, object] | None:
-        """同步查询已缓存的模型元数据（不触发网络请求）。"""
+        """同步查询已缓存的模型元数据（不触发网络请求，叠加用户自定义模型）。"""
         clean_target = model_id.removeprefix("models/").lower()
-        for model_info in self._cached_models:
+        from aistudio_api.application import model_catalog
+
+        merged = model_catalog.merge_upstream_with_custom(self._cached_models)
+        for model_info in merged:
             model_raw_id = str(model_info.get("id") or model_info.get("name") or "")
             if model_raw_id.removeprefix("models/").lower() == clean_target:
                 return model_info
@@ -335,8 +383,9 @@ class ModelDiscoveryService:
         return tuple(members)
 
     def is_model_allowed_for_tier(self, model_id: str, tier: str | None) -> bool:
-        """根据 config.yaml 付费规则以及缓存的 ListModels accessModes 判断指定订阅等级是否可访问该模型。"""
+        """根据 config.yaml 付费规则以及缓存的 ListModels accessModes / trialBlocked 判断指定订阅等级是否可访问该模型。"""
         from aistudio_api.infrastructure.account.cookie_parser import (
+            is_trial_tier,
             normalize_benefit_tier,
         )
 
@@ -348,12 +397,14 @@ class ModelDiscoveryService:
         info = self.get_cached_model_info(model_id)
         if not info:
             return True
+        if is_trial_tier(tier) and bool(info.get("trialBlocked")):
+            return False
         raw_modes = info.get("accessModes")
         if not isinstance(raw_modes, list) or not raw_modes:
             return True
         norm_tier = (tier or "Free").strip().lower()
         is_high_tier = (
-            norm_tier in ("plus", "pro", "ultra")
+            norm_tier in ("plus", "pro", "pro_trial", "ultra", "ultra_trial")
             or "ultra" in norm_tier
             or "pro" in norm_tier
         )
@@ -366,6 +417,34 @@ class ModelDiscoveryService:
         # 如果 accessModes 只包含 1 (Paid API key) 且不含 3/4，对所有网页端等级放行尝试
         return all(m not in (3, 4) for m in raw_modes)
 
+    @staticmethod
+    def _parse_paid_rule_patterns(
+        rule_cfg: dict[str, object],
+    ) -> tuple[list[str], list[str], list[str]]:
+        exact = [
+            str(e).removeprefix("models/").lower()
+            for e in (rule_cfg.get("exact") or [])  # type: ignore[union-attr]
+            if isinstance(e, str)
+        ]
+        prefixes = [
+            str(p).lower()
+            for p in (rule_cfg.get("prefixes") or [])  # type: ignore[union-attr]
+            if isinstance(p, str)
+        ]
+        contains = [
+            str(c).lower()
+            for c in (rule_cfg.get("contains") or [])  # type: ignore[union-attr]
+            if isinstance(c, str)
+        ]
+        return exact, prefixes, contains
+
+    @staticmethod
+    def _rule_allows_free(rule_cfg: dict[str, object]) -> bool:
+        req = rule_cfg.get("required_tiers")
+        return isinstance(req, list) and any(
+            str(t).strip().lower() == "free" for t in req
+        )
+
     def is_paid_model(self, model_id: str) -> bool:
         """判定目标模型是否为付费模型（由 config.yaml 的 paid_model_rules 严格驱动，结合 upstream accessModes）。"""
         from aistudio_api.infrastructure.gateway.model_defaults import (
@@ -374,30 +453,19 @@ class ModelDiscoveryService:
 
         clean_m = model_id.removeprefix("models/").lower()
         rules = get_configured_paid_model_rules()
-        for rule_cfg in rules.values():
-            if not isinstance(rule_cfg, dict):
-                continue
-            contains = [
-                str(c).lower()
-                for c in (rule_cfg.get("contains") or [])
-                if isinstance(c, str)
-            ]
-            prefixes = [
-                str(p).lower()
-                for p in (rule_cfg.get("prefixes") or [])
-                if isinstance(p, str)
-            ]
-            exact = [
-                str(e).removeprefix("models/").lower()
-                for e in (rule_cfg.get("exact") or [])
-                if isinstance(e, str)
-            ]
-            if (
-                (exact and clean_m in exact)
-                or any(clean_m.startswith(p) for p in prefixes)
-                or any(c in clean_m for c in contains)
+        parsed_rules = [
+            (str(rk), rc, *self._parse_paid_rule_patterns(rc))
+            for rk, rc in rules.items()
+            if isinstance(rc, dict)
+        ]
+        for _, rule_cfg, exact, _, _ in parsed_rules:
+            if exact and clean_m in exact:
+                return not self._rule_allows_free(rule_cfg)
+        for _, rule_cfg, _, prefixes, contains in parsed_rules:
+            if any(clean_m.startswith(p) for p in prefixes) or any(
+                c in clean_m for c in contains
             ):
-                return True
+                return not self._rule_allows_free(rule_cfg)
 
         info = self.get_cached_model_info(clean_m)
         if info:
@@ -419,50 +487,78 @@ class ModelDiscoveryService:
         return tiers[0]
 
     def get_required_tiers(self, model_id: str) -> list[str]:
-        """获取目标模型所允许调用的账号层级列表（由 upstream accessModes 与 config.yaml 共同驱动）。"""
+        """获取目标模型所允许调用的账号层级列表（exact 显式规则优先于 upstream accessModes 与泛规则）。"""
+        from aistudio_api.infrastructure.account.cookie_parser import (
+            is_trial_tier,
+            normalize_benefit_tier,
+        )
+        from aistudio_api.infrastructure.gateway.model_defaults import (
+            get_configured_paid_model_rules,
+        )
+
         clean_m = model_id.removeprefix("models/").lower()
         info = self.get_cached_model_info(clean_m)
+        trial_blocked = bool(info and info.get("trialBlocked")) or ("neon" in clean_m)
+
+        rules = get_configured_paid_model_rules()
+        has_explicit_trial_cfg = any(
+            isinstance(rc, dict)
+            and any(
+                is_trial_tier(str(t))
+                for t in (rc.get("required_tiers") or [])
+                if isinstance(t, str)
+            )
+            for rc in rules.values()
+        )
+        parsed_rules = [
+            (str(rk), rc, *self._parse_paid_rule_patterns(rc))
+            for rk, rc in rules.items()
+            if isinstance(rc, dict)
+        ]
+
+        def _resolve_tiers(rule_key: str, rule_cfg: dict[str, object]) -> list[str] | None:
+            req = rule_cfg.get("required_tiers")
+            if not isinstance(req, list) or not req:
+                return None
+            tiers = [str(t) for t in req]
+            if rule_key.startswith("custom_"):
+                return tiers
+            norm_set = {normalize_benefit_tier(t).lower() for t in tiers}
+            if not has_explicit_trial_cfg and "pro" in norm_set and not trial_blocked:
+                tiers = ["Pro_Trial", *tiers]
+            elif trial_blocked and "pro_trial" in norm_set:
+                tiers = [
+                    t
+                    for t in tiers
+                    if normalize_benefit_tier(t).lower() != "pro_trial"
+                ]
+            return tiers
+
+        for rk, rule_cfg, exact, _, _ in parsed_rules:
+            if exact and clean_m in exact:
+                resolved = _resolve_tiers(rk, rule_cfg)
+                if resolved:
+                    return resolved
+
         if info:
             modes = info.get("accessModes")
             if isinstance(modes, list) and 4 in modes and 3 not in modes:
                 return ["Ultra", "Ultra_20X"]
 
-        from aistudio_api.infrastructure.gateway.model_defaults import (
-            get_configured_paid_model_rules,
-        )
-
-        rules = get_configured_paid_model_rules()
-        for rule_cfg in rules.values():
-            if not isinstance(rule_cfg, dict):
-                continue
-            contains = [
-                str(c).lower()
-                for c in (rule_cfg.get("contains") or [])
-                if isinstance(c, str)
-            ]
-            prefixes = [
-                str(p).lower()
-                for p in (rule_cfg.get("prefixes") or [])
-                if isinstance(p, str)
-            ]
-            exact = [
-                str(e).removeprefix("models/").lower()
-                for e in (rule_cfg.get("exact") or [])
-                if isinstance(e, str)
-            ]
-            if (
-                (exact and clean_m in exact)
-                or any(clean_m.startswith(p) for p in prefixes)
-                or any(c in clean_m for c in contains)
+        for rk, rule_cfg, _, prefixes, contains in parsed_rules:
+            if any(clean_m.startswith(p) for p in prefixes) or any(
+                c in clean_m for c in contains
             ):
-                req = rule_cfg.get("required_tiers")
-                if isinstance(req, list) and req:
-                    return [str(t) for t in req]
+                resolved = _resolve_tiers(rk, rule_cfg)
+                if resolved:
+                    return resolved
 
         if info:
             modes = info.get("accessModes")
             if isinstance(modes, list) and 3 in modes:
-                return ["Pro", "Ultra", "Ultra_20X"]
+                if trial_blocked:
+                    return ["Pro", "Ultra", "Ultra_20X"]
+                return ["Pro_Trial", "Pro", "Ultra", "Ultra_20X"]
         return []
 
     async def _fetch_via_http(
@@ -646,6 +742,10 @@ class ModelDiscoveryService:
                     thinking_levels = _extract_int_list(t_cfg[6])
             paid = bool(len(item) > 77 and item[77] == 2)
             access_modes = _extract_int_list(item[82]) if len(item) > 82 else []
+            trial_blocked = bool(len(item) > 95 and item[95] in (1, True))
+            from aistudio_api.application.model_catalog import extract_released_at_from_raw
+
+            released_at = extract_released_at_from_raw(item, model_id, version)
 
             # 过滤支持内容生成或决策评估的模型
             if not any(
@@ -729,6 +829,8 @@ class ModelDiscoveryService:
                     "thinkingLevels": thinking_levels,
                     "paid": paid,
                     "accessModes": access_modes,
+                    "trialBlocked": trial_blocked,
+                    "releasedAt": released_at,
                     "is_image_model": is_image,
                     "is_video_model": is_video,
                     "is_audio_model": is_audio,

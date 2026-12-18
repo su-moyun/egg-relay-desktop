@@ -84,10 +84,10 @@ cd egg-relay
    - **Linux / macOS / Termux**：运行 `bash start.sh`（若使用本仓库根级一体化脚本 `bash scripts/linux/start.sh`，脚本会自动导出 `AISTUDIO_DATA_DIR` / `AISTUDIO_CONFIG_FILE` 并将 `.gateway_api_key` 同步写入 `aistudio-api/data/config.yaml`，避免读写到根目录空配置导致内部鉴权 `401`）
    > 说明：`aistudio-api` 运行 AI Studio 请求需要本地编译的 `waa-signer` 签名器。上述一键脚本会自动安装 Python/`uv`/Go/Zig 并完成编译；如需手工安装，请先执行 `pip install -e .` 后再运行 `waa-signer\build.ps1`（Windows）或 `bash waa-signer/build.sh`（Linux/macOS）。
 3. 打开 `http://127.0.0.1:8080`，使用上面设置的密码登录控制台：
-   - **账号管理（Cookie 获取与导入）**：支持 **Edge 扩展自动同步（推荐）** 与 **手动导入** 两种方式，详见下方「Cookie 获取与账号导入详解」。
+   - **账号管理（Cookie 获取与导入）**：支持 **Edge 扩展自动同步（推荐）** 与 **手动导入** 两种方式，系统会自动识别 `Free / Plus / Pro_Trial / Pro / Ultra` 等级（其中 `Pro_Trial` 与正式 `Pro` 权益一致，仅自动排除 `gemini-4-neon` 等试用禁用模型），详见下方「Cookie 获取与账号导入详解」。
    - **系统与模型配置**：
      - 在 **API 密钥管理** 中新建至少 1 个上游密钥（供云端网关调用），可按密钥单独开关 **允许搜索 / 禁止搜索**。
-     - 按需调整 **模型白名单**（默认已包含 `gemini-3.1-flash-lite`、`gemini-3.8-flash`、`gemini-4-argon`、`gemini-4-carbon`、`gemini-4-hydrogen`、`gemini-4-neon`）、**思考深度**、**联网搜索总开关**。
+     - 按需调整 **模型白名单**（默认已包含 `gemini-3.1-flash-lite`、`gemini-3.8-flash`、`gemini-4-carbon`、`gemini-4-hydrogen`、`gemini-4-neon`、`gemini-helium`；若看不到新模型，点击「重新读取」即可强制刷新上游模型清单并在下方搜索或滚动「其他」分组勾选）、**思考深度**、**联网搜索总开关**。
    - **模型额度总量**：左侧可查看所有已启用账号汇总后的每个模型每日总量与剩余次数/Token（北京时间 16:00 重置）。
    - **独立上游**（可选）：可接入其他 OpenAI 兼容中转站，按前缀路由并严格限制并发数。
 

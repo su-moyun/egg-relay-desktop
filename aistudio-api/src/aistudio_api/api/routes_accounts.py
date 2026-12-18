@@ -260,7 +260,7 @@ async def detect_account_tier(
     account_id: str = FastApiPath(..., pattern=r"^[a-zA-Z0-9_\-\.@]+$"),
     account_service: AccountService = Depends(get_account_service),
 ) -> AccountResponse:
-    """探测并更新指定账号的订阅权益等级 (Free / Pro / Ultra / Plus)。"""
+    """探测并更新指定账号的订阅权益等级 (Free / Plus / Pro_Trial / Pro / Ultra_Trial / Ultra)。"""
     acc = account_service.get_account(account_id)
     if not acc:
         raise HTTPException(status_code=404, detail="账号不存在")

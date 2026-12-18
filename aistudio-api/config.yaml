@@ -13,6 +13,7 @@ rotator:
   tier_weights:
     Free: 0
     Plus: 0.5
+    Pro_Trial: 0.9
     Pro: 1
     Ultra: 2
     Ultra_20X: 3
@@ -30,6 +31,13 @@ paid_model_rules:
     required_tiers:
       - Ultra
       - Ultra_20X
+  neon_required:
+    contains:
+      - neon
+    required_tiers:
+      - Pro
+      - Ultra
+      - Ultra_20X
   pro_required:
     contains:
       - argon
@@ -37,6 +45,7 @@ paid_model_rules:
       - imagen
       - gemini-3.1-pro
     required_tiers:
+      - Pro_Trial
       - Pro
       - Ultra
       - Ultra_20X
@@ -90,6 +99,12 @@ tier_quotas:
           - hydrogen
       daily_limit: 50
       daily_token_limit: 10000000
+    helium_models:
+      match:
+        contains:
+          - helium
+      daily_limit: 50
+      daily_token_limit: 10000000
     flash_35_lite_models:
       match:
         contains:
@@ -121,6 +136,12 @@ tier_quotas:
           - hydrogen
       daily_limit: 50
       daily_token_limit: 10000000
+    helium_models:
+      match:
+        contains:
+          - helium
+      daily_limit: 50
+      daily_token_limit: 10000000
     flash_models:
       match:
         contains:
@@ -133,11 +154,62 @@ tier_quotas:
           - pro
       daily_limit: 30
     default_limit: 50
+  Pro_Trial:
+    hydrogen_models:
+      match:
+        contains:
+          - hydrogen
+      daily_limit: 100
+      daily_token_limit: 25000000
+    helium_models:
+      match:
+        contains:
+          - helium
+      daily_limit: 100
+      daily_token_limit: 25000000
+    argon_models:
+      match:
+        contains:
+          - argon
+      daily_limit: 50
+      daily_token_limit: 15000000
+    image_models:
+      match:
+        contains:
+          - image
+          - imagen
+      daily_limit: 50
+    flash_11m_models:
+      match:
+        contains:
+          - 3-flash-preview
+          - 3.1-flash-lite
+      daily_limit: 100
+      daily_token_limit: 11000000
+    flash_models:
+      match:
+        contains:
+          - flash
+      daily_limit: 100
+      daily_token_limit: 25000000
+    pro_models:
+      match:
+        contains:
+          - pro
+      daily_limit: 50
+      daily_token_limit: 13000000
+    default_limit: 50
   Pro:
     hydrogen_models:
       match:
         contains:
           - hydrogen
+      daily_limit: 100
+      daily_token_limit: 25000000
+    helium_models:
+      match:
+        contains:
+          - helium
       daily_limit: 100
       daily_token_limit: 25000000
     neon_models:
@@ -183,6 +255,12 @@ tier_quotas:
       match:
         contains:
           - hydrogen
+      daily_limit: 150
+      daily_token_limit: 35000000
+    helium_models:
+      match:
+        contains:
+          - helium
       daily_limit: 150
       daily_token_limit: 35000000
     neon_models:
@@ -239,6 +317,12 @@ tier_quotas:
       match:
         contains:
           - hydrogen
+      daily_limit: 150
+      daily_token_limit: 35000000
+    helium_models:
+      match:
+        contains:
+          - helium
       daily_limit: 150
       daily_token_limit: 35000000
     neon_models:
@@ -303,6 +387,7 @@ account_presets:
     action: filter_tier
     target_tiers:
       - Plus
+      - Pro_Trial
       - Pro
       - Ultra
       - Ultra_20X

@@ -239,11 +239,12 @@ const statList = computed(() => {
                               :class="[
                                 acc.tier.startsWith('Ultra') ? 'bg-purple-100 text-purple-800' :
                                 acc.tier === 'Pro' ? 'bg-amber-100 text-amber-800' :
+                                acc.tier === 'Pro_Trial' ? 'bg-amber-50 text-amber-700 border border-amber-200' :
                                 acc.tier === 'Plus' ? 'bg-emerald-100 text-emerald-800' :
                                 'bg-gray-100 text-gray-600',
                               ]"
                             >
-                              {{ acc.tier }}
+                              {{ acc.tier === 'Pro_Trial' ? 'Pro Trial' : acc.tier }}
                             </span>
                           </td>
                           <td class="py-2 px-2 text-center font-bold text-gray-900">

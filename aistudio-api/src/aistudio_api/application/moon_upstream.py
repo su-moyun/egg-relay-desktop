@@ -13,7 +13,7 @@ import uuid
 import weakref
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlsplit
+from urllib.parse import urlsplit, urlunsplit
 
 import httpx
 from fastapi.responses import JSONResponse, Response, StreamingResponse
@@ -81,8 +81,36 @@ def _is_blocked_ip(
     )
 
 
+_UPSTREAM_ENDPOINT_SUFFIXES = (
+    "/v1/chat/completions",
+    "/v1/models",
+    "/v1",
+)
+
+
+def _strip_upstream_endpoint_suffix(raw_url: str) -> str:
+    """规范化独立上游 Base URL，去掉末尾多余的 / 与 /v1(/models|/chat/completions)。"""
+    raw = str(raw_url or "").strip()
+    if not raw:
+        return ""
+    try:
+        parsed = urlsplit(raw)
+    except ValueError:
+        return raw.rstrip("/")
+    if not parsed.scheme or not parsed.netloc:
+        return raw.rstrip("/")
+    path = (parsed.path or "").rstrip("/")
+    while path:
+        low = path.lower()
+        matched = next((s for s in _UPSTREAM_ENDPOINT_SUFFIXES if low.endswith(s)), None)
+        if not matched:
+            break
+        path = path[: -len(matched)].rstrip("/")
+    return urlunsplit((parsed.scheme, parsed.netloc, path, parsed.query, parsed.fragment)).rstrip("/")
+
+
 def _validate_upstream_url(base_url: str) -> str:
-    """校验独立上游 Base URL，防止 SSRF（内网/本机/元数据地址）。
+    """校验独立上游 Base URL，防止 SSRF（内网/本机/元数据地址），并剥离末尾多余 /v1。
 
     - 仅允许 http/https，必须含主机名，禁止携带 userinfo；
     - 除非 AISTUDIO_UPSTREAM_ALLOW_PRIVATE 显式放行，否则禁止保留域名及
@@ -107,7 +135,7 @@ def _validate_upstream_url(base_url: str) -> str:
     except ValueError as exc:
         raise ValueError("Base URL 端口无效") from exc
 
-    normalized = raw.rstrip("/")
+    normalized = _strip_upstream_endpoint_suffix(raw)
     if _allow_private_upstream():
         return normalized
 
@@ -173,7 +201,9 @@ def _default_moon_entry() -> dict[str, Any]:
         "id": "moon",
         "name": "moon",
         "enabled": enabled_raw not in {"0", "false", "no", "off"},
-        "base_url": os.getenv("AISTUDIO_MOON_BASE_URL", DEFAULT_BASE_URL).strip().rstrip("/"),
+        "base_url": _strip_upstream_endpoint_suffix(
+            os.getenv("AISTUDIO_MOON_BASE_URL", DEFAULT_BASE_URL)
+        ),
         "api_key": os.getenv("AISTUDIO_MOON_API_KEY", DEFAULT_API_KEY).strip(),
         "prefix": os.getenv("AISTUDIO_MOON_PREFIX", DEFAULT_PREFIX),
         "max_concurrency": conc,
@@ -192,7 +222,7 @@ def _normalize_entry(raw: dict[str, Any], fallback_id: str | None = None) -> dic
         "id": uid,
         "name": name,
         "enabled": bool(raw.get("enabled", True)),
-        "base_url": str(raw.get("base_url") or "").strip().rstrip("/"),
+        "base_url": _strip_upstream_endpoint_suffix(str(raw.get("base_url") or "")),
         "api_key": str(raw.get("api_key") or "").strip(),
         "prefix": prefix,
         "max_concurrency": conc,

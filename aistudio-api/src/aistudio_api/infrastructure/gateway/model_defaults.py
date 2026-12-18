@@ -360,6 +360,7 @@ def _default_config() -> dict[str, object]:
             "tier_weights": {
                 "Free": 0.0,
                 "Plus": 0.5,
+                "Pro_Trial": 0.9,
                 "Pro": 1.0,
                 "Ultra": 2.0,
                 "Ultra_20X": 3.0,
@@ -375,15 +376,24 @@ def _default_config() -> dict[str, object]:
                 "contains": ["veo", "ultra", "omni", "carbon"],
                 "required_tiers": ["Ultra", "Ultra_20X"],
             },
-            "pro_required": {
-                "contains": ["argon", "neon", "image", "imagen", "gemini-3.1-pro"],
+            "neon_required": {
+                "contains": ["neon"],
                 "required_tiers": ["Pro", "Ultra", "Ultra_20X"],
+            },
+            "pro_required": {
+                "contains": ["argon", "image", "imagen", "gemini-3.1-pro"],
+                "required_tiers": ["Pro_Trial", "Pro", "Ultra", "Ultra_20X"],
             },
         },
         "tier_quotas": {
             "Free": {
                 "hydrogen_models": {
                     "match": {"contains": ["hydrogen"]},
+                    "daily_limit": 50,
+                    "daily_token_limit": 10_000_000,
+                },
+                "helium_models": {
+                    "match": {"contains": ["helium"]},
                     "daily_limit": 50,
                     "daily_token_limit": 10_000_000,
                 },
@@ -411,6 +421,11 @@ def _default_config() -> dict[str, object]:
                     "daily_limit": 50,
                     "daily_token_limit": 10_000_000,
                 },
+                "helium_models": {
+                    "match": {"contains": ["helium"]},
+                    "daily_limit": 50,
+                    "daily_token_limit": 10_000_000,
+                },
                 "flash_models": {
                     "match": {"contains": ["flash"]},
                     "daily_limit": 100,
@@ -419,9 +434,51 @@ def _default_config() -> dict[str, object]:
                 "pro_models": {"match": {"contains": ["pro"]}, "daily_limit": 30},
                 "default_limit": 50,
             },
+            "Pro_Trial": {
+                "hydrogen_models": {
+                    "match": {"contains": ["hydrogen"]},
+                    "daily_limit": 100,
+                    "daily_token_limit": 25_000_000,
+                },
+                "helium_models": {
+                    "match": {"contains": ["helium"]},
+                    "daily_limit": 100,
+                    "daily_token_limit": 25_000_000,
+                },
+                "argon_models": {
+                    "match": {"contains": ["argon"]},
+                    "daily_limit": 50,
+                    "daily_token_limit": 15_000_000,
+                },
+                "image_models": {
+                    "match": {"contains": ["image", "imagen"]},
+                    "daily_limit": 50,
+                },
+                "flash_11m_models": {
+                    "match": {"contains": ["3-flash-preview", "3.1-flash-lite"]},
+                    "daily_limit": 100,
+                    "daily_token_limit": 11_000_000,
+                },
+                "flash_models": {
+                    "match": {"contains": ["flash"]},
+                    "daily_limit": 100,
+                    "daily_token_limit": 25_000_000,
+                },
+                "pro_models": {
+                    "match": {"contains": ["pro"]},
+                    "daily_limit": 50,
+                    "daily_token_limit": 13_000_000,
+                },
+                "default_limit": 50,
+            },
             "Pro": {
                 "hydrogen_models": {
                     "match": {"contains": ["hydrogen"]},
+                    "daily_limit": 100,
+                    "daily_token_limit": 25_000_000,
+                },
+                "helium_models": {
+                    "match": {"contains": ["helium"]},
                     "daily_limit": 100,
                     "daily_token_limit": 25_000_000,
                 },
@@ -459,6 +516,11 @@ def _default_config() -> dict[str, object]:
             "Ultra": {
                 "hydrogen_models": {
                     "match": {"contains": ["hydrogen"]},
+                    "daily_limit": 150,
+                    "daily_token_limit": 35_000_000,
+                },
+                "helium_models": {
+                    "match": {"contains": ["helium"]},
                     "daily_limit": 150,
                     "daily_token_limit": 35_000_000,
                 },
@@ -502,6 +564,11 @@ def _default_config() -> dict[str, object]:
             "Ultra_20X": {
                 "hydrogen_models": {
                     "match": {"contains": ["hydrogen"]},
+                    "daily_limit": 150,
+                    "daily_token_limit": 35_000_000,
+                },
+                "helium_models": {
+                    "match": {"contains": ["helium"]},
                     "daily_limit": 150,
                     "daily_token_limit": 35_000_000,
                 },
@@ -557,7 +624,7 @@ def _default_config() -> dict[str, object]:
                 "name": "纯高阶付费池 (Plus/Pro/Ultra)",
                 "description": "仅激活具有付费权益的账号，全力保障高阶模型调用",
                 "action": "filter_tier",
-                "target_tiers": ["Plus", "Pro", "Ultra", "Ultra_20X"],
+                "target_tiers": ["Plus", "Pro_Trial", "Pro", "Ultra", "Ultra_20X"],
                 "is_system": True,
             },
             {
@@ -870,10 +937,24 @@ def resolve_tier_quota_limits(
                 break
         if matched_key:
             clean_tier = matched_key
-        elif "Free" in quotas:
-            clean_tier = "Free"
         else:
-            clean_tier = next((k for k in quotas if k != "overrides"), "Free")
+            fallback_candidates: tuple[str, ...] = ("Free",)
+            low_tier = clean_tier.lower()
+            if low_tier in ("pro_trial", "pro-trial", "pro trial", "pro-t", "protrial"):
+                fallback_candidates = ("Pro", "Free")
+            elif low_tier in ("ultra_trial", "ultra-trial", "ultra_20x"):
+                fallback_candidates = ("Ultra", "Free")
+            chosen_fallback = None
+            for fb in fallback_candidates:
+                for k in quotas:
+                    if k != "overrides" and k.lower() == fb.lower():
+                        chosen_fallback = k
+                        break
+                if chosen_fallback:
+                    break
+            clean_tier = chosen_fallback or next(
+                (k for k in quotas if k != "overrides"), "Free"
+            )
 
     tier_rules = quotas.get(clean_tier)
     base_limits = TierQuotaLimits(daily_limit=20, daily_token_limit=None)

@@ -35,7 +35,9 @@ BENEFIT_TIER_TO_NAME: dict[int, str] = {
 
 BENEFIT_TIER_TO_HEADER: dict[str, str] = {
     "Pro": "TIER1",
+    "Pro_Trial": "TIER1",
     "Ultra": "TIER2",
+    "Ultra_Trial": "TIER2",
     "Ultra_20X": "TIER2",
     "Plus": "TIER0",
 }
@@ -44,20 +46,33 @@ _CANONICAL_TIERS: dict[str, str] = {
     "free": "Free",
     "plus": "Plus",
     "pro": "Pro",
+    "pro_trial": "Pro_Trial",
+    "pro-trial": "Pro_Trial",
+    "pro trial": "Pro_Trial",
+    "pro-t": "Pro_Trial",
+    "protrial": "Pro_Trial",
     "ultra": "Ultra",
+    "ultra_trial": "Ultra_Trial",
+    "ultra-trial": "Ultra_Trial",
+    "ultra trial": "Ultra_Trial",
     "ultra_20x": "Ultra_20X",
 }
 
 
+def is_trial_tier(tier: str | None) -> bool:
+    """Return True when the normalized tier represents a Trial subscription."""
+    return normalize_benefit_tier(tier).endswith("_Trial")
+
+
 def normalize_benefit_tier(tier: str | None) -> str:
-    """Normalize benefit tier string into canonical name (Free / Plus / Pro / Ultra / Ultra_20X)."""
+    """Normalize benefit tier string into canonical name (Free / Plus / Pro_Trial / Pro / Ultra_Trial / Ultra / Ultra_20X)."""
     if not tier:
         return "Free"
     return _CANONICAL_TIERS.get(tier.strip().lower(), "Free")
 
 
 def parse_benefit_tier_response(raw_data: object) -> str:
-    """解析 GetAiStudioBenefitTier 响应数组为标准权益名称 (Free / Pro / Ultra / Plus)。"""
+    """解析 GetAiStudioBenefitTier 响应数组为标准权益名称 (Free / Pro_Trial / Pro / Ultra_Trial / Ultra / Plus)。"""
     if isinstance(raw_data, str):
         text = raw_data.strip().removeprefix(")]}'").strip()
         if text.startswith("[,"):
@@ -72,7 +87,22 @@ def parse_benefit_tier_response(raw_data: object) -> str:
     if isinstance(val, bool):
         return "Free"
     if isinstance(val, (int, float)):
-        return BENEFIT_TIER_TO_NAME.get(int(val), "Free")
+        base_tier = BENEFIT_TIER_TO_NAME.get(int(val), "Free")
+        # Field 3 (index 2): paid flag; 0 / False denotes Trial (e.g. PRO TRIAL), null/absent defaults to paid
+        is_trial = False
+        if len(raw_data) > 2 and raw_data[2] is not None:
+            paid_flag = raw_data[2]
+            if paid_flag is False or (
+                isinstance(paid_flag, (int, float))
+                and not isinstance(paid_flag, bool)
+                and int(paid_flag) == 0
+            ):
+                is_trial = True
+        if is_trial and base_tier == "Pro":
+            return "Pro_Trial"
+        if is_trial and base_tier == "Ultra":
+            return "Ultra_Trial"
+        return base_tier
     return "Free"
 
 
