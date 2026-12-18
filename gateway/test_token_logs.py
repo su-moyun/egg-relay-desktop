@@ -2021,6 +2021,14 @@ class TestQuotaFixesAndQuickTunnelProtocol(unittest.TestCase):
         self.assertIn("| m-lim | 1 | 10 | 9 | 可用 |", content)
         self.assertIn("| m-unlim | 0 | 不限 | 不限 | 可用 |", content)
 
+    def test_fetch_known_models_respects_ttl_expiry(self):
+        gateway._MODELS_CACHE["ids"] = ["stale-model"]
+        gateway._MODELS_CACHE["at"] = time.time() - (gateway._MODELS_TTL + 5.0)
+        gateway._client = _FakeClient({"data": [{"id": "gemini-helium"}, {"id": "gemini-4-hydrogen"}]})
+        refreshed = asyncio.run(gateway._fetch_known_models())
+        self.assertEqual(set(refreshed), {"gemini-helium", "gemini-4-hydrogen"})
+        self.assertEqual(gateway._MODELS_CACHE["ids"], ["gemini-helium", "gemini-4-hydrogen"])
+
     def test_cloudflared_protocol_env_and_start_args(self):
         from unittest import mock
 
@@ -2366,6 +2374,368 @@ class TestQuotaFixesAndQuickTunnelProtocol(unittest.TestCase):
                 os.environ.pop("GATEWAY_ADMIN_PORTAL_TOKEN", None)
             else:
                 os.environ["GATEWAY_ADMIN_PORTAL_TOKEN"] = orig_portal
+
+
+class TestTokenCopyOptionsAndExpiration(unittest.TestCase):
+    """验证密钥复制选项弹窗与有效期（直接删除 / 自动换新密钥 / 自动刷新周期配额）。"""
+
+    def setUp(self):
+        self._orig_quota_env = os.environ.get("GATEWAY_QUOTA")
+        self._orig_quota_data = dict(gateway.quota_store._DATA)
+        self._orig_quota_loaded = gateway.quota_store._LOADED
+        self._orig_tokens = list(gateway.token_store._TOKENS)
+        self._orig_next_id = gateway.token_store._NEXT_ID
+        self._orig_tokens_loaded = gateway.token_store._LOADED
+        self._orig_models_cache = dict(gateway._MODELS_CACHE)
+        os.environ["GATEWAY_QUOTA"] = "1"
+        gateway.quota_store._DATA.clear()
+        gateway.quota_store._LOADED = True
+        gateway.token_store.clear()
+        gateway._ADMIN_SESSIONS["ut-tok-exp"] = time.time() + 3600
+        gateway._MODELS_CACHE["ids"] = ["gemini-4-hydrogen"]
+        gateway._MODELS_CACHE["at"] = time.time()
+
+    def tearDown(self):
+        gateway._ADMIN_SESSIONS.pop("ut-tok-exp", None)
+        gateway.quota_store._DATA.clear()
+        gateway.quota_store._DATA.update(self._orig_quota_data)
+        gateway.quota_store._LOADED = self._orig_quota_loaded
+        with gateway.token_store._LOCK:
+            gateway.token_store._TOKENS[:] = self._orig_tokens
+            gateway.token_store._NEXT_ID = self._orig_next_id
+            gateway.token_store._LOADED = self._orig_tokens_loaded
+        gateway._MODELS_CACHE.clear()
+        gateway._MODELS_CACHE.update(self._orig_models_cache)
+        if self._orig_quota_env is None:
+            os.environ.pop("GATEWAY_QUOTA", None)
+        else:
+            os.environ["GATEWAY_QUOTA"] = self._orig_quota_env
+
+    def _admin_client(self) -> TestClient:
+        c = TestClient(gateway.app, base_url=ADMIN_HOST)
+        c.cookies.set("gw_admin", "ut-tok-exp", domain="admin.example.com")
+        return c
+
+    def test_create_update_and_three_expiration_policies(self):
+        adm = self._admin_client()
+        now = int(time.time())
+
+        # 1. 创建：到期直接删除
+        r_del = adm.post(
+            "/api/token/",
+            json={"name": "del-friend", "ttl_seconds": 300, "expire_action": "delete"},
+        )
+        self.assertEqual(r_del.status_code, 200)
+        t_del = r_del.json()["data"]
+        self.assertEqual(t_del["ttl_seconds"], 300)
+        self.assertEqual(t_del["expire_action"], "delete")
+        full_del = "sk-" + t_del["key"]
+        gateway.quota_store.set_model(full_del, "gemini-4-hydrogen", 12)
+        self.assertIsNotNone(gateway.token_store.verify(full_del, now=now + 100))
+        # 到期后自动删除，verify 返回 None 且不再出现在列表
+        self.assertIsNone(gateway.token_store.verify(full_del, now=t_del["expires_at"] + 1))
+        self.assertFalse(any(x["id"] == t_del["id"] for x in gateway.token_store.list_all()))
+
+        # 2. 创建：到期自动更换新密钥（旧密钥失效，配额迁移清零）
+        r_rot = adm.post(
+            "/api/token/",
+            json={"name": "rot-friend", "ttl_seconds": 600, "expire_action": "rotate_key"},
+        )
+        self.assertEqual(r_rot.status_code, 200)
+        t_rot = r_rot.json()["data"]
+        old_rot_key = "sk-" + t_rot["key"]
+        gateway.quota_store.set_model(old_rot_key, "gemini-4-hydrogen", 25)
+        gateway.quota_store.consume(old_rot_key, "gemini-4-hydrogen")
+        self.assertEqual(gateway.quota_store.check(old_rot_key, "gemini-4-hydrogen"), (True, 1, 25))
+
+        # 到期后旧密钥验证失败，同时列表内已换成新密钥、新截止时间，个性化配额 25 已迁移且已用清零
+        self.assertIsNone(gateway.token_store.verify(old_rot_key, now=t_rot["expires_at"] + 5))
+        refreshed = [x for x in gateway.token_store.list_all() if x["id"] == t_rot["id"]][0]
+        new_rot_key = "sk-" + refreshed["key"]
+        self.assertNotEqual(new_rot_key, old_rot_key)
+        self.assertGreater(refreshed["expires_at"], t_rot["expires_at"])
+        self.assertIsNotNone(refreshed["last_refreshed_at"])
+        self.assertEqual(gateway.quota_store.check(new_rot_key, "gemini-4-hydrogen"), (True, 0, 25))
+        self.assertIsNotNone(gateway.token_store.verify(new_rot_key, now=t_rot["expires_at"] + 10))
+
+        # 3. 创建：到期自动刷新周期配额（原 sk- 保持不变，顺延下一周期并清零已用配额）
+        r_ren = adm.post(
+            "/api/token/",
+            json={"name": "cycle-friend", "ttl_seconds": 120, "expire_action": "renew_quota"},
+        )
+        self.assertEqual(r_ren.status_code, 200)
+        t_ren = r_ren.json()["data"]
+        ren_key = "sk-" + t_ren["key"]
+        gateway.quota_store.set_model(ren_key, "gemini-4-hydrogen", 1)
+        gateway.quota_store.consume(ren_key, "gemini-4-hydrogen")
+        self.assertEqual(gateway.quota_store.check(ren_key, "gemini-4-hydrogen"), (False, 1, 1))
+
+        # 到期后再 verify：原 key 依旧有效、有效期顺延、已用清零恢复放行
+        verified_after = gateway.token_store.verify(ren_key, now=t_ren["expires_at"] + 2)
+        self.assertIsNotNone(verified_after)
+        self.assertEqual("sk-" + verified_after["key"], ren_key)
+        self.assertGreater(verified_after["expires_at"], t_ren["expires_at"])
+        self.assertEqual(gateway.quota_store.check(ren_key, "gemini-4-hydrogen"), (True, 0, 1))
+
+        # 4. 后期通过设置接口修改备注、有效期、到期策略及手动换新密钥
+        r_edit = adm.post(
+            f"/api/token/{t_ren['id']}/settings",
+            json={
+                "name": "cycle-friend-v2",
+                "ttl_seconds": 3600,
+                "expire_action": "rotate_key",
+                "allow_web_search": False,
+                "reset_timer": True,
+            },
+        )
+        self.assertEqual(r_edit.status_code, 200)
+        edited = r_edit.json()["data"]
+        self.assertEqual(edited["name"], "cycle-friend-v2")
+        self.assertEqual(edited["ttl_seconds"], 3600)
+        self.assertEqual(edited["expire_action"], "rotate_key")
+        self.assertFalse(edited["allow_web_search"])
+
+        # /my-quota 返回有效期与策略字段
+        pub = TestClient(gateway.app, base_url="http://127.0.0.1:3001")
+        r_my = pub.post("/__gateway/my-quota", json={"key": ren_key})
+        self.assertEqual(r_my.status_code, 200)
+        my_data = r_my.json()
+        self.assertEqual(my_data["expire_action"], "rotate_key")
+        self.assertEqual(my_data["ttl_seconds"], 3600)
+        self.assertIsNotNone(my_data["expires_at"])
+
+        # 手动换新密钥 + 修改回永久有效
+        r_man = adm.post(f"/api/token/{t_ren['id']}/rotate", json={"reset_quota": True})
+        self.assertEqual(r_man.status_code, 200)
+        rotated_manual = "sk-" + r_man.json()["data"]["key"]
+        self.assertNotEqual(rotated_manual, ren_key)
+        self.assertIsNone(gateway.token_store.verify(ren_key))
+        self.assertIsNotNone(gateway.token_store.verify(rotated_manual))
+
+        r_perm = adm.put(f"/api/token/{t_ren['id']}", json={"ttl_seconds": None})
+        self.assertEqual(r_perm.status_code, 200)
+        self.assertIsNone(r_perm.json()["data"]["expires_at"])
+        self.assertIsNone(r_perm.json()["data"]["ttl_seconds"])
+
+    def test_admin_ui_copy_modal_and_token_expiry_controls(self):
+        html = gateway.admin_ui.ADMIN_HTML
+        for marker in (
+            'id="copy-modal"',
+            'id="chk-copy-key" checked',
+            'id="chk-copy-url" checked',
+            'id="chk-copy-quota" checked',
+            'id="chk-copy-meta" checked',
+            'id="chk-copy-my" checked',
+            'id="tok-ttl"',
+            'id="tok-expire-action"',
+            'id="tok-settings-modal"',
+            'id="set-tok-ttl"',
+            'id="set-tok-expire-action"',
+            "到期直接删除",
+            "自动换新密钥",
+            "自动刷新周期配额",
+            "openCopyModal",
+            "openTokenSettingsModal",
+            "复制所选内容",
+        ):
+            self.assertIn(marker, html)
+
+
+class TestQuickTunnelJsonAndStderrFix(unittest.TestCase):
+    """验证 cloudflared --logfile JSON 错误识别、auto 提前切 http2 及 stderr 捕获。"""
+
+    def test_inspect_quick_log_parses_json_error_precheck_and_fallback_protocol(self):
+        log_file = _tmp_path("json-quick.log")
+        stderr_file = gateway._quick_stderr_log_path(log_file)
+        if stderr_file.exists():
+            stderr_file.unlink()
+        log_file.write_text(
+            '{"level":"info","message":"Requesting new quick Tunnel on trycloudflare.com..."}\n'
+            '{"level":"info","message":"|  https://json-quic.trycloudflare.com  |"}\n'
+            '{"level":"error","error":"failed to dial to edge with quic: timeout: no recent network activity","connIndex":0,"message":"Failed to dial a quic connection"}\n'
+            '{"level":"info","hard_fail":false,"suggested_protocol":"http2","status":"fail","message":"precheck complete"}\n',
+            encoding="utf-8",
+        )
+        info = gateway._inspect_quick_log(log_file)
+        self.assertEqual(info["url"], "https://json-quic.trycloudflare.com")
+        self.assertFalse(info["registered"])
+        self.assertEqual(info["suggested_protocol"], "http2")
+        self.assertEqual(info["quic_error_count"], 1)
+        self.assertIn("failed to dial to edge with quic", info["last_error"])
+        self.assertIn("no recent network activity", info["last_error"])
+
+        self.assertEqual(
+            gateway._auto_fallback_protocol(
+                '{"level":"error","error":"failed to dial to edge with quic: timeout: no recent network activity","message":"Failed to dial a quic connection"}'
+            ),
+            "http2",
+        )
+        self.assertEqual(
+            gateway._auto_fallback_protocol(
+                '{"level":"info","hard_fail":false,"suggested_protocol":"http2","message":"precheck complete"}'
+            ),
+            "http2",
+        )
+        self.assertEqual(gateway._auto_fallback_protocol(info["last_error"]), "http2")
+        self.assertEqual(gateway._auto_fallback_protocol("TLS handshake with edge error: EOF"), "quic")
+
+        # JSON Registered tunnel connection 也能提取出真实协议
+        log_file.write_text(
+            '{"level":"info","message":"|  https://json-http2.trycloudflare.com  |"}\n'
+            '{"level":"info","connIndex":0,"protocol":"http2","message":"Registered tunnel connection"}\n',
+            encoding="utf-8",
+        )
+        info2 = gateway._inspect_quick_log(log_file)
+        self.assertTrue(info2["registered"])
+        self.assertEqual(info2["protocol"], "http2")
+
+    def test_wait_quick_url_early_exit_and_auto_rotate_switches_to_http2(self):
+        from unittest import mock
+
+        orig_url_file = gateway.QUICK_URL_FILE
+        orig_log_file = gateway.QUICK_LOG_FILE
+        orig_active_log = gateway._ACTIVE_QUICK_LOG
+        orig_proc = gateway._QUICK_PROC
+        orig_proto = gateway._ACTIVE_QUICK_PROTOCOL
+        orig_gw_p = os.environ.get("GATEWAY_CLOUDFLARED_PROTOCOL")
+        orig_cf_p = os.environ.get("CLOUDFLARED_PROTOCOL")
+        url_file = _tmp_path("auto-switch-url.txt")
+        log_file = _tmp_path("auto-switch.log")
+        gateway.QUICK_URL_FILE = url_file
+        gateway.QUICK_LOG_FILE = log_file
+        gateway._ACTIVE_QUICK_LOG = log_file
+        os.environ.pop("GATEWAY_CLOUDFLARED_PROTOCOL", None)
+        os.environ.pop("CLOUDFLARED_PROTOCOL", None)
+
+        try:
+            fake_proc = mock.MagicMock(pid=1111)
+            fake_proc.poll.return_value = None
+            gateway._QUICK_PROC = fake_proc
+            gateway._ACTIVE_QUICK_PROTOCOL = "auto"
+
+            # 情况 1：出现 suggested_protocol=http2 时，_wait_quick_url 提前返回而不是卡死 14s
+            log_file.write_text(
+                '{"level":"info","message":"|  https://early-exit.trycloudflare.com  |"}\n'
+                '{"level":"info","hard_fail":false,"suggested_protocol":"http2","message":"precheck complete"}\n',
+                encoding="utf-8",
+            )
+            t0 = time.monotonic()
+            got = gateway._wait_quick_url(timeout=10.0, log_file=log_file)
+            self.assertEqual(got, "")
+            self.assertLess(time.monotonic() - t0, 1.0)
+
+            # 情况 2：连续两次 Failed to dial a quic connection 也提前结束首轮等待
+            log_file.write_text(
+                '{"level":"info","message":"|  https://two-quic.trycloudflare.com  |"}\n'
+                '{"level":"error","error":"failed to dial to edge with quic: timeout","message":"Failed to dial a quic connection"}\n'
+                '{"level":"error","error":"failed to dial to edge with quic: timeout","message":"Failed to dial a quic connection"}\n',
+                encoding="utf-8",
+            )
+            t1 = time.monotonic()
+            got2 = gateway._wait_quick_url(timeout=10.0, log_file=log_file)
+            self.assertEqual(got2, "")
+            self.assertLess(time.monotonic() - t1, 1.0)
+
+            # 情况 3：_rotate_quick_tunnel 首轮 auto QUIC 超时后自动切 --protocol http2 成功
+            started_protos: list[str] = []
+
+            def _fake_start(target_log=None, protocol=None):
+                p = protocol or "auto"
+                started_protos.append(p)
+                gateway._ACTIVE_QUICK_LOG = log_file
+                gateway._ACTIVE_QUICK_PROTOCOL = p
+                proc = mock.MagicMock(pid=2000 + len(started_protos))
+                proc.poll.return_value = None
+                gateway._QUICK_PROC = proc
+                if p == "auto":
+                    log_file.write_text(
+                        '{"level":"info","message":"|  https://first-quic.trycloudflare.com  |"}\n'
+                        '{"level":"error","error":"failed to dial to edge with quic: timeout: no recent network activity","message":"Failed to dial a quic connection"}\n'
+                        '{"level":"info","hard_fail":false,"suggested_protocol":"http2","message":"precheck complete"}\n',
+                        encoding="utf-8",
+                    )
+                else:
+                    log_file.write_text(
+                        '{"level":"info","message":"|  https://fallback-http2.trycloudflare.com  |"}\n'
+                        '{"level":"info","connIndex":0,"protocol":"http2","message":"Registered tunnel connection"}\n',
+                        encoding="utf-8",
+                    )
+                return True, "", log_file
+
+            with (
+                mock.patch.object(gateway, "_stop_quick_tunnels"),
+                mock.patch.object(gateway, "_start_quick_tunnel", side_effect=_fake_start),
+                mock.patch.object(gateway, "_terminate_proc"),
+            ):
+                got_url, got_err = gateway._rotate_quick_tunnel(delay_stop=0.0)
+            self.assertEqual(got_url, "https://fallback-http2.trycloudflare.com")
+            self.assertEqual(got_err, "")
+            self.assertEqual(started_protos, ["auto", "http2"])
+        finally:
+            gateway.QUICK_URL_FILE = orig_url_file
+            gateway.QUICK_LOG_FILE = orig_log_file
+            gateway._ACTIVE_QUICK_LOG = orig_active_log
+            gateway._QUICK_PROC = orig_proc
+            gateway._ACTIVE_QUICK_PROTOCOL = orig_proto
+            if orig_gw_p is None:
+                os.environ.pop("GATEWAY_CLOUDFLARED_PROTOCOL", None)
+            else:
+                os.environ["GATEWAY_CLOUDFLARED_PROTOCOL"] = orig_gw_p
+            if orig_cf_p is None:
+                os.environ.pop("CLOUDFLARED_PROTOCOL", None)
+            else:
+                os.environ["CLOUDFLARED_PROTOCOL"] = orig_cf_p
+
+    def test_start_quick_tunnel_captures_real_stderr_into_used_log_and_error(self):
+        from unittest import mock
+
+        orig_url_file = gateway.QUICK_URL_FILE
+        orig_log_file = gateway.QUICK_LOG_FILE
+        orig_active_log = gateway._ACTIVE_QUICK_LOG
+        orig_proc = gateway._QUICK_PROC
+        orig_proto = gateway._ACTIVE_QUICK_PROTOCOL
+        log_file = _tmp_path("stderr-capture.log")
+        gateway.QUICK_URL_FILE = _tmp_path("stderr-url.txt")
+        gateway.QUICK_LOG_FILE = log_file
+        gateway._ACTIVE_QUICK_LOG = log_file
+        real_popen = gateway.subprocess.Popen
+
+        child_code = (
+            "import sys, pathlib; "
+            "lf = pathlib.Path(sys.argv[sys.argv.index('--logfile') + 1]); "
+            "lf.write_text('{\"level\":\"info\",\"message\":\"Requesting new quick Tunnel on trycloudflare.com...\"}\\n', encoding='utf-8'); "
+            "sys.stderr.write('2026-12-18T19:00:15Z ERR failed to request quick Tunnel: Post \"https://api.trycloudflare.com/tunnel\": context deadline exceeded\\n'); "
+            "sys.stderr.flush(); "
+            "sys.exit(1)"
+        )
+
+        def _fake_popen(cmd, **kwargs):
+            self.assertNotEqual(kwargs.get("stderr"), gateway.subprocess.DEVNULL)
+            return real_popen([sys.executable, "-c", child_code, *cmd[1:]], **kwargs)
+
+        try:
+            with (
+                mock.patch.object(gateway, "_resolve_cloudflared_exe", return_value="fake-cloudflared"),
+                mock.patch.object(gateway, "_stop_quick_tunnels"),
+                mock.patch.object(gateway.subprocess, "Popen", side_effect=_fake_popen),
+            ):
+                url, err = gateway._rotate_quick_tunnel(delay_stop=0.0, protocol="http2")
+            self.assertEqual(url, "")
+            self.assertIn("failed to request quick Tunnel", err)
+            self.assertIn("context deadline exceeded", err)
+            self.assertIn("trycloudflare.com", err)
+            merged_log = log_file.read_text(encoding="utf-8")
+            self.assertIn("--- captured cloudflared stderr ---", merged_log)
+            self.assertIn("failed to request quick Tunnel", merged_log)
+            self.assertIn("context deadline exceeded", merged_log)
+            info = gateway._inspect_quick_log(log_file)
+            self.assertIn("context deadline exceeded", info["last_error"])
+        finally:
+            gateway.QUICK_URL_FILE = orig_url_file
+            gateway.QUICK_LOG_FILE = orig_log_file
+            gateway._ACTIVE_QUICK_LOG = orig_active_log
+            gateway._QUICK_PROC = orig_proc
+            gateway._ACTIVE_QUICK_PROTOCOL = orig_proto
 
 
 if __name__ == "__main__":

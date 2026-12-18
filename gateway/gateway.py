@@ -228,9 +228,45 @@ _stats = {
 }
 
 
+_TOKEN_SWEEP_TASK: asyncio.Task[Any] | None = None
+
+
+def _on_token_deleted(old_key: str) -> None:
+    _TOKEN_IDX_CACHE["at"] = 0.0
+    if old_key:
+        quota_store.delete_key(old_key)
+
+
+def _on_token_rotated(old_key: str, new_key: str, reset_used: bool = True) -> None:
+    _TOKEN_IDX_CACHE["at"] = 0.0
+    if old_key and new_key:
+        quota_store.migrate_key(old_key, new_key, reset_used=reset_used)
+
+
+def _on_token_renew_quota(api_key: str) -> None:
+    if api_key:
+        quota_store.reset(api_key)
+
+
+token_store.set_lifecycle_hooks(
+    on_delete=_on_token_deleted,
+    on_rotate=_on_token_rotated,
+    on_renew_quota=_on_token_renew_quota,
+)
+
+
+async def _token_expiry_sweep_loop() -> None:
+    while True:
+        await asyncio.sleep(30.0)
+        try:
+            token_store.sweep_expired()
+        except Exception:
+            pass
+
+
 @app.on_event("startup")
 async def _startup() -> None:
-    global _client
+    global _client, _TOKEN_SWEEP_TASK
     _client = httpx.AsyncClient(
         timeout=httpx.Timeout(connect=15.0, read=None, write=120.0, pool=15.0),
         limits=httpx.Limits(max_connections=300, max_keepalive_connections=80),
@@ -244,16 +280,25 @@ async def _startup() -> None:
     print("[gateway] quota loaded: %d keys" % qloaded, flush=True)
     tloaded = token_store.load()
     print("[gateway] tokens loaded: %d keys" % tloaded, flush=True)
+    token_store.sweep_expired()
     topped = _ensure_admin_unlimited_quota()
     if topped:
         print("[gateway] admin quota topped up: %d user(s)" % topped, flush=True)
     if not (os.getenv("GATEWAY_ADMIN_PASSWORD") or "").strip():
         _admin_password()
     _admin_portal_token()
+    if _TOKEN_SWEEP_TASK is None or _TOKEN_SWEEP_TASK.done():
+        _TOKEN_SWEEP_TASK = asyncio.create_task(_token_expiry_sweep_loop())
 
 
 @app.on_event("shutdown")
 async def _shutdown() -> None:
+    global _TOKEN_SWEEP_TASK
+    if _TOKEN_SWEEP_TASK is not None and not _TOKEN_SWEEP_TASK.done():
+        _TOKEN_SWEEP_TASK.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await _TOKEN_SWEEP_TASK
+    _TOKEN_SWEEP_TASK = None
     # 停机前强制落盘，别把最近 1 秒的日志丢了
     log_store.save(force=True)
     _stop_quick_tunnels()
@@ -1585,10 +1630,17 @@ _QUICK_REG_PROTO_RE = re.compile(
     r"Registered tunnel connection\b[^\r\n]*?\bprotocol=(quic|http2)\b",
     re.IGNORECASE,
 )
+_QUICK_SUGGESTED_PROTO_RE = re.compile(
+    r'"?suggested_protocol"?\s*[:=]\s*"?(quic|http2)"?',
+    re.IGNORECASE,
+)
 _QUICK_ERR_MARKERS = (
     "TLS handshake with edge error",
     "Unable to establish connection",
     "failed to request quick Tunnel",
+    "failed to dial to edge",
+    "Failed to dial a quic connection",
+    "no recent network activity",
     "context deadline exceeded",
     "no such host",
     "i/o timeout",
@@ -1598,6 +1650,11 @@ _QUICK_ERR_MARKERS = (
     "Serve tunnel error",
     "429",
     "ERR ",
+    '"level":"error"',
+    '"level": "error"',
+    '"status":"fail"',
+    '"status": "fail"',
+    '"suggested_protocol"',
 )
 
 
@@ -1670,28 +1727,164 @@ def _build_gateway_log_paths() -> dict[str, str]:
     }
 
 
+def _quick_stderr_log_path(log_file: Path) -> Path:
+    suffix = log_file.suffix or ".log"
+    return log_file.with_name(f"{log_file.stem}.stderr{suffix}")
+
+
+def _read_quick_stderr_text(log_file: Path) -> str:
+    try:
+        return _quick_stderr_log_path(log_file).read_text(
+            encoding="utf-8", errors="ignore"
+        )
+    except Exception:
+        return ""
+
+
+def _sync_quick_stderr_to_log(log_file: Path) -> str:
+    """将 cloudflared 进程独立写入 stderr 的错误/诊断输出合并回主日志，防止排障丢失关键线索。"""
+    err_text = _read_quick_stderr_text(log_file).strip()
+    if not err_text:
+        return ""
+    try:
+        existing = log_file.read_text(encoding="utf-8", errors="ignore") if log_file.exists() else ""
+    except Exception:
+        existing = ""
+    if err_text in existing:
+        return err_text
+    block = f"\n--- captured cloudflared stderr ---\n{err_text}\n"
+    try:
+        log_file.parent.mkdir(parents=True, exist_ok=True)
+        with log_file.open("a", encoding="utf-8") as fh:
+            if existing and not existing.endswith("\n"):
+                fh.write("\n")
+            fh.write(block.lstrip("\n"))
+    except Exception:
+        pass
+    return err_text
+
+
+def _parse_quick_json_line(line: str) -> dict[str, Any] | None:
+    s = line.strip()
+    if not (s.startswith("{") and s.endswith("}")):
+        return None
+    try:
+        obj = json.loads(s)
+    except Exception:
+        return None
+    return obj if isinstance(obj, dict) else None
+
+
 def _inspect_quick_log(log_file: Path | None = None) -> dict[str, Any]:
-    """解析 quick tunnel 日志中的临时域名、真实注册连接数、协议与最近错误。"""
+    """解析 quick tunnel 主日志与 stderr 中的临时域名、真实注册连接数、协议、建议协议与最近错误。"""
     src_log = log_file or _ACTIVE_QUICK_LOG or QUICK_LOG_FILE
     try:
         text = src_log.read_text(encoding="utf-8", errors="ignore")
     except Exception:
         text = ""
-    match = _QUICK_URL_RE.search(text)
+    stderr_text = _read_quick_stderr_text(src_log)
+    combined_text = text if not stderr_text else (
+        f"{text}\n{stderr_text}" if stderr_text not in text else text
+    )
+
+    match = _QUICK_URL_RE.search(combined_text)
     url = match.group(0).rstrip("/") if match else ""
-    connections = len(_QUICK_REG_RE.findall(text))
-    proto_matches = _QUICK_REG_PROTO_RE.findall(text)
-    protocol = proto_matches[-1].lower() if proto_matches else (_ACTIVE_QUICK_PROTOCOL or "")
+    connections = len(_QUICK_REG_RE.findall(combined_text))
+    proto_matches = _QUICK_REG_PROTO_RE.findall(combined_text)
+    json_reg_protocols: list[str] = []
+    suggested_protocol = ""
+    quic_error_count = 0
     last_error = ""
-    for raw_line in text.splitlines():
+
+    for raw_line in combined_text.splitlines():
         line = raw_line.strip()
-        if line and any(marker in line for marker in _QUICK_ERR_MARKERS):
+        if not line:
+            continue
+        obj = _parse_quick_json_line(line)
+        if obj is not None:
+            level = str(obj.get("level") or "").strip().lower()
+            status = str(obj.get("status") or "").strip().lower()
+            err_val = str(obj.get("error") or "").strip()
+            msg_val = str(obj.get("message") or "").strip()
+            sugg_val = str(obj.get("suggested_protocol") or "").strip().lower()
+            proto_val = str(obj.get("protocol") or "").strip().lower()
+
+            if "Registered tunnel connection" in msg_val and proto_val in ("quic", "http2"):
+                json_reg_protocols.append(proto_val)
+            if sugg_val in ("quic", "http2"):
+                suggested_protocol = sugg_val
+
+            combined_msg = f"{msg_val} {err_val}".lower()
+            if any(
+                k in combined_msg
+                for k in (
+                    "failed to dial a quic connection",
+                    "failed to dial to edge with quic",
+                    "no recent network activity",
+                )
+            ):
+                quic_error_count += 1
+
+            is_real_err = level in ("error", "fatal", "panic") or bool(err_val)
+            is_status_fail = status in ("fail", "failed", "error")
+            if is_real_err or is_status_fail:
+                if msg_val and err_val and err_val not in msg_val:
+                    summary = f"{msg_val}: {err_val}"
+                else:
+                    summary = err_val or msg_val
+                if sugg_val in ("quic", "http2") and "suggested_protocol" not in summary:
+                    summary = (
+                        f"{summary} (suggested_protocol={sugg_val})"
+                        if summary
+                        else f"suggested_protocol={sugg_val}"
+                    )
+                if is_real_err and summary:
+                    last_error = summary
+                elif is_status_fail:
+                    if not last_error:
+                        last_error = summary
+                    elif sugg_val in ("quic", "http2") and "suggested_protocol" not in last_error:
+                        last_error = f"{last_error} (suggested_protocol={sugg_val})"
+            elif sugg_val in ("quic", "http2"):
+                sugg_summary = f"{msg_val or 'precheck'} (suggested_protocol={sugg_val})"
+                if not last_error:
+                    last_error = sugg_summary
+                elif "suggested_protocol" not in last_error:
+                    last_error = f"{last_error} (suggested_protocol={sugg_val})"
+            continue
+
+        sugg_match = _QUICK_SUGGESTED_PROTO_RE.search(line)
+        if sugg_match:
+            suggested_protocol = sugg_match.group(1).lower()
+        low_line = line.lower()
+        if any(
+            k in low_line
+            for k in (
+                "failed to dial a quic connection",
+                "failed to dial to edge with quic",
+                "no recent network activity",
+            )
+        ):
+            quic_error_count += 1
+        if any(marker in line for marker in _QUICK_ERR_MARKERS):
             last_error = line
+
+    protocol = (
+        proto_matches[-1].lower()
+        if proto_matches
+        else (
+            json_reg_protocols[-1]
+            if json_reg_protocols
+            else (_ACTIVE_QUICK_PROTOCOL or "")
+        )
+    )
     return {
         "url": url,
         "registered": connections > 0,
         "connections": connections,
         "protocol": protocol,
+        "suggested_protocol": suggested_protocol,
+        "quic_error_count": quic_error_count,
         "last_error": last_error,
     }
 
@@ -1817,17 +2010,25 @@ def _start_quick_tunnel(
                     "http_proxy", "https_proxy", "all_proxy"):
             env.pop(key, None)
         env["NO_PROXY"] = "*"
+    stderr_log = _quick_stderr_log_path(target_log)
     try:
         target_log.parent.mkdir(parents=True, exist_ok=True)
         target_log.write_text("", encoding="utf-8")
+        stderr_log.write_text("", encoding="utf-8")
     except Exception:
         pass
+
+    stderr_fh = None
+    try:
+        stderr_fh = stderr_log.open("wb")
+    except Exception:
+        stderr_fh = None
 
     popen_kwargs: dict[str, Any] = {
         "env": env,
         "stdin": subprocess.DEVNULL,
         "stdout": subprocess.DEVNULL,
-        "stderr": subprocess.DEVNULL,
+        "stderr": stderr_fh if stderr_fh is not None else subprocess.DEVNULL,
     }
     exe_path = Path(exe)
     if exe_path.parent.is_dir():
@@ -1855,6 +2056,10 @@ def _start_quick_tunnel(
     except OSError as exc:
         _QUICK_PROC = None
         return False, f"启动 cloudflared 失败: {exc}", target_log
+    finally:
+        if stderr_fh is not None:
+            with contextlib.suppress(Exception):
+                stderr_fh.close()
     return True, "", target_log
 
 
@@ -1862,6 +2067,10 @@ def _wait_quick_url(timeout: float = 20.0, log_file: Path | None = None) -> str:
     """从 quick tunnel 日志里等出临时地址并确认 Registered tunnel connection 后原子落盘。"""
     src_log = log_file or _ACTIVE_QUICK_LOG or QUICK_LOG_FILE
     deadline = time.time() + max(0.0, timeout)
+    is_auto_detect = (
+        _ACTIVE_QUICK_PROTOCOL == "auto"
+        or (not _ACTIVE_QUICK_PROTOCOL and _cloudflared_protocol() == "auto")
+    )
     while True:
         if _QUICK_PROC is not None and _QUICK_PROC.poll() is not None:
             break
@@ -1878,6 +2087,16 @@ def _wait_quick_url(timeout: float = 20.0, log_file: Path | None = None) -> str:
             except Exception:
                 pass
             return url
+        if (
+            is_auto_detect
+            and info["url"]
+            and not info["registered"]
+            and (
+                info.get("suggested_protocol") == "http2"
+                or int(info.get("quic_error_count") or 0) >= 2
+            )
+        ):
+            return ""
         if time.time() >= deadline:
             break
         time.sleep(min(0.5, max(0.01, deadline - time.time())))
@@ -1891,10 +2110,39 @@ def _finish_quick_cleanup(old_proc: subprocess.Popen[bytes] | None, keep_pids: s
 
 
 def _auto_fallback_protocol(last_error: str) -> str | None:
-    low = (last_error or "").lower()
+    raw = (last_error or "").strip()
+    if not raw:
+        return None
+    obj = _parse_quick_json_line(raw)
+    if obj is not None:
+        sugg = str(obj.get("suggested_protocol") or "").strip().lower()
+        if sugg in ("http2", "quic"):
+            return sugg
+        raw = " ".join(
+            str(x)
+            for x in (
+                obj.get("message") or "",
+                obj.get("error") or "",
+                obj.get("status") or "",
+            )
+            if x
+        )
+    sugg_match = _QUICK_SUGGESTED_PROTO_RE.search(raw)
+    if sugg_match:
+        return sugg_match.group(1).lower()
+    low = raw.lower()
     if not low:
         return None
-    if any(k in low for k in ("quic", "udp", "no recent network activity")):
+    if any(
+        k in low
+        for k in (
+            "failed to dial to edge with quic",
+            "failed to dial a quic connection",
+            "no recent network activity",
+            "quic",
+            "udp",
+        )
+    ):
         return "http2"
     if any(
         k in low
@@ -1926,6 +2174,7 @@ def _rotate_quick_tunnel(
     if explicit_proto and explicit_proto not in _VALID_CLOUDFLARED_PROTOCOLS:
         explicit_proto = ""
 
+    auto_mode = not explicit_proto and _cloudflared_protocol() == "auto"
     if explicit_proto:
         ok, err, used_log = _start_quick_tunnel(new_log, protocol=explicit_proto)
     else:
@@ -1938,20 +2187,29 @@ def _rotate_quick_tunnel(
         return "", err
 
     new_proc = _QUICK_PROC
-    url = _wait_quick_url(20.0, log_file=used_log)
+    t0 = time.monotonic()
+    first_timeout = 14.0 if auto_mode else 20.0
+    url = _wait_quick_url(first_timeout, log_file=used_log)
+    if not url:
+        _sync_quick_stderr_to_log(used_log)
     info = _inspect_quick_log(used_log)
+    round1_err = info.get("last_error") or ""
 
-    # 配置为 auto 且未显式强制协议时，遇到连接/TLS EOF 或 QUIC/UDP 失败自动切换协议重试一次
-    if not url and not explicit_proto and _cloudflared_protocol() == "auto":
-        fallback_proto = _auto_fallback_protocol(info.get("last_error") or "")
-        if fallback_proto:
+    # 配置为 auto 且未显式强制协议时，遇到连接/TLS EOF 或 QUIC/UDP 失败（含 JSON precheck suggested_protocol）自动切换协议重试一次
+    if not url and auto_mode:
+        fallback_proto = info.get("suggested_protocol") or _auto_fallback_protocol(round1_err)
+        if fallback_proto and fallback_proto != _ACTIVE_QUICK_PROTOCOL:
             if new_proc is not None and new_proc is not old_proc:
                 _terminate_proc(new_proc)
             ok2, _err2, used_log2 = _start_quick_tunnel(new_log, protocol=fallback_proto)
             if ok2:
                 new_proc = _QUICK_PROC
                 used_log = used_log2
-                url = _wait_quick_url(20.0, log_file=used_log)
+                elapsed = time.monotonic() - t0
+                retry_timeout = max(12.0, min(18.0, 30.0 - elapsed))
+                url = _wait_quick_url(retry_timeout, log_file=used_log)
+                if not url:
+                    _sync_quick_stderr_to_log(used_log)
                 info = _inspect_quick_log(used_log)
 
     if not url:
@@ -1959,31 +2217,38 @@ def _rotate_quick_tunnel(
         proc_rc = raw_rc if isinstance(raw_rc, int) and not isinstance(raw_rc, bool) else None
         if new_proc is not None and new_proc is not old_proc:
             _terminate_proc(new_proc)
+        _sync_quick_stderr_to_log(used_log)
+        info = _inspect_quick_log(used_log)
         if delay_stop > 0:
             _QUICK_PROC = old_proc
             _ACTIVE_QUICK_LOG = old_log
             _ACTIVE_QUICK_PROTOCOL = old_proto
-        last_err = info.get("last_error") or ""
+        last_err = info.get("last_error") or round1_err or ""
         try:
             log_text = used_log.read_text(encoding="utf-8", errors="ignore")
         except Exception:
             log_text = ""
+        is_trycloudflare_stall = (
+            "Requesting new quick Tunnel" in log_text
+            or "trycloudflare.com" in last_err
+            or "failed to request quick Tunnel" in last_err
+        )
         if info.get("url"):
             msg = (
                 f"20 秒内未完成临时隧道连接注册（已分配 {info['url']} "
                 "但未收到 Registered tunnel connection）"
             )
-        elif proc_rc is not None and not last_err:
-            msg = (
-                f"20 秒内没拿到新临时地址（cloudflared 进程启动后提前退出，exit={proc_rc}，"
-                "请检查安全软件拦截或可执行文件权限）"
-            )
-        elif "Requesting new quick Tunnel" in log_text and not last_err:
+        elif is_trycloudflare_stall:
             msg = (
                 "20 秒内没拿到新临时地址（卡在请求 trycloudflare.com："
                 "网关启动 cloudflared 时默认清空代理并设 NO_PROXY=*，若直连 api.trycloudflare.com 被阻断，"
                 "请开启代理 TUN 模式、在分流规则中让 trycloudflare.com 走代理，"
                 "或设置 GATEWAY_CLOUDFLARED_PROXY）"
+            )
+        elif proc_rc is not None and not last_err:
+            msg = (
+                f"20 秒内没拿到新临时地址（cloudflared 进程启动后提前退出，exit={proc_rc}，"
+                "请检查安全软件拦截或可执行文件权限）"
             )
         else:
             msg = "20 秒内没拿到新临时地址"
@@ -2039,12 +2304,11 @@ async def quick_url_stop(request: Request) -> Response:
     for path in (QUICK_URL_FILE, QUICK_LOG_FILE, _ACTIVE_QUICK_LOG):
         if path is None:
             continue
-        try:
-            path.unlink()
-        except FileNotFoundError:
-            pass
-        except OSError:
-            pass
+        for p in (path, _quick_stderr_log_path(path)):
+            try:
+                p.unlink()
+            except (FileNotFoundError, OSError):
+                pass
     return JSONResponse({"success": True})
 
 
@@ -2104,9 +2368,10 @@ async def quick_url_rotate(request: Request) -> Response:
 
 
 async def _fetch_known_models() -> list[str]:
-    """配额页面要展示的模型清单：优先用运行时缓存，否则直接拉取上游 /v1/models。"""
+    """配额页面要展示的模型清单：缓存未过期时直接复用，否则刷新上游 /v1/models。"""
     ids = list(_MODELS_CACHE.get("ids") or [])
-    if ids:
+    at = float(_MODELS_CACHE.get("at") or 0.0)
+    if ids and (time.time() - at) < _MODELS_TTL:
         return _dedup_models(ids)
     if _client is not None:
         try:
@@ -3812,8 +4077,83 @@ async def api_token_create(request: Request) -> Any:
         body = await request.json()
     except Exception:
         body = {}
-    name = str((body or {}).get("name") or "friend").strip()
-    item = token_store.create(name)
+    body_dict = body if isinstance(body, dict) else {}
+    name = str(body_dict.get("name") or "friend").strip()
+    ttl_seconds = body_dict.get("ttl_seconds")
+    expires_at = body_dict.get("expires_at")
+    if expires_at is None and body_dict.get("expired_time") not in (None, "", -1, 0):
+        expires_at = body_dict.get("expired_time")
+    expire_action = body_dict.get("expire_action") or "delete"
+    allow_web_search = bool(body_dict.get("allow_web_search", True))
+    item = token_store.create(
+        name,
+        ttl_seconds=ttl_seconds,
+        expires_at=expires_at,
+        expire_action=expire_action,
+        allow_web_search=allow_web_search,
+    )
+    _TOKEN_IDX_CACHE["at"] = 0.0
+    return {"success": True, "data": item}
+
+
+def _apply_token_settings(token_id: int, body: dict[str, Any]) -> dict[str, Any] | None:
+    kwargs: dict[str, Any] = {}
+    if "name" in body:
+        kwargs["name"] = body.get("name")
+    if "ttl_seconds" in body:
+        kwargs["ttl_seconds"] = body.get("ttl_seconds")
+    if "expires_at" in body:
+        kwargs["expires_at"] = body.get("expires_at")
+    elif "expired_time" in body:
+        exp_raw = body.get("expired_time")
+        kwargs["expires_at"] = None if exp_raw in (None, "", -1, 0) else exp_raw
+    if "expire_action" in body:
+        kwargs["expire_action"] = body.get("expire_action")
+    if "allow_web_search" in body and isinstance(body.get("allow_web_search"), bool):
+        kwargs["allow_web_search"] = body.get("allow_web_search")
+    if "status" in body and isinstance(body.get("status"), int):
+        kwargs["status"] = body.get("status")
+    if "reset_timer" in body:
+        kwargs["reset_timer"] = bool(body.get("reset_timer"))
+    return token_store.update(token_id, **kwargs)
+
+
+@app.put("/api/token/{token_id}")
+@app.post("/api/token/{token_id}/settings")
+async def api_token_update_settings(request: Request, token_id: int) -> Any:
+    deny = _require_admin_api(request)
+    if deny is not None:
+        return deny
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+    if not isinstance(body, dict):
+        return JSONResponse({"success": False, "message": "请求格式错误"}, status_code=400)
+    item = _apply_token_settings(token_id, body)
+    if not item:
+        return JSONResponse({"success": False, "message": "密钥不存在或已过期删除"}, status_code=404)
+    _TOKEN_IDX_CACHE["at"] = 0.0
+    return {"success": True, "data": item}
+
+
+@app.post("/api/token/{token_id}/rotate")
+async def api_token_rotate(request: Request, token_id: int) -> Any:
+    deny = _require_admin_api(request)
+    if deny is not None:
+        return deny
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+    body_dict = body if isinstance(body, dict) else {}
+    item = token_store.rotate_key(
+        token_id,
+        reset_timer=bool(body_dict.get("reset_timer", True)),
+        reset_used=bool(body_dict.get("reset_quota", True)),
+    )
+    if not item:
+        return JSONResponse({"success": False, "message": "密钥不存在或已过期删除"}, status_code=404)
     _TOKEN_IDX_CACHE["at"] = 0.0
     return {"success": True, "data": item}
 
@@ -4018,9 +4358,16 @@ $('f').addEventListener('submit', async (e) => {
     if (!r.ok || !d.success) throw new Error(d.message || '查询失败');
     const st = d.stats || {};
     const rows = d.rows || [];
+    const expText = (() => {
+      if (!d.expires_at) return '永久有效';
+      const dt = new Date(Number(d.expires_at) * 1000);
+      const p = (n) => String(n).padStart(2, '0');
+      const actMap = {delete: '到期删除', rotate_key: '到期换密', renew_quota: '到期刷新配额'};
+      return `${dt.getFullYear()}-${p(dt.getMonth()+1)}-${p(dt.getDate())} ${p(dt.getHours())}:${p(dt.getMinutes())} (${actMap[d.expire_action] || '到期失效'})`;
+    })();
     $('res').innerHTML = `
       <div class="row" style="justify-content:space-between;margin-bottom:10px">
-        <div><b>${esc(d.name)}</b> <span class="tag ${d.allow_web_search ? 'ok' : 'warn'}">${d.allow_web_search ? '允许联网搜索' : '禁止联网搜索'}</span></div>
+        <div><b>${esc(d.name)}</b> <span class="tag ${d.allow_web_search ? 'ok' : 'warn'}">${d.allow_web_search ? '允许联网搜索' : '禁止联网搜索'}</span> <span class="tag" style="background:#eff6ff;color:#1d4ed8">${esc(expText)}</span></div>
         <div style="font-size:12px;color:#6b7280">累计请求 ${esc(st.total ?? 0)} · 成功 ${esc(st.ok ?? 0)} · Token ${esc(st.total_tokens ?? 0)}</div>
       </div>
       <table>
@@ -4091,11 +4438,22 @@ async def my_quota_api(request: Request) -> Response:
         m["cooldown_remaining"] = _model_cooldown_remaining(str(m.get("model") or ""))
     kid = quota_store.key_id(key)
     st = log_store.stats(kid)
+    exp_ts = (tok or {}).get("expires_at")
+    exp_action = str((tok or {}).get("expire_action") or "delete")
+    act_label = {"delete": "到期删除", "rotate_key": "到期换新密钥", "renew_quota": "到期刷新周期配额"}.get(exp_action, exp_action)
+    exp_text = (
+        f"{datetime.fromtimestamp(int(exp_ts)).strftime('%Y-%m-%d %H:%M')}（{act_label}）"
+        if exp_ts
+        else "永久有效"
+    )
     return JSONResponse(
         {
             "success": True,
             "name": tok.get("name") or "",
             "allow_web_search": bool(tok.get("allow_web_search", True)),
+            "expires_at": exp_ts,
+            "ttl_seconds": tok.get("ttl_seconds"),
+            "expire_action": exp_action,
             "stats": st,
             **summary,
         }
@@ -4113,11 +4471,20 @@ async def _serve_quota_query_model(
     st = log_store.stats(kid)
     name = (tok or {}).get("name") or quota_store.key_preview(api_key)
     search_flag = "允许" if (tok or {}).get("allow_web_search", True) else "禁止"
+    exp_ts = (tok or {}).get("expires_at")
+    exp_action = str((tok or {}).get("expire_action") or "delete")
+    act_label = {"delete": "到期删除", "rotate_key": "到期换新密钥", "renew_quota": "到期刷新周期配额"}.get(exp_action, exp_action)
+    exp_line = (
+        f"{datetime.fromtimestamp(int(exp_ts)).strftime('%Y-%m-%d %H:%M')}（{act_label}）"
+        if exp_ts
+        else "永久有效"
+    )
     def_q = summary.get("default", 0)
     def_text = "不限" if def_q == quota_store.UNLIMITED else f"{def_q} 次"
     lines = [
         f"**密钥：{name}**",
         f"- 联网搜索权限：{search_flag}",
+        f"- 有效期：{exp_line}",
         f"- 默认每模型上限：{def_text}",
         f"- 累计调用：{st.get('total', 0)} 次（成功 {st.get('ok', 0)} 次，总 Token {st.get('total_tokens', 0)}）",
         "",

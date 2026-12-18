@@ -339,6 +339,42 @@ def reset(api_key: str, model: str | None = None) -> dict[str, Any]:
     return get(api_key)
 
 
+def migrate_key(
+    old_api_key: str, new_api_key: str, *, reset_used: bool = True
+) -> bool:
+    """将旧密钥的个性化配额配置迁移到新密钥（换新密钥时调用）。"""
+    old_kid = key_id(old_api_key)
+    new_kid = key_id(new_api_key)
+    if not old_kid or not new_kid or old_kid == new_kid:
+        return False
+    with _LOCK:
+        old_item = _DATA.pop(old_kid, None)
+        if isinstance(old_item, dict):
+            _DATA[new_kid] = {
+                "default": old_item.get("default"),
+                "models": dict(old_item.get("models") or {}),
+                "used": {} if reset_used else dict(old_item.get("used") or {}),
+                "preview": key_preview(new_api_key),
+                "updated_at": time.time(),
+            }
+            _persist()
+            return True
+    return False
+
+
+def delete_key(api_key: str) -> bool:
+    """删除指定密钥的配额槽位。"""
+    kid = key_id(api_key)
+    if not kid or kid == _CONFIG_KEY:
+        return False
+    with _LOCK:
+        removed = _DATA.pop(kid, None)
+        if removed is not None:
+            _persist()
+            return True
+    return False
+
+
 def summary(api_key: str, known_models: list[str] | None = None) -> dict[str, Any]:
     """给管理界面用：每个模型一行（有效配额 + 来源 + 已用 + 剩余）。"""
     kid = key_id(api_key)
