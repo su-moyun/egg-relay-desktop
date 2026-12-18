@@ -84,12 +84,13 @@ cd egg-relay
    - **Linux / macOS / Termux**：运行 `bash start.sh`（若使用本仓库根级一体化脚本 `bash scripts/linux/start.sh`，脚本会自动导出 `AISTUDIO_DATA_DIR` / `AISTUDIO_CONFIG_FILE` 并将 `.gateway_api_key` 同步写入 `aistudio-api/data/config.yaml`，避免读写到根目录空配置导致内部鉴权 `401`）
    > 说明：`aistudio-api` 运行 AI Studio 请求需要本地编译的 `waa-signer` 签名器。上述一键脚本会自动安装 Python/`uv`/Go/Zig 并完成编译；如需手工安装，请先执行 `pip install -e .` 后再运行 `waa-signer\build.ps1`（Windows）或 `bash waa-signer/build.sh`（Linux/macOS）。
 3. 打开 `http://127.0.0.1:8080`，使用上面设置的密码登录控制台：
-   - **账号管理（Cookie 获取与导入）**：支持 **Edge 扩展自动同步（推荐）** 与 **手动导入** 两种方式，系统会自动识别 `Free / Plus / Pro_Trial / Pro / Ultra` 等级（其中 `Pro_Trial` 与正式 `Pro` 权益一致，仅自动排除 `gemini-4-neon` 等试用禁用模型），详见下方「Cookie 获取与账号导入详解」。
+   - **账号管理（Cookie 获取与导入）**：支持 **Edge 扩展自动同步（推荐）** 与 **手动导入** 两种方式，系统会自动识别 `Free / Plus / Pro_Trial / Pro / Ultra / Ultra_20X` 等级（其中 `Pro_Trial` 与正式 `Pro` 权益一致，仅自动排除 `gemini-4-neon` 等试用禁用模型；`gemini-4-helium` 额度与 `4h` 对齐），详见下方「Cookie 获取与账号导入详解」。
    - **系统与模型配置**：
      - 在 **API 密钥管理** 中新建至少 1 个上游密钥（供云端网关调用），可按密钥单独开关 **允许搜索 / 禁止搜索**。
-     - 按需调整 **模型白名单**（默认已包含 `gemini-3.1-flash-lite`、`gemini-3.8-flash`、`gemini-4-carbon`、`gemini-4-hydrogen`、`gemini-4-neon`、`gemini-helium`；若看不到新模型，点击「重新读取」即可强制刷新上游模型清单并在下方搜索或滚动「其他」分组勾选）、**思考深度**、**联网搜索总开关**。
+     - **OpenAI 模型白名单与新模型自助接入**：支持 **`4系` / `5系` 等整系通配与自动归类**（自动剥离 `-09-2026` 等日期后缀不再误分入单独数字组）、**按模型出场时间倒序排列**，并支持勾选 **「同步排序到 `/v1/models`」**；若上游出现新模型或需提前登记灰度模型，可通过顶部的 **「发现新上游模型 → 一键接入」** 或 **「+ 手动新增模型」** 打开一体化配置弹窗：选择已标星参考模板（如 `4h`/`4n`/`4c` 及后加入的任意已标星模型；内置与后加入模型的标星均可随时取消而不删既有配额）或直接自定义 **6 层级每日次数/Token**、**订阅准入层级**、**归属代际**、**出场日期**、**默认思考深度** 与是否加入白名单，且支持现场 **「试发探测 (`hi`)」** 验证实际可用状态。
+     - 按需调整 **思考深度**、**联网搜索总开关**。
    - **模型额度总量**：左侧可查看所有已启用账号汇总后的每个模型每日总量与剩余次数/Token（北京时间 16:00 重置）。
-   - **独立上游**（可选）：可接入其他 OpenAI 兼容中转站，按前缀路由并严格限制并发数。
+   - **独立上游**（可选）：可接入其他 OpenAI 兼容中转站，按前缀路由并严格限制并发数（填写 Base URL 时自动规范化末尾 `/v1`，避免重复拼出 `/v1/v1/models` `403` 报错）。
 
 #### Cookie 获取与账号导入详解（本地反代必看）
 
@@ -200,8 +201,8 @@ InstaBox 支持两种部署方式：
 #### 方式一：放进 InstaBox / 不用 Cloudflare 域名进入统一管理面板（推荐）
 - **私密临时公网入口（InstaBox 自动就绪）**：无 `cloudflared/config.yml` 时，`bash scripts/linux/start.sh` 会默认监听 `0.0.0.0:3001` 并自动拉起 Cloudflare Quick Tunnel，结束时在终端打印：
   - **私密公网管理入口**：`https://xxx.trycloudflare.com/portal-<令牌>`（由 `GATEWAY_ADMIN_PORTAL_TOKEN` 或自动生成的 `gateway/cache/.admin_portal_token` 控制；仅知晓该私密路径的管理员可登录并获取管理 Cookie，朋友直接访问 `/login`、`/admin` 或 `/upstream` 仍返回 `404`；如需关闭自动拉起临时隧道可设 `AUTO_QUICK_TUNNEL=0`）。
-  - **Quick Tunnel 协议切换与排障（Clash Verge TUN / 卡在 Requesting new quick Tunnel 等）**：`cloudflared` 原生支持 `--protocol auto|quic|http2`。可在 `.env` 设置 `GATEWAY_CLOUDFLARED_PROTOCOL=auto|quic|http2`（兼容旧变量 `CLOUDFLARED_PROTOCOL`；`scripts/linux/start.sh` 与 Docker Compose 均已透传），默认 `auto`（先尝试 QUIC，失败回落 HTTP/2）。`start.sh` 与网关均会在日志同时出现 `trycloudflare.com` 地址与 `Registered tunnel connection` 后才认定隧道就绪；若出现 TLS/连接失败（尤其是开启 **Clash Verge TUN** / 虚拟网卡代理后常见的 HTTP/2 `TLS handshake timeout`、`EOF`、`failed to connect`），请改用 `CLOUDFLARED_PROTOCOL=quic`（或 `GATEWAY_CLOUDFLARED_PROTOCOL=quic`）并确认网络允许 UDP 443 出站。
-  - **超时与卡在 `Requesting new quick Tunnel on trycloudflare.com...`**：实测 `cloudflared` 原生不读取 `HTTP_PROXY` / `HTTPS_PROXY` 环境变量，直接通过网卡出站；若未开启 **TUN（虚拟网卡）模式**，或代理软件配置了 `PROCESS-NAME,cloudflared.exe,DIRECT` / 直连 `trycloudflare.com` 分流，会导致本机直连 `api.trycloudflare.com` 超时并报 `HTTP 504`（错误已在 `stderr` 中捕获写入日志）。排障建议：**① 开启代理软件 TUN 模式**；**② 确认规则中未配置 `PROCESS-NAME,cloudflared.exe,DIRECT` 且未将 `trycloudflare.com` / `argotunnel.com` 设为直连**；**③ 在 `auto` 模式下如 QUIC 阻断，网关会在首轮 precheck 提示 `http2` 或两次 QUIC 拨号超时后自动提前切 `--protocol http2` 重试**。
+  - **Quick Tunnel 协议切换与排障（Clash Verge TUN / 卡在 Requesting new quick Tunnel 等）**：`cloudflared` 原生支持 `--protocol auto|quic|http2`。可在 `.env` 设置 `GATEWAY_CLOUDFLARED_PROTOCOL=auto|quic|http2`（兼容旧变量 `CLOUDFLARED_PROTOCOL`；`scripts/linux/start.sh` 与 Docker Compose 均已透传），默认 `auto`：`gateway.py` 会直接解析 `--logfile` 输出的 JSON 行（识别 `level=="error"`、`UDP Connectivity fail + TCP Connectivity pass`、`suggested_protocol=="http2"` 及两次 QUIC 拨号超时），首轮（最长 15 秒）发现 QUIC 不通时**自动提前切换 `--protocol http2` 重试**（总耗时约 35~40 秒内）。若 `auto` 仍遇到 HTTP/2 `TLS handshake timeout` 或 `EOF`，也可直接在 `/admin` 下拉切换为 **`quic`**（确认允许 UDP 443 出站）。
+  - **超时与卡在 `Requesting new quick Tunnel on trycloudflare.com...`**：实测 `cloudflared` 原生不读取 `HTTP_PROXY` / `HTTPS_PROXY` 环境变量，直接通过网卡出站；且网关已捕获进程 `stderr`（即使 `api.trycloudflare.com` 超时报错未写进 `--logfile`，也会自动写入日志并展示在错误框中）。若未开启 **TUN（虚拟网卡）模式**，或代理软件配置了 `PROCESS-NAME,cloudflared.exe,DIRECT` / 直连 `trycloudflare.com` 分流，会导致直连 `api.trycloudflare.com` 超时并报 `HTTP 504`。排障建议：**① 开启代理软件 TUN 模式**；**② 确认规则中未配置 `PROCESS-NAME,cloudflared.exe,DIRECT` 且未将 `trycloudflare.com` / `argotunnel.com` 设为直连**；**③ 必要时也可在 `/admin` 切换 `quic` / `http2` 或通过「导出脱敏诊断报告」发群排查**。
   - **报错路径复制与一键脱敏诊断**：在 `/admin` 控制台遇到接口报错时，点击红色报错提示或隧道错误框即可直接复制对应日志路径（自动提取并规范化 Windows/Linux 日志路径）；也可在报错条、「系统概览」或「入口与朋友地址」排障区点击 **「导出脱敏诊断报告 (.txt)」**（下载 `egg-relay-diagnostic-YYYYMMDD-HHMMSS.txt`）或 **「复制脱敏日志」**（已自动屏蔽 Cookie、Bearer、管理密码、`/portal-` 令牌、`sk-` 密钥与邮箱前缀），直接粘贴发群排障。桌面端同样支持在「快捷助手 → 临时公网隧道协议」切换协议并导出脱敏诊断报告。
   - **密码提示**：首次运行会在 `gateway/cache/.admin_password` 生成随机密码，终端会打印文件路径。
 - **Tailscale / 局域网 / VPS IP 直连**：启用 Tailscale 或使用服务器 IP 时，直接通过 `http://<Tailscale IP 或 服务器 IP>:3001/admin` 登录（控制台「入口与朋友地址」页会自动列出本机检测到的全部直连地址及当前私密公网入口；Docker 部署如需开放外网 IP，在 `.env` 设 `GATEWAY_BIND_HOST=0.0.0.0`）。
@@ -222,7 +223,9 @@ InstaBox 支持两种部署方式：
 
 1. **概览**：查看中转总请求数、保活次数、缓存条目与重放次数、最近总 Token，以及**本地反代 `aistudio-api` 在线状态与账号池健康汇总**。
 2. **密钥与配额**：
-   - **新建 / 复制 / 禁用 / 删除** 分发给朋友的 `sk-...` 密钥。
+   - **新建 / 复制 / 设置 / 禁用 / 删除** 分发给朋友的 `sk-...` 密钥。
+   - **复制多选项弹窗**：点击任意密钥行的「复制」会弹出可编辑的快捷复制窗，默认全选勾选 **`API 密钥`**、**`API 地址 URL`**、**`模型配额与限制`**、**`有效期与搜索权限`**、**`自助查额 /my 与用法`**（支持一键「仅复制密钥」或微调文案后复制给朋友）。
+   - **有效期与到期策略**：创建密钥及后期点击「设置」均支持选择有效期（`永久 / 1小时 / 6小时 / 1天 / 3天 / 7天 / 30天 / 自定义时长`），并可配置 3 种到期处理方式——**`到期直接删除`**、**`自动换新密钥`**（旧密钥失效并自动生成新 `sk-...` 继承配额规则）、**`自动刷新周期配额`**（原 `sk-...` 保持不变，周期到期自动清零已用次数并顺延下一周期）；「设置」内也支持随时点击「立即换新密钥」。
    - **允许搜索 / 禁止搜索**：按每个密钥独立控制是否允许触发 Google 联网搜索（默认开启）。
    - **配额**：点击任意密钥行的「配额」按钮，可单独设置该密钥的「默认每模型上限」（支持设为 `-1` 表示「不限」，留空则跟随全局默认）及每个模型的调用次数上限、清零已用次数；下方「全局新密钥默认配额」可设置新建密钥的兜底上限与各模型默认上限（支持批量保存）。
 3. **调用日志**：按密钥、模型、周期（北京时间 16:00 分界，保留最近 7 天）和失败状态筛选查看 Token 消耗与错误详情。

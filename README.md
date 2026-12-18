@@ -44,7 +44,7 @@ docker compose up -d --build
 1. **私密临时公网入口（最省事，无需额外工具）**：在沙盒内执行 `bash scripts/linux/start.sh` 后，若未检测到 `cloudflared/config.yml`，脚本会自动以 `0.0.0.0:3001` 启动网关并拉起 Cloudflare Quick Tunnel，终端会直接打印管理员私密地址与初始密码文件路径：
    - 管理员私密入口：`https://xxx.trycloudflare.com/portal-<随机令牌>`（登录后自动写入管理 Cookie，即可直接进入完整 `/admin` 与内嵌 `aistudio-api` 面板）
    - 朋友 API 地址：`https://xxx.trycloudflare.com/v1`（未登录的朋友访问 `/login`、`/admin`、`/upstream` 一律返回 `404`，管理台不会暴露给朋友）
-   - **Quick Tunnel 协议与 Clash TUN 排障**：`cloudflared` 支持 `--protocol auto|quic|http2`。`scripts/linux/start.sh` / Docker Compose 可通过 `GATEWAY_CLOUDFLARED_PROTOCOL`（兼容旧变量 `CLOUDFLARED_PROTOCOL`）指定，默认 `auto`（优先 QUIC，失败回落 HTTP/2）。启动脚本会在日志中出现 `Registered tunnel connection` 后才提示隧道就绪；若日志出现 TLS/连接失败（常见于开启 **Clash Verge TUN** 等虚拟网卡代理的环境，如 `TLS handshake timeout` / `EOF`），请改为 `quic` 并确认 UDP 443 出站未被拦截。
+   - **Quick Tunnel 协议与 Clash TUN 排障**：`cloudflared` 支持 `--protocol auto|quic|http2`。`scripts/linux/start.sh` / Docker Compose 可通过 `GATEWAY_CLOUDFLARED_PROTOCOL`（兼容旧变量 `CLOUDFLARED_PROTOCOL`）指定，默认 `auto`。网关现已直接解析 `--logfile` JSON 行（含 `UDP/TCP precheck` 与 `suggested_protocol`）并捕获进程 `stderr`，在 QUIC 不通时首轮提前切 `--protocol http2` 重试；若 `quick-gw.log` 卡在请求 `trycloudflare.com` 超时，请开启代理 TUN 模式并确认规则未配置 `PROCESS-NAME,cloudflared.exe,DIRECT` 或直连 `trycloudflare.com`。
 2. **Tailscale 内网直连（长期固定推荐）**：开启 Tailscale 后，`start.sh` 会同步输出 `http://<Tailscale IP>:3001/admin`，任意设备连接同一个 Tailscale 网络即可直接打开（**无需额外暴露 `8080` 端口**）。
 3. **InstaBox 端口预览域名 / 本机直连**：
    - 若 InstaBox 提供了 `3001` 端口预览地址（如 `https://3001-xxx.instabox.sh`），在未设置自定义 `RELAY_DOMAIN` 时可直接访问预览地址的 `/login` 登录；
@@ -88,10 +88,11 @@ docker compose up -d --build
 
 1. **独立中转网关与统一控制台 (`gateway/`)**：
    - `/login` 与 `/admin` 单密码管理入口，支持本地回环、`admin.<域名>`、局域网 / Tailscale / VPS IP 以及 `/portal-<令牌>` 私密临时隧道 / 预览域名访问，并在右侧无缝内嵌 `/upstream/*` 反向代理，**在一个页面内同时管理中转站与本地反代 `aistudio-api`**；
-   - 包含「概览（含上游账号池聚合监控）/ 密钥与配额 / 调用日志 / 入口与朋友地址 / 响应缓存 / 本地反代」模块，完全独立于 New API（`token_store.py` / `quota_store.py` / `cache_store.py` / `log_store.py`）；
+   - 包含「概览（含上游账号池聚合监控）/ 密钥与配额 / 调用日志 / 入口与朋友地址 / 响应缓存 / 本地反代」模块，完全独立于 New API（`token_store.py` / `quota_store.py` / `cache_store.py` / `log_store.py`）；支持复制密钥时多选附带 URL/配额/有效期与 `/my` 用法、密钥有效期与到期处理策略（删除 / 自动换新密钥 / 自动刷新周期配额）；
    - Cloudflare 100s 防 524 心跳保活、按 `(API Key, 模型)` 隔离缓存与 `<模型>-缓存` 提取、按模型配额与 `查询额度` 模型 / `/my` 自助查询页、短时连续报错自动冷却熔断。
 2. **本地反代上游 (`aistudio-api/`)**：
-   - 兼容 Gemini 原生（`/v1beta`）与 OpenAI 协议（`/v1/chat/completions`、`/v1/models`），支持 `流式扛截断-` 与 `抗截断-` 防截断、多账号分模型独立轮换、思考深度与联网搜索控制、独立 OpenAI 兼容上游（`/upstreams`）。
+   - 兼容 Gemini 原生（`/v1beta`）与 OpenAI 协议（`/v1/chat/completions`、`/v1/models`），支持 `Pro_Trial` 账号识别与 `gemini-4-helium` (`4he`) 等级配额、自动发现新上游模型与手动新增模型一体化配置弹窗（6 层级自定义配额、订阅准入、归属代际、`hi` 连通性探测）、`4系 / 5系` 自动归类、按出场时间排序与同步 `/v1/models`，以及任意模型双向可逆标星参考模板；
+   - 支持 `流式扛截断-` 与 `抗截断-` 防截断、多账号分模型独立轮换、思考深度与联网搜索控制、独立 OpenAI 兼容上游（`/upstreams`，自动规范化 `/v1`）。
 3. **Edge Cookie 全自动同步扩展 (`extension/edge-cookie-sync/`)**：
    - 读取 `HttpOnly` 关键 Cookie，支持多账号探测导入、静默刷新与 90 分钟无冷却预保活。
 4. **混合组网与 InstaBox 定时重启 (`keeper/` & `scripts/`)**：
