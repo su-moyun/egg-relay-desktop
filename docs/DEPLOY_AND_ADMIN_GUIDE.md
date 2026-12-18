@@ -2,7 +2,7 @@
 
 本手册面向自建与维护整套中转系统的管理员，涵盖 **本地反代（`aistudio-api`）+ 云端中转网关（`gateway`）+ 内网穿透（Tailscale）+ 公网入口（Cloudflare Tunnel）** 的完整搭建与日常管理流程。
 
-> 💡 **普通 Windows 用户提示**：如果不想手动配置 Python、Docker 或命令行，可以直接使用独立开源的 Windows 桌面客户端仓库 **[su-moyun/egg-relay-desktop](https://github.com/su-moyun/egg-relay-desktop)**（[Releases 下载安装包或绿色便携版](https://github.com/su-moyun/egg-relay-desktop/releases)），内置图形向导、内嵌 WebView2/Edge 自动抓 Cookie、`waa-signer.exe` 与 `cloudflared.exe` 一键临时公网隧道。
+> 💡 **Windows 懒人桌面版提示**：如果不想手动配置 Python、Docker 或命令行，也可以使用独立开源的 Windows 桌面客户端仓库 **[su-moyun/egg-relay-desktop](https://github.com/su-moyun/egg-relay-desktop)**（[Releases 下载安装包或绿色便携版](https://github.com/su-moyun/egg-relay-desktop/releases)），内置图形向导、内嵌 WebView2/Edge 自动抓 Cookie、`waa-signer.exe` 与 `cloudflared.exe` 一键临时公网隧道。
 
 ---
 
@@ -36,9 +36,37 @@ Egg Relay 独立网关 (gateway/gateway.py)
 
 ## 二、环境准备与部署
 
-### 0. 方式零：Windows 桌面版（普通用户免配置推荐）
+### 0. 方式零：Windows 桌面整合版（开箱即用，免配置 Python / Docker）
 
-前往 **[su-moyun/egg-relay-desktop](https://github.com/su-moyun/egg-relay-desktop/releases)** 下载 `EggRelay-Setup-win-x64.exe`（安装版，无需管理员权限）或 `EggRelay-win-x64-portable.zip`（绿色便携版），双击 `EggRelay.exe` 按「Egg Relay 快捷助手」向导完成代理设置、WebView2/Edge 一键登录导 Cookie 与密钥创建即可使用；如需切换临时公网隧道协议（`auto` / `QUIC（推荐 TUN 代理）` / `HTTP/2`），直接在快捷助手下拉框调整即可。桌面端详细说明见桌面仓库 `desktop/README.md`。
+适合想在 Windows 本地直接当车头、不想碰命令行的用户；支持 **Windows 10 / 11 x64**（Win11 自带 WebView2 Runtime，Win10 若提示缺少请先安装微软官方 WebView2 Runtime）。
+
+1. **下载与安装**：
+   - 前往 **[su-moyun/egg-relay-desktop Releases](https://github.com/su-moyun/egg-relay-desktop/releases)** 下载：
+     - `EggRelay-Setup-win-x64.exe`：标准安装包，默认装到 `%LOCALAPPDATA%\Programs\EggRelay`（**无需管理员权限**，支持开始菜单与桌面快捷方式）。
+     - `EggRelay-win-x64-portable.zip`：绿色便携版，解压到任意目录后直接双击 `EggRelay.exe` 运行，不写注册表。
+   - 可在下载页核对 `SHA256SUMS.txt` 校验值。
+
+2. **首次向导与日常使用**：
+   - 双击 `EggRelay.exe` 启动后会自动打开本地 **「Egg Relay 快捷助手」** 向导（仅监听 `127.0.0.1` 随机端口，不对外暴露）：
+     1. **配置网络代理**：支持 `自动（跟随系统代理）`、`自定义代理`（如 `http://127.0.0.1:7890`，支持保存前点击测通）与 `直连（不使用代理）`。内嵌登录窗口也会自动沿用该代理。
+     2. **添加 Google 账号（免手动导 Cookie）**：
+        - **内嵌登录**：弹出独立 WebView2 登录窗口，登录 Google AI Studio 后自动采集所需 Cookie（含 `HttpOnly`）导入账号池，不影响日常浏览器。
+        - **Edge 自动导入**：拉起一个独立临时 profile 的 Edge，登录完成后通过本机 CDP 自动抓取 Cookie 导入。
+        - 也支持在管理后台手动粘贴 Cookie JSON，或在向导页一键打开 `extension/edge-cookie-sync/` 扩展目录加载自动同步扩展。
+     3. **创建朋友密钥与进入后台**：在向导或 `/admin` 统一管理台创建分发给朋友的 `sk-...` 密钥，并按需设置模型次数配额与联网搜索开关。
+   - **托盘常驻与单实例唤醒**：关闭主窗口会最小化到系统托盘后台运行；再次双击 `EggRelay.exe` 会直接唤醒并还原已有窗口，不会重复拉起多个托盘或后端。从托盘菜单可随时选择 **「彻底退出 Egg Relay」** 或 **「打开数据与日志目录」** 排查问题。
+
+3. **一键临时公网隧道与 404 隔离**：
+   - 在快捷助手或托盘菜单点击 **「开启临时公网隧道」**，即可使用内置 `cloudflared.exe` 生成 `https://<随机>.trycloudflare.com` 公网入口分享给朋友（`/v1` 与 `/my`）。
+   - **安全隔离**：未通过管理员认证的访客访问 `/login`、`/admin`、`/upstream` 一律返回 `404`；管理员可通过私密入口 `/portal-<随机令牌>` 登录后台。
+   - **隧道协议切换（`auto` / `QUIC` / `HTTP/2`）**：默认 `auto`（优先 QUIC，失败回落 HTTP/2）；若在 Clash Verge TUN / 虚拟网卡代理环境下日志出现 HTTP/2 `TLS handshake timeout` 或 `EOF`，请在快捷助手下拉框将协议切换为 **`QUIC（推荐 TUN 代理）`** 并重开隧道（确认允许 UDP 443 出站）。界面会实时显示 `Registered tunnel connection` 真连通状态与最近错误。
+
+4. **数据目录与便携模式**：
+   - 默认数据保存在 `%LOCALAPPDATA%\EggRelay\`（包含 `data\`、`accounts\`、`gateway\`、`secrets\`、`logs\`、`desktop_settings.json` 等；卸载程序不会自动删掉用户数据）。
+   - **便携模式**：在 `EggRelay.exe` 同级目录新建一个空文件 `portable.flag`，数据将全部读写在同级 `EggRelayData\` 目录，可随文件夹整体迁移。
+   - **自定义目录**：设置环境变量 `EGG_RELAY_DATA_DIR=<路径>` 可覆盖上述目录规则。
+
+> 桌面端构建脚本、源码结构与开发者打包说明见桌面仓库 [su-moyun/egg-relay-desktop](https://github.com/su-moyun/egg-relay-desktop) 的 `desktop/README.md`。
 
 ### 1. 获取源码（服务器 / Docker / 原生高级部署）
 ```bash
@@ -126,6 +154,7 @@ docker compose up -d --build gateway
 | `GATEWAY_HOST` / `GATEWAY_BIND_HOST` / `GATEWAY_PORT` | 监听地址、Compose 宿主机绑定与端口 | 直接运行 `gateway.py` 默认 `127.0.0.1` / `3001`；`start.sh` 无 `config.yml` 时默认 `0.0.0.0` |
 | `AUTO_QUICK_TUNNEL` | `start.sh` 未检测到 `cloudflared/config.yml` 时是否自动拉起 Quick Tunnel | `1`（开启） |
 | `GATEWAY_CLOUDFLARED_PROTOCOL` | Quick Tunnel 连接协议（`auto` / `quic` / `http2`，兼容旧变量 `CLOUDFLARED_PROTOCOL`；`auto` 优先 QUIC 并自动回落 HTTP/2） | `auto`（Clash Verge TUN 等环境出现 HTTP/2 TLS handshake timeout / EOF 时建议设为 `quic`） |
+| `GATEWAY_CLOUDFLARED_PROXY` | Quick Tunnel 进程代理开关（留空/`direct` 时清空系统代理并设 `NO_PROXY=*`；`inherit` 保留环境代理；或填 `http://127.0.0.1:7897`） | 留空（若 `quick-gw.log` 卡在 `Requesting new quick Tunnel` 超时，优先开启 TUN / 分流 `trycloudflare.com` 走代理，或配置此项） |
 | `GATEWAY_MODEL_ERR_THRESHOLD` | 连续报错触发冷却的次数阈值 | `3` |
 | `GATEWAY_MODEL_ERR_WINDOW` | 连续报错统计窗口（秒） | `120` |
 | `GATEWAY_MODEL_COOLDOWN_SEC` | 触发熔断后的冷却禁用时长（秒） | `300` |
@@ -171,7 +200,9 @@ InstaBox 支持两种部署方式：
 #### 方式一：放进 InstaBox / 不用 Cloudflare 域名进入统一管理面板（推荐）
 - **私密临时公网入口（InstaBox 自动就绪）**：无 `cloudflared/config.yml` 时，`bash scripts/linux/start.sh` 会默认监听 `0.0.0.0:3001` 并自动拉起 Cloudflare Quick Tunnel，结束时在终端打印：
   - **私密公网管理入口**：`https://xxx.trycloudflare.com/portal-<令牌>`（由 `GATEWAY_ADMIN_PORTAL_TOKEN` 或自动生成的 `gateway/cache/.admin_portal_token` 控制；仅知晓该私密路径的管理员可登录并获取管理 Cookie，朋友直接访问 `/login`、`/admin` 或 `/upstream` 仍返回 `404`；如需关闭自动拉起临时隧道可设 `AUTO_QUICK_TUNNEL=0`）。
-  - **Quick Tunnel 协议切换与排障（Clash Verge TUN 等）**：`cloudflared` 原生支持 `--protocol auto|quic|http2`。可在 `.env` 设置 `GATEWAY_CLOUDFLARED_PROTOCOL=auto|quic|http2`（兼容旧变量 `CLOUDFLARED_PROTOCOL`；`scripts/linux/start.sh` 与 Docker Compose 均已透传），默认 `auto`（先尝试 QUIC，失败回落 HTTP/2）。`start.sh` 与网关均会在日志同时出现 `trycloudflare.com` 地址与 `Registered tunnel connection` 后才认定隧道就绪；若出现 TLS/连接失败（尤其是开启 **Clash Verge TUN** / 虚拟网卡代理后常见的 HTTP/2 `TLS handshake timeout`、`EOF`、`failed to connect`），请改用 `CLOUDFLARED_PROTOCOL=quic`（或 `GATEWAY_CLOUDFLARED_PROTOCOL=quic`）并确认网络允许 UDP 443 出站。管理员也可在 `/admin` 的「入口与朋友地址」中切换隧道协议、查看连接注册状态与错误诊断或一键停止临时隧道；桌面端可在“快捷助手 → 临时公网隧道协议”下拉框直接切换 `auto` / `QUIC（推荐 TUN 代理）` / `HTTP/2`，并查看“已注册连接 / 未连接/未注册”状态与 `last_error` 诊断。
+  - **Quick Tunnel 协议切换与排障（Clash Verge TUN / 卡在 Requesting new quick Tunnel 等）**：`cloudflared` 原生支持 `--protocol auto|quic|http2`。可在 `.env` 设置 `GATEWAY_CLOUDFLARED_PROTOCOL=auto|quic|http2`（兼容旧变量 `CLOUDFLARED_PROTOCOL`；`scripts/linux/start.sh` 与 Docker Compose 均已透传），默认 `auto`（先尝试 QUIC，失败回落 HTTP/2）。`start.sh` 与网关均会在日志同时出现 `trycloudflare.com` 地址与 `Registered tunnel connection` 后才认定隧道就绪；若出现 TLS/连接失败（尤其是开启 **Clash Verge TUN** / 虚拟网卡代理后常见的 HTTP/2 `TLS handshake timeout`、`EOF`、`failed to connect`），请改用 `CLOUDFLARED_PROTOCOL=quic`（或 `GATEWAY_CLOUDFLARED_PROTOCOL=quic`）并确认网络允许 UDP 443 出站。
+  - **20 秒超时与卡在 `Requesting new quick Tunnel on trycloudflare.com...`**：`gateway.py` 启动 `cloudflared` 时默认会清空系统代理环境变量并设置 `NO_PROXY=*`；若只开了普通系统 HTTP 代理而未开 **TUN 模式**，本机直连 `api.trycloudflare.com` 被阻断时会在 20 秒内没有更多错误日志并直接报 `HTTP 504`。遇到此情况可选择：**① 开启代理软件 TUN（虚拟网卡）模式**；**② 在代理分流规则中让 `trycloudflare.com`（及 `argotunnel.com`）走代理**；或 **③ 在 `.env` 配置 `GATEWAY_CLOUDFLARED_PROXY=inherit`（继承环境代理）或显式地址（如 `http://127.0.0.1:7897`）**。
+  - **报错路径复制与一键脱敏诊断**：在 `/admin` 控制台遇到接口报错时，点击红色报错提示或隧道错误框即可直接复制对应日志路径（自动提取并规范化 Windows/Linux 日志路径）；也可在报错条、「系统概览」或「入口与朋友地址」排障区点击 **「导出脱敏诊断报告 (.txt)」**（下载 `egg-relay-diagnostic-YYYYMMDD-HHMMSS.txt`）或 **「复制脱敏日志」**（已自动屏蔽 Cookie、Bearer、管理密码、`/portal-` 令牌、`sk-` 密钥与邮箱前缀），直接粘贴发群排障。桌面端同样支持在「快捷助手 → 临时公网隧道协议」切换协议并导出脱敏诊断报告。
   - **密码提示**：首次运行会在 `gateway/cache/.admin_password` 生成随机密码，终端会打印文件路径。
 - **Tailscale / 局域网 / VPS IP 直连**：启用 Tailscale 或使用服务器 IP 时，直接通过 `http://<Tailscale IP 或 服务器 IP>:3001/admin` 登录（控制台「入口与朋友地址」页会自动列出本机检测到的全部直连地址及当前私密公网入口；Docker 部署如需开放外网 IP，在 `.env` 设 `GATEWAY_BIND_HOST=0.0.0.0`）。
 - **InstaBox 端口预览域名 / 本机**：本机或 SSH 端口转发直接访问 `http://127.0.0.1:3001/login`；若沙盒平台为 `3001` 端口分配了非 `.example.com` 预览域名且尚未配置自定义 `RELAY_DOMAIN`，网关也会直接放行 `/login` 登录页。即使配置了自定义 `RELAY_DOMAIN` 或 `/login` 被同反代 IP 误触 5 次锁死，仍可随时通过私密路径 `/portal-<令牌>` 单独验证并登录（不与 `/login` 共享防爆破锁定）。

@@ -43,6 +43,7 @@ import subprocess
 import sys
 import threading
 import time
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote, urlsplit
@@ -1587,8 +1588,15 @@ _QUICK_REG_PROTO_RE = re.compile(
 _QUICK_ERR_MARKERS = (
     "TLS handshake with edge error",
     "Unable to establish connection",
-    "429",
+    "failed to request quick Tunnel",
+    "context deadline exceeded",
+    "no such host",
+    "i/o timeout",
+    "connection refused",
+    "connection reset",
+    "network is unreachable",
     "Serve tunnel error",
+    "429",
     "ERR ",
 )
 
@@ -1609,6 +1617,57 @@ def _cloudflared_protocol() -> str:
         flush=True,
     )
     return "auto"
+
+
+def _cloudflared_proxy() -> str:
+    """读取 cloudflared 代理开关：空/direct/none/off 清空代理；inherit/keep 保留环境代理；或指定代理 URL。"""
+    raw = (
+        os.getenv("GATEWAY_CLOUDFLARED_PROXY")
+        or os.getenv("CLOUDFLARED_PROXY")
+        or ""
+    ).strip()
+    if not raw or raw.lower() in {"direct", "none", "off"}:
+        return ""
+    if raw.lower() in {"inherit", "keep", "env", "system"}:
+        return "inherit"
+    return raw
+
+
+def _active_quick_log_file() -> Path:
+    return _ACTIVE_QUICK_LOG or QUICK_LOG_FILE
+
+
+def _gateway_logs_dir() -> Path:
+    for env_key in ("GATEWAY_LOGS_DIR", "EGG_RELAY_LOGS_DIR"):
+        raw = (os.getenv(env_key) or "").strip()
+        if raw:
+            return Path(raw)
+    data_dir = (os.getenv("EGG_RELAY_DATA_DIR") or "").strip()
+    if data_dir:
+        return Path(data_dir) / "logs"
+    logs_dir = _REPO_ROOT / "logs"
+    if logs_dir.is_dir():
+        return logs_dir
+    return QUICK_LOG_FILE.parent
+
+
+def _build_gateway_log_paths() -> dict[str, str]:
+    logs_dir = _gateway_logs_dir()
+    gw_out = logs_dir / "gateway.log"
+    if not gw_out.is_file():
+        gw_out = _GATEWAY_DIR / "gw.out.log"
+    gw_err = _GATEWAY_DIR / "gw.err.log"
+    ai_log = logs_dir / "aistudio-api.log"
+    if not ai_log.is_file():
+        ai_log = _REPO_ROOT / "aistudio-api" / "aistudio.out.log"
+    return {
+        "logs_dir": str(logs_dir),
+        "cloudflared_dir": str(QUICK_LOG_FILE.parent),
+        "quick_gw_log": str(_active_quick_log_file()),
+        "gateway_out_log": str(gw_out),
+        "gateway_err_log": str(gw_err if gw_err.is_file() else gw_out),
+        "aistudio_log": str(ai_log),
+    }
 
 
 def _inspect_quick_log(log_file: Path | None = None) -> dict[str, Any]:
@@ -1743,11 +1802,21 @@ def _start_quick_tunnel(
     else:
         proto = _cloudflared_protocol()
 
+    cf_proxy = _cloudflared_proxy()
     env = os.environ.copy()
-    for key in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY",
-                "http_proxy", "https_proxy", "all_proxy"):
-        env.pop(key, None)
-    env["NO_PROXY"] = "*"
+    if cf_proxy == "inherit":
+        pass
+    elif cf_proxy:
+        for key in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY",
+                    "http_proxy", "https_proxy", "all_proxy"):
+            env[key] = cf_proxy
+        env["NO_PROXY"] = "127.0.0.1,localhost,::1"
+        env["no_proxy"] = "127.0.0.1,localhost,::1"
+    else:
+        for key in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY",
+                    "http_proxy", "https_proxy", "all_proxy"):
+            env.pop(key, None)
+        env["NO_PROXY"] = "*"
     try:
         target_log.parent.mkdir(parents=True, exist_ok=True)
         target_log.write_text("", encoding="utf-8")
@@ -1886,6 +1955,8 @@ def _rotate_quick_tunnel(
                 info = _inspect_quick_log(used_log)
 
     if not url:
+        raw_rc = new_proc.poll() if new_proc is not None else None
+        proc_rc = raw_rc if isinstance(raw_rc, int) and not isinstance(raw_rc, bool) else None
         if new_proc is not None and new_proc is not old_proc:
             _terminate_proc(new_proc)
         if delay_stop > 0:
@@ -1893,12 +1964,31 @@ def _rotate_quick_tunnel(
             _ACTIVE_QUICK_LOG = old_log
             _ACTIVE_QUICK_PROTOCOL = old_proto
         last_err = info.get("last_error") or ""
+        try:
+            log_text = used_log.read_text(encoding="utf-8", errors="ignore")
+        except Exception:
+            log_text = ""
         if info.get("url"):
-            msg = f"20 秒内未完成临时隧道连接注册（已分配 {info['url']} 但未收到 Registered tunnel connection）"
+            msg = (
+                f"20 秒内未完成临时隧道连接注册（已分配 {info['url']} "
+                "但未收到 Registered tunnel connection）"
+            )
+        elif proc_rc is not None and not last_err:
+            msg = (
+                f"20 秒内没拿到新临时地址（cloudflared 进程启动后提前退出，exit={proc_rc}，"
+                "请检查安全软件拦截或可执行文件权限）"
+            )
+        elif "Requesting new quick Tunnel" in log_text and not last_err:
+            msg = (
+                "20 秒内没拿到新临时地址（卡在请求 trycloudflare.com："
+                "网关启动 cloudflared 时默认清空代理并设 NO_PROXY=*，若直连 api.trycloudflare.com 被阻断，"
+                "请开启代理 TUN 模式、在分流规则中让 trycloudflare.com 走代理，"
+                "或设置 GATEWAY_CLOUDFLARED_PROXY）"
+            )
         else:
             msg = "20 秒内没拿到新临时地址"
         if last_err:
-            msg += f"；最近错误：{last_err}；可尝试切换协议（quic / http2）"
+            msg += f"；最近错误：{last_err}；可尝试切换协议（quic / http2）或检查 TUN / 代理设置"
         return "", f"{msg}，请查看日志：{used_log}"
 
     keep = {new_proc.pid} if new_proc is not None else set()
@@ -1930,7 +2020,10 @@ async def quick_url_get(request: Request) -> Response:
             "connections": int(info["connections"]) if active else 0,
             "protocol": info["protocol"] if active else "",
             "configured_protocol": _cloudflared_protocol(),
+            "cloudflared_proxy": _cloudflared_proxy() or "direct",
             "last_error": info["last_error"],
+            "log_path": str(_active_quick_log_file()),
+            "logs_dir": str(_gateway_logs_dir()),
         }
     )
 
@@ -1984,7 +2077,15 @@ async def quick_url_rotate(request: Request) -> Response:
         url, err = await asyncio.to_thread(_rotate_quick_tunnel, delay)
     if not url:
         status = 503 if "未检测到 cloudflared" in err or "启动 cloudflared 失败" in err else 504
-        return JSONResponse({"success": False, "message": err}, status_code=status)
+        return JSONResponse(
+            {
+                "success": False,
+                "message": err,
+                "log_path": str(_active_quick_log_file()),
+                "logs_dir": str(_gateway_logs_dir()),
+            },
+            status_code=status,
+        )
     portal_url = f"{url}/portal-{_admin_portal_token()}"
     info = _inspect_quick_log()
     return JSONResponse(
@@ -3018,7 +3119,435 @@ async def health(request: Request) -> Any:
         "interval": INTERVAL,
         "stats": _stats,
         "cache": cache_store.stats(),
+        "paths": _build_gateway_log_paths(),
     }
+
+
+_DIAGNOSTIC_REDACTED = "[REDACTED]"
+_WIN_LOG_PATH_RE = re.compile(
+    r'([A-Za-z]:(?:\\|/)+(?:[^\\/:*?"<>|\r\n{}\[\]()（）\'"`,;；，。！？】]+(?:\\|/))*[^\\/:*?"<>|\r\n{}\[\]()（）\'"`,;；，。！？】]+\.(?:log|txt))(?=$|[\s"\'`)\]}},;；，。！？）\]】])',
+    re.IGNORECASE,
+)
+_POSIX_LOG_PATH_RE = re.compile(
+    r'(?<![A-Za-z0-9_:])(/(?:[^/\r\n{}\[\]()（）\'"`,;；，。！？】\s]+/)*[^/\r\n{}\[\]()（）\'"`,;；，。！？】\s]+\.(?:log|txt))(?=$|[\s"\'`)\]}},;；，。！？）\]】])',
+    re.IGNORECASE,
+)
+_SECRET_SK_RE = re.compile(r"\bsk-[A-Za-z0-9_-]{6,}\b")
+_SECRET_GOOGLE_KEY_RE = re.compile(r"\bAIza[0-9A-Za-z_-]{16,}\b")
+_SECRET_PORTAL_RE = re.compile(r"(/portal-)[A-Za-z0-9_-]{4,}")
+_SECRET_BEARER_RE = re.compile(r"(?i)(Bearer\s+)[A-Za-z0-9._~+/=-]{6,}")
+_SECRET_HEADER_RE = re.compile(
+    r"(?im)^(\s*(?:Authorization|X-API-Key|X-Goog-Api-Key|X-CSRF-Token|X-Egg-Desktop-Token|Cookie|Set-Cookie)\s*[:=]\s*)([^\r\n]+)$"
+)
+_SECRET_COOKIE_PAIR_RE = re.compile(
+    r"((?:gw_admin|gw_csrf|SAPISID|APISID|HSID|SSID|SID|LSID|OSID|__Secure-1PSID|__Secure-3PSID|__Secure-1PAPISID|__Secure-3PAPISID|__Secure-1PSIDTS|__Secure-3PSIDTS|__Secure-1PSIDCC|__Secure-3PSIDCC)=)([^;\s\"'\r\n]+)"
+)
+_SECRET_QUERY_RE = re.compile(
+    r"(?i)([?&](?:key|token|secret|password|auth|portal)=)([^&\s\"'\r\n]+)"
+)
+_SECRET_JSON_FIELD_RE = re.compile(
+    r'(?i)("(?:cookie|cookies|password|admin_password|web_password|authorization|api_key|token|secret|portal_token)"\s*:\s*")([^"\r\n]+)(")'
+)
+_SECRET_URL_USERINFO_RE = re.compile(
+    r"(?i)(https?|socks5h?)://([^:/@\s]+:[^/@\s]+)@"
+)
+_EMAIL_IN_TEXT_RE = re.compile(
+    r"\b([A-Za-z0-9._%+-]+)@([A-Za-z0-9.-]+\.[A-Za-z]{2,})\b"
+)
+
+
+def _extract_log_path_from_message(message: str) -> str:
+    """从报错文本中提取并规范化日志路径（兼容 JSON 转义双反斜杠）。"""
+    text = str(message or "").strip()
+    if not text:
+        return ""
+    normalized = re.sub(r"(?<!^)\\{2,}", r"\\", text)
+    match = _WIN_LOG_PATH_RE.search(normalized)
+    if match:
+        return re.sub(r"\\{2,}", r"\\", match.group(1)).strip()
+    match = _POSIX_LOG_PATH_RE.search(normalized)
+    if match:
+        return match.group(1).strip()
+    return ""
+
+
+def _mask_email_addr(email: str) -> str:
+    raw = str(email or "").strip()
+    if "@" not in raw:
+        return raw
+    local, domain = raw.split("@", 1)
+    if local.endswith("***"):
+        return raw
+    if len(local) <= 2:
+        masked = local[:1] + "***"
+    else:
+        masked = local[:2] + "***"
+    return f"{masked}@{domain}"
+
+
+def _read_existing_secret_file(path: Path) -> str:
+    try:
+        if path.is_file():
+            return path.read_text(encoding="utf-8", errors="ignore").strip()
+    except OSError:
+        pass
+    return ""
+
+
+def _collect_known_secrets() -> list[str]:
+    vals: list[str] = []
+    cache_dir = cache_store.storage_path().parent
+    candidates = [
+        os.getenv("GATEWAY_ADMIN_PASSWORD") or "",
+        os.getenv("GATEWAY_ADMIN_PORTAL_TOKEN") or "",
+        os.getenv("GATEWAY_ADMIN_SECRET") or "",
+        os.getenv("GATEWAY_UPSTREAM_API_KEY") or "",
+        os.getenv("GATEWAY_UPSTREAM_ADMIN_PASSWORD") or "",
+        os.getenv("AISTUDIO_WEB_PASSWORD") or "",
+        UPSTREAM_API_KEY,
+        _upstream_admin_token(),
+        _read_existing_secret_file(cache_dir / ".admin_password"),
+        _read_existing_secret_file(cache_dir / ".admin_portal_token"),
+        _read_existing_secret_file(cache_dir / ".admin_secret"),
+    ]
+    with contextlib.suppress(Exception):
+        for item in token_store.list_tokens():
+            if isinstance(item, dict):
+                raw_key = str(item.get("key") or "").strip()
+                if raw_key:
+                    candidates.append(f"sk-{raw_key}")
+                    candidates.append(raw_key)
+    seen: set[str] = set()
+    for val in candidates:
+        s = str(val or "").strip()
+        if len(s) >= 4 and s not in seen:
+            seen.add(s)
+            vals.append(s)
+    vals.sort(key=len, reverse=True)
+    return vals
+
+
+def sanitize_diagnostic_text(text: str) -> str:
+    """对诊断输出做严格脱敏（Cookie、Bearer、密码、portal 令牌、sk- 密钥、邮箱前缀）。"""
+    cleaned = str(text or "")
+    if not cleaned:
+        return ""
+    for secret_val in _collect_known_secrets():
+        cleaned = cleaned.replace(secret_val, _DIAGNOSTIC_REDACTED)
+    cleaned = _SECRET_URL_USERINFO_RE.sub(rf"\g<1>://{_DIAGNOSTIC_REDACTED}@", cleaned)
+    cleaned = _SECRET_PORTAL_RE.sub(rf"\g<1>{_DIAGNOSTIC_REDACTED}", cleaned)
+    cleaned = _SECRET_SK_RE.sub(f"sk-{_DIAGNOSTIC_REDACTED}", cleaned)
+    cleaned = _SECRET_GOOGLE_KEY_RE.sub(f"AIza{_DIAGNOSTIC_REDACTED}", cleaned)
+    cleaned = _SECRET_BEARER_RE.sub(rf"\g<1>{_DIAGNOSTIC_REDACTED}", cleaned)
+    cleaned = _SECRET_HEADER_RE.sub(rf"\g<1>{_DIAGNOSTIC_REDACTED}", cleaned)
+    cleaned = _SECRET_COOKIE_PAIR_RE.sub(rf"\g<1>{_DIAGNOSTIC_REDACTED}", cleaned)
+    cleaned = _SECRET_QUERY_RE.sub(rf"\g<1>{_DIAGNOSTIC_REDACTED}", cleaned)
+    cleaned = _SECRET_JSON_FIELD_RE.sub(rf"\g<1>{_DIAGNOSTIC_REDACTED}\g<3>", cleaned)
+    cleaned = _EMAIL_IN_TEXT_RE.sub(
+        lambda m: _mask_email_addr(f"{m.group(1)}@{m.group(2)}"), cleaned
+    )
+    return cleaned
+
+
+def _allowed_diagnostic_log_dirs() -> list[Path]:
+    raw_dirs: list[Path] = [
+        QUICK_LOG_FILE.parent,
+        _GATEWAY_DIR,
+        cache_store.storage_path().parent,
+        log_store.LOG_FILE.parent,
+        _REPO_ROOT / "cloudflared",
+        _REPO_ROOT / "logs",
+        _REPO_ROOT / "aistudio-api" / "data",
+        _REPO_ROOT / "aistudio-api" / "logs",
+    ]
+    if _ACTIVE_QUICK_LOG is not None:
+        raw_dirs.append(_ACTIVE_QUICK_LOG.parent)
+    for env_key in (
+        "GATEWAY_LOGS_DIR",
+        "EGG_RELAY_LOGS_DIR",
+        "AISTUDIO_DATA_DIR",
+        "EGG_RELAY_DATA_DIR",
+    ):
+        val = (os.getenv(env_key) or "").strip()
+        if val:
+            base = Path(val)
+            raw_dirs.append(base)
+            if env_key == "EGG_RELAY_DATA_DIR":
+                raw_dirs.extend([base / "logs", base / "cloudflared", base / "data", base / "gateway"])
+    roots: list[Path] = []
+    seen: set[Path] = set()
+    for d in raw_dirs:
+        with contextlib.suppress(OSError):
+            rd = d.expanduser().resolve()
+            if rd not in seen:
+                seen.add(rd)
+                roots.append(rd)
+    return roots
+
+
+def _resolve_safe_diagnostic_log_file(candidate: str) -> Path | None:
+    """仅允许读取配置/日志目录内存在的 .log/.txt 文件，禁止路径穿越与读取敏感配置。"""
+    raw = str(candidate or "").strip()
+    if not raw or "\x00" in raw:
+        return None
+    try:
+        resolved = Path(raw).expanduser().resolve()
+    except OSError:
+        return None
+    if not resolved.is_file():
+        return None
+    if resolved.name.startswith(".") or resolved.suffix.lower() not in {".log", ".txt"}:
+        return None
+    for root in _allowed_diagnostic_log_dirs():
+        with contextlib.suppress(ValueError):
+            if resolved.is_relative_to(root):
+                return resolved
+    return None
+
+
+def _read_diagnostic_tail_lines(
+    path: Path, *, max_lines: int = 120, max_bytes: int = 32768
+) -> str:
+    try:
+        size = path.stat().st_size
+        with path.open("rb") as fh:
+            if size > max_bytes:
+                fh.seek(-max_bytes, os.SEEK_END)
+            raw = fh.read()
+    except OSError as exc:
+        return f"[读取失败: {exc}]"
+    text = raw.decode("utf-8", errors="replace").strip()
+    if not text:
+        return "[文件为空]"
+    lines = text.splitlines()
+    if len(lines) > max_lines:
+        omitted = len(lines) - max_lines
+        lines = [f"... (已省略前 {omitted} 行) ..."] + lines[-max_lines:]
+    return "\n".join(lines)
+
+
+async def _gather_diagnostic_upstream_summary() -> dict[str, Any]:
+    summary: dict[str, Any] = {
+        "reachable": False,
+        "upstream": UPSTREAM,
+        "accounts_summary": "",
+        "error": "",
+    }
+    if _client is None:
+        return summary
+    adm_tok = _upstream_admin_token()
+    hdrs: dict[str, str] = {"X-Relay-Source": "sumo-gateway"}
+    if adm_tok:
+        hdrs["Authorization"] = f"Bearer {adm_tok}"
+    try:
+        r_health, r_rot = await asyncio.gather(
+            _client.get(f"{UPSTREAM}/health", headers=hdrs, timeout=1.5),
+            _client.get(f"{UPSTREAM}/rotation", headers=hdrs, timeout=1.5),
+            return_exceptions=True,
+        )
+        if isinstance(r_health, Exception):
+            summary["error"] = str(r_health)
+            return summary
+        summary["reachable"] = r_health.status_code == 200
+        if not isinstance(r_rot, Exception) and r_rot.status_code == 200:
+            accs = (r_rot.json() or {}).get("accounts") or {}
+            if isinstance(accs, dict):
+                parts: list[str] = []
+                for acc_id, st in list(accs.items())[:10]:
+                    if not isinstance(st, dict):
+                        continue
+                    label = _mask_email_addr(str(st.get("email") or acc_id))
+                    tier = str(st.get("tier") or ("expired" if st.get("session_expired") else "ok"))
+                    parts.append(f"{label} ({tier})")
+                summary["accounts_summary"] = f"{len(accs)} [{', '.join(parts)}]" if parts else str(len(accs))
+    except Exception as exc:
+        summary["error"] = str(exc)
+    return summary
+
+
+def build_diagnostic_report(
+    *,
+    error_message: str = "",
+    focus_log_path: str = "",
+    upstream_summary: dict[str, Any] | None = None,
+) -> str:
+    """组装面向 Discord 的纯文本脱敏诊断报告。"""
+    qt_url = _read_quick_url()
+    qt_info = _inspect_quick_log()
+    qt_running = bool(_QUICK_PROC is not None and _QUICK_PROC.poll() is None)
+    qt_active = qt_running or bool(qt_url)
+    log_paths = _build_gateway_log_paths()
+    bind_host = os.getenv("GATEWAY_HOST", "127.0.0.1").strip() or "127.0.0.1"
+    cache_stats = cache_store.stats()
+    up = upstream_summary or {}
+
+    key_count = 0
+    with contextlib.suppress(Exception):
+        key_count = len(token_store.list_tokens())
+
+    recent_errors: list[dict[str, Any]] = []
+    with contextlib.suppress(Exception):
+        recent_errors = log_store.query(only_error=True, limit=8)
+
+    lines: list[str] = [
+        "=== Egg Relay 诊断报告（已脱敏，可直接发给开发者 / Discord）===",
+        f"导出时间: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}",
+        f"运行平台: {sys.platform} / Python {sys.version.split()[0]}",
+        f"网关监听: {bind_host}:{GATEWAY_PORT}",
+        f"上游地址: {UPSTREAM}",
+        f"日志目录: {log_paths['logs_dir']}",
+        f"Quick Tunnel 日志: {log_paths['quick_gw_log']}",
+    ]
+    if error_message:
+        lines.extend(["", "--- 当前报错信息 ---", str(error_message).strip()])
+
+    lines.extend(
+        [
+            "",
+            "--- 运行状态概览 ---",
+            f"网关统计: requests={_stats.get('requests', 0)}, keepalive_nonstream={_stats.get('keepalive_nonstream', 0)}, keepalive_stream={_stats.get('keepalive_stream', 0)}, cache_replay={_stats.get('cache_replay', 0)}, cache_entries={cache_stats.get('entries', 0)}",
+            f"上游反代连通: {bool(up.get('reachable'))}"
+            + (f" | 账号: {up.get('accounts_summary')}" if up.get("accounts_summary") else "")
+            + (f" | 错误: {up.get('error')}" if up.get("error") else ""),
+            f"已配置分发密钥数: {key_count}",
+            f"隧道协议配置: {_cloudflared_protocol()} | 代理配置: {_cloudflared_proxy() or 'direct (NO_PROXY=*)'}",
+            f"Quick Tunnel: running={qt_running}, registered={bool(qt_active and qt_info['registered'])}, connections={int(qt_info['connections']) if qt_active else 0}, protocol={qt_info['protocol'] if qt_active else ''}, url={qt_url or '未运行'}",
+            f"Quick Tunnel 最近错误: {qt_info['last_error'] or '无'}",
+        ]
+    )
+
+    if recent_errors:
+        lines.extend(["", "--- 最近网关失败记录（最多 8 条）---"])
+        for entry in recent_errors:
+            ts_str = datetime.fromtimestamp(float(entry.get("ts") or 0)).strftime("%m-%d %H:%M:%S") if entry.get("ts") else "-"
+            lines.append(
+                f"[{ts_str}] model={entry.get('model') or '-'} status={entry.get('status') or '-'} type={entry.get('error_type') or '-'} msg={str(entry.get('error_message') or '')[:220]}"
+            )
+
+    candidate_logs: list[tuple[str, Path, int]] = []
+    seen_paths: set[Path] = set()
+
+    focus_file = _resolve_safe_diagnostic_log_file(focus_log_path)
+    if focus_file is None and error_message:
+        extracted = _extract_log_path_from_message(error_message)
+        focus_file = _resolve_safe_diagnostic_log_file(extracted)
+    if focus_file is not None:
+        seen_paths.add(focus_file)
+        candidate_logs.append((f"关联日志 ({focus_file.name})", focus_file, 240))
+
+    logs_dir = _gateway_logs_dir()
+    default_candidates: list[tuple[str, Path, int]] = [
+        ("cloudflared/quick-gw.log", _active_quick_log_file(), 180),
+        ("cloudflared/quick-gw.log (默认)", QUICK_LOG_FILE, 180),
+        ("cloudflared/named.log", QUICK_LOG_FILE.parent / "named.log", 120),
+        ("logs/gateway.log", logs_dir / "gateway.log", 120),
+        ("gateway/gw.err.log", _GATEWAY_DIR / "gw.err.log", 120),
+        ("gateway/gw.out.log", _GATEWAY_DIR / "gw.out.log", 120),
+        ("logs/aistudio-api.log", logs_dir / "aistudio-api.log", 120),
+        ("aistudio-api/aistudio.err.log", _REPO_ROOT / "aistudio-api" / "aistudio.err.log", 120),
+        ("aistudio-api/aistudio.out.log", _REPO_ROOT / "aistudio-api" / "aistudio.out.log", 120),
+    ]
+    for label, path, max_lines in default_candidates:
+        safe_path = _resolve_safe_diagnostic_log_file(str(path))
+        if safe_path is None or safe_path in seen_paths:
+            continue
+        seen_paths.add(safe_path)
+        candidate_logs.append((label, safe_path, max_lines))
+
+    if not candidate_logs:
+        lines.extend(["", "--- 日志内容 ---", "（当前配置与日志目录下尚无可读的 .log/.txt 日志文件）"])
+    else:
+        for label, log_file, max_lines in candidate_logs:
+            lines.extend(
+                [
+                    "",
+                    f"--- {label} ({log_file}) ---",
+                    _read_diagnostic_tail_lines(log_file, max_lines=max_lines),
+                ]
+            )
+
+    raw_report = "\n".join(lines).rstrip() + "\n"
+    return sanitize_diagnostic_text(raw_report)
+
+
+def _diagnostic_filename() -> str:
+    return f"egg-relay-diagnostic-{datetime.now().strftime('%Y%m%d-%H%M%S')}.txt"
+
+
+@app.post("/__gateway/diagnostics/export")
+async def export_gateway_diagnostics(request: Request) -> Response:
+    deny = _require_admin_api(request)
+    if deny is not None:
+        return deny
+    body: dict[str, Any] = {}
+    try:
+        raw_body = await request.body()
+        if raw_body.strip():
+            parsed = json.loads(raw_body)
+            if isinstance(parsed, dict):
+                body = parsed
+    except Exception:
+        return JSONResponse({"success": False, "message": "请求格式错误"}, status_code=400)
+
+    mode = str(body.get("mode") or "text").strip().lower()
+    if mode not in {"text", "download"}:
+        return JSONResponse({"success": False, "message": "导出模式仅支持 text 或 download"}, status_code=400)
+
+    error_message = str(body.get("error_message") or "").strip()
+    focus_log_path = str(body.get("log_path") or "").strip()
+    up_summary = await _gather_diagnostic_upstream_summary()
+    report = await asyncio.to_thread(
+        build_diagnostic_report,
+        error_message=error_message,
+        focus_log_path=focus_log_path,
+        upstream_summary=up_summary,
+    )
+    filename = _diagnostic_filename()
+    if mode == "download":
+        return Response(
+            content=report.encode("utf-8"),
+            media_type="text/plain; charset=utf-8",
+            headers={
+                "Content-Disposition": f'attachment; filename="{filename}"',
+                "Cache-Control": "no-store",
+            },
+        )
+    return JSONResponse(
+        {
+            "success": True,
+            "filename": filename,
+            "content": report,
+            "chars": len(report),
+        },
+        headers={"Cache-Control": "no-store"},
+    )
+
+
+@app.get("/__gateway/diagnostics/download")
+async def download_gateway_diagnostics(
+    request: Request,
+    error_message: str = "",
+    log_path: str = "",
+) -> Response:
+    deny = _require_admin_api(request)
+    if deny is not None:
+        return deny
+    up_summary = await _gather_diagnostic_upstream_summary()
+    report = await asyncio.to_thread(
+        build_diagnostic_report,
+        error_message=error_message.strip(),
+        focus_log_path=log_path.strip(),
+        upstream_summary=up_summary,
+    )
+    filename = _diagnostic_filename()
+    return Response(
+        content=report.encode("utf-8"),
+        media_type="text/plain; charset=utf-8",
+        headers={
+            "Content-Disposition": f'attachment; filename="{filename}"',
+            "Cache-Control": "no-store",
+        },
+    )
 
 
 def _collect_local_ips() -> tuple[list[str], list[str]]:

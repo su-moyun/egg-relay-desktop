@@ -2155,6 +2155,218 @@ class TestQuotaFixesAndQuickTunnelProtocol(unittest.TestCase):
             gateway._QUICK_PROC = orig_proc
             gateway._ACTIVE_QUICK_PROTOCOL = orig_proto
 
+    def test_cloudflared_proxy_env_and_requesting_stall_diagnostic(self):
+        from unittest import mock
+
+        orig_gw_px = os.environ.get("GATEWAY_CLOUDFLARED_PROXY")
+        orig_cf_px = os.environ.get("CLOUDFLARED_PROXY")
+        orig_http = os.environ.get("HTTP_PROXY")
+        orig_https = os.environ.get("HTTPS_PROXY")
+        orig_log_file = gateway.QUICK_LOG_FILE
+        orig_active_log = gateway._ACTIVE_QUICK_LOG
+        orig_proc = gateway._QUICK_PROC
+        orig_proto = gateway._ACTIVE_QUICK_PROTOCOL
+        log_path = _tmp_path("stall-quick.log")
+        gateway.QUICK_LOG_FILE = log_path
+        gateway._ACTIVE_QUICK_LOG = log_path
+        try:
+            os.environ["HTTP_PROXY"] = "http://127.0.0.1:17897"
+            os.environ["HTTPS_PROXY"] = "http://127.0.0.1:17897"
+            fake_proc = mock.MagicMock(pid=2468)
+            fake_proc.poll.return_value = None
+
+            with (
+                mock.patch.object(gateway, "_resolve_cloudflared_exe", return_value="/usr/bin/cloudflared"),
+                mock.patch.object(gateway.subprocess, "Popen", return_value=fake_proc) as popen_mock,
+            ):
+                os.environ.pop("GATEWAY_CLOUDFLARED_PROXY", None)
+                os.environ.pop("CLOUDFLARED_PROXY", None)
+                ok, _, _ = gateway._start_quick_tunnel(log_file=log_path)
+                self.assertTrue(ok)
+                env_direct = popen_mock.call_args.kwargs["env"]
+                self.assertNotIn("HTTP_PROXY", env_direct)
+                self.assertNotIn("HTTPS_PROXY", env_direct)
+                self.assertEqual(env_direct.get("NO_PROXY"), "*")
+
+                os.environ["GATEWAY_CLOUDFLARED_PROXY"] = "inherit"
+                ok2, _, _ = gateway._start_quick_tunnel(log_file=log_path)
+                self.assertTrue(ok2)
+                env_inherit = popen_mock.call_args.kwargs["env"]
+                self.assertEqual(env_inherit.get("HTTP_PROXY"), "http://127.0.0.1:17897")
+
+                os.environ["GATEWAY_CLOUDFLARED_PROXY"] = "http://127.0.0.1:7897"
+                ok3, _, _ = gateway._start_quick_tunnel(log_file=log_path)
+                self.assertTrue(ok3)
+                env_custom = popen_mock.call_args.kwargs["env"]
+                self.assertEqual(env_custom.get("HTTPS_PROXY"), "http://127.0.0.1:7897")
+                self.assertEqual(env_custom.get("NO_PROXY"), "127.0.0.1,localhost,::1")
+
+            # 卡在 Requesting new quick Tunnel on trycloudflare.com... 20s 无更多错误日志
+            log_path.write_text(
+                "2026-12-18T13:00:00Z INF Thank you for trying Cloudflare Tunnel.\n"
+                "2026-12-18T13:00:01Z INF Requesting new quick Tunnel on trycloudflare.com...\n",
+                encoding="utf-8",
+            )
+            fake_proc2 = mock.MagicMock(pid=3579)
+            fake_proc2.poll.return_value = None
+
+            def _fake_start(log_file=None, protocol=None):
+                gateway._QUICK_PROC = fake_proc2
+                gateway._ACTIVE_QUICK_LOG = log_path
+                return True, "", log_path
+
+            with (
+                mock.patch.object(gateway, "_stop_quick_tunnels"),
+                mock.patch.object(gateway, "_start_quick_tunnel", side_effect=_fake_start),
+                mock.patch.object(gateway, "_wait_quick_url", return_value=""),
+                mock.patch.object(gateway, "_terminate_proc"),
+            ):
+                adm = self._admin_client()
+                res = adm.post("/__gateway/quick-url/rotate")
+                self.assertEqual(res.status_code, 504)
+                body = res.json()
+                self.assertFalse(body["success"])
+                self.assertIn("20 秒内没拿到新临时地址", body["message"])
+                self.assertIn("TUN", body["message"])
+                self.assertIn("GATEWAY_CLOUDFLARED_PROXY", body["message"])
+                self.assertEqual(body["log_path"], str(log_path))
+        finally:
+            gateway.QUICK_LOG_FILE = orig_log_file
+            gateway._ACTIVE_QUICK_LOG = orig_active_log
+            gateway._QUICK_PROC = orig_proc
+            gateway._ACTIVE_QUICK_PROTOCOL = orig_proto
+            for k, orig in (
+                ("GATEWAY_CLOUDFLARED_PROXY", orig_gw_px),
+                ("CLOUDFLARED_PROXY", orig_cf_px),
+                ("HTTP_PROXY", orig_http),
+                ("HTTPS_PROXY", orig_https),
+            ):
+                if orig is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = orig
+
+    def test_diagnostic_path_extraction_redaction_and_export_endpoints(self):
+        import tempfile
+
+        # 1. 报错路径提取（含 JSON 转义双反斜杠与 POSIX 路径）
+        win_msg = r'20 秒内没拿到新临时地址，请查看日志：C:\\Users\\Admin\\AppData\\Local\\EggRelay\\cloudflared\\quick-gw.log'
+        self.assertEqual(
+            gateway._extract_log_path_from_message(win_msg),
+            r"C:\Users\Admin\AppData\Local\EggRelay\cloudflared\quick-gw.log",
+        )
+        posix_msg = "20 秒内没拿到新临时地址，请查看日志：/data/relay/cloudflared/quick-gw.log"
+        self.assertEqual(
+            gateway._extract_log_path_from_message(posix_msg),
+            "/data/relay/cloudflared/quick-gw.log",
+        )
+        self.assertEqual(gateway._extract_log_path_from_message("普通报错无路径"), "")
+
+        # 2. 路径穿越与敏感非日志后缀校验
+        self.assertIsNone(gateway._resolve_safe_diagnostic_log_file("../../.env"))
+        self.assertIsNone(gateway._resolve_safe_diagnostic_log_file(str(HERE / "gateway.py")))
+        with tempfile.NamedTemporaryFile(suffix=".log", delete=False) as tf:
+            outside_path = Path(tf.name)
+            tf.write(b"outside secret line\n")
+        try:
+            self.assertIsNone(gateway._resolve_safe_diagnostic_log_file(str(outside_path)))
+        finally:
+            outside_path.unlink(missing_ok=True)
+
+        # 3. 脱敏规则与导出/下载接口
+        orig_log_file = gateway.QUICK_LOG_FILE
+        orig_active_log = gateway._ACTIVE_QUICK_LOG
+        orig_gw_pw = os.environ.get("GATEWAY_ADMIN_PASSWORD")
+        orig_portal = os.environ.get("GATEWAY_ADMIN_PORTAL_TOKEN")
+        diag_log = _tmp_path("diag-quick.log")
+        gateway.QUICK_LOG_FILE = diag_log
+        gateway._ACTIVE_QUICK_LOG = diag_log
+        os.environ["GATEWAY_ADMIN_PASSWORD"] = "SuperSecretAdmin99"
+        os.environ["GATEWAY_ADMIN_PORTAL_TOKEN"] = "deadbeefcafebabe"
+        try:
+            diag_log.write_text(
+                "\n".join(
+                    [
+                        "2026-12-18 INF Requesting new quick Tunnel on trycloudflare.com...",
+                        "Authorization: Bearer tok_super_secret_123456",
+                        "Cookie: gw_admin=adm_cookie_xyz; __Secure-1PSID=psid_secret_abc; __Secure-1PSIDTS=ts_secret_xyz",
+                        "key=sk-MyFriendSecretKey987654 portal=/portal-deadbeefcafebabe pwd=SuperSecretAdmin99",
+                        "account=alice.wonderland@gmail.com proxy=http://u1:pass999@127.0.0.1:7897",
+                    ]
+                ),
+                encoding="utf-8",
+            )
+            self.assertEqual(gateway._resolve_safe_diagnostic_log_file(str(diag_log)), diag_log.resolve())
+
+            # 未登录拒绝
+            anon = TestClient(gateway.app)
+            self.assertEqual(anon.post(f"{ADMIN_HOST}/__gateway/diagnostics/export", json={"mode": "text"}).status_code, 401)
+            self.assertEqual(anon.get(f"{ADMIN_HOST}/__gateway/diagnostics/download").status_code, 401)
+
+            adm = self._admin_client()
+            res = adm.post(
+                "/__gateway/diagnostics/export",
+                json={
+                    "mode": "text",
+                    "error_message": f"超时，请查看日志：{diag_log}",
+                    "log_path": "../../.env",  # 尝试路径穿越必须被忽略
+                },
+            )
+            self.assertEqual(res.status_code, 200)
+            data = res.json()
+            self.assertTrue(data["success"])
+            self.assertRegex(data["filename"], r"^egg-relay-diagnostic-\d{8}-\d{6}\.txt$")
+            report = data["content"]
+            self.assertIn("Requesting new quick Tunnel on trycloudflare.com", report)
+            self.assertIn("al***@gmail.com", report)
+            for leaked in (
+                "tok_super_secret_123456",
+                "adm_cookie_xyz",
+                "psid_secret_abc",
+                "ts_secret_xyz",
+                "sk-MyFriendSecretKey987654",
+                "deadbeefcafebabe",
+                "SuperSecretAdmin99",
+                "alice.wonderland@gmail.com",
+                "u1:pass999",
+            ):
+                self.assertNotIn(leaked, report)
+
+            dl = adm.post("/__gateway/diagnostics/export", json={"mode": "download"})
+            self.assertEqual(dl.status_code, 200)
+            self.assertIn("attachment; filename=\"egg-relay-diagnostic-", dl.headers.get("content-disposition", ""))
+            self.assertIn("Egg Relay 诊断报告", dl.text)
+
+            dl_get = adm.get("/__gateway/diagnostics/download")
+            self.assertEqual(dl_get.status_code, 200)
+            self.assertIn("attachment; filename=\"egg-relay-diagnostic-", dl_get.headers.get("content-disposition", ""))
+            self.assertNotIn("SuperSecretAdmin99", dl_get.text)
+
+            # /admin 页面交互与排障按钮检查
+            html = gateway.admin_ui.ADMIN_HTML
+            for marker in (
+                "extractLogPathFromMessage",
+                "resolveErrorLogPath",
+                "exportDiagnostics",
+                "导出脱敏诊断报告 (.txt)",
+                "复制脱敏日志",
+                "点击此报错直接复制日志路径",
+                "/__gateway/diagnostics/export",
+            ):
+                self.assertIn(marker, html)
+            self.assertNotIn("alert(err", html)
+        finally:
+            gateway.QUICK_LOG_FILE = orig_log_file
+            gateway._ACTIVE_QUICK_LOG = orig_active_log
+            if orig_gw_pw is None:
+                os.environ.pop("GATEWAY_ADMIN_PASSWORD", None)
+            else:
+                os.environ["GATEWAY_ADMIN_PASSWORD"] = orig_gw_pw
+            if orig_portal is None:
+                os.environ.pop("GATEWAY_ADMIN_PORTAL_TOKEN", None)
+            else:
+                os.environ["GATEWAY_ADMIN_PORTAL_TOKEN"] = orig_portal
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

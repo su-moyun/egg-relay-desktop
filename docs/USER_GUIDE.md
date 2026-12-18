@@ -1,6 +1,6 @@
 # API 密钥使用手册（模板参考）
 
-> 💡 **给搭建者的提示**：本文件为通用模板，实际使用时请按你自己的入口域名、开放模型与配额规则修改后再发给朋友。如果你想自己免命令行在 Windows 上开箱即用搭建一套，也可直接使用配套桌面版仓库：[egg-relay-desktop](https://github.com/su-moyun/egg-relay-desktop)。
+> 💡 **给搭建者的提示**：本文件适用于**双端 DIY 版**与 **Windows 桌面整合版**（[su-moyun/egg-relay-desktop](https://github.com/su-moyun/egg-relay-desktop)）两套方案的搭建者，实际使用时请按你自己的入口地址、开放模型与配额规则修改后再发给朋友。
 
 本手册面向拿到 `sk-...` API 密钥的用户，说明如何在常见 AI 客户端（SillyTavern、Cherry Studio、ChatBox、沉浸式翻译等）中接入与使用。
 （你的 `sk-...` 密钥仅用于经由中转网关鉴权与计数，无法也不需要接触搭建者的上游账号信息。）

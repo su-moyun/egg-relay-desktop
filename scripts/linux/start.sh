@@ -264,6 +264,9 @@ case "$CF_PROTO" in
     ;;
 esac
 export GATEWAY_CLOUDFLARED_PROTOCOL="$CF_PROTO"
+if [ -n "${GATEWAY_CLOUDFLARED_PROXY:-${CLOUDFLARED_PROXY:-}}" ]; then
+  export GATEWAY_CLOUDFLARED_PROXY="${GATEWAY_CLOUDFLARED_PROXY:-${CLOUDFLARED_PROXY:-}}"
+fi
 
 mkdir -p "$RELAY_DIR/cloudflared"
 QUICK_URL_FILE="${GATEWAY_QUICK_URL_FILE:-$RELAY_DIR/cloudflared/current-url.txt}"
@@ -281,6 +284,7 @@ if ! pgrep -f "$GW_DIR/gateway.py" >/dev/null 2>&1; then
   GATEWAY_QUICK_URL_FILE="$QUICK_URL_FILE" \
   GATEWAY_QUICK_LOG_FILE="$QUICK_LOG_FILE" \
   GATEWAY_CLOUDFLARED_PROTOCOL="$CF_PROTO" \
+  GATEWAY_CLOUDFLARED_PROXY="${GATEWAY_CLOUDFLARED_PROXY:-${CLOUDFLARED_PROXY:-}}" \
   GATEWAY_DOMAIN_SUFFIX="${GATEWAY_DOMAIN_SUFFIX:-.${DOMAIN}}" \
   nohup "$VENV_PY" "$GW_DIR/gateway.py" \
     >"$GW_DIR/gw.out.log" 2>"$GW_DIR/gw.err.log" &
@@ -404,6 +408,8 @@ echo "------------------------------------------------------------"
 if [ "$QUICK_TUNNEL_STATE" = "failed" ]; then
   echo "[start] 警告: Cloudflare Quick Tunnel 未建立注册连接 (protocol=${CF_PROTO})" >&2
   echo "[start] 排障提示: 若日志出现 TLS handshake timeout / EOF / failed to connect（Clash Verge TUN 等虚拟网卡环境常见），请在 .env 设置 CLOUDFLARED_PROTOCOL=quic（或 GATEWAY_CLOUDFLARED_PROTOCOL=quic）后重启；并确认 UDP 443 出站未被拦截。" >&2
+elif [ "$QUICK_TUNNEL_STATE" = "pending" ] && [ -f "$QUICK_LOG_FILE" ] && grep -qF 'Requesting new quick Tunnel' "$QUICK_LOG_FILE" 2>/dev/null && [ -z "$QUICK_URL" ]; then
+  echo "[start] 排障提示: quick-gw.log 仍停在 Requesting new quick Tunnel on trycloudflare.com...（20 秒内未拿到临时地址）。若本机直连 api.trycloudflare.com 被阻断，请开启代理 TUN 模式、在分流规则中让 trycloudflare.com 走代理，或在 .env 设置 GATEWAY_CLOUDFLARED_PROXY（如 inherit 或 http://127.0.0.1:7897）。" >&2
 fi
 echo "[start] Egg Relay 已就绪 (监听 ${GW_BIND_HOST}:${GW_PORT})"
 if [ -n "$TS_IP" ]; then
