@@ -131,6 +131,7 @@ class HubServer:
         guard: ProcessGuard | None = None,
         on_login_complete: Callable[[dict[str, Any]], None] | None = None,
         on_open_admin: Callable[[str], None] | None = None,
+        on_activate: Callable[[], None] | None = None,
         login_poll_interval: float = 2.0,
     ) -> None:
         self.paths = paths or resolve_app_paths()
@@ -145,6 +146,7 @@ class HubServer:
         self._guard = guard if guard is not None else ProcessGuard()
         self.on_login_complete = on_login_complete
         self.on_open_admin = on_open_admin
+        self.on_activate = on_activate
         self.login_poll_interval = float(login_poll_interval)
 
         self._login_gate = threading.Lock()
@@ -865,6 +867,22 @@ class HubServer:
             "message": "正在打开 Web 控制台",
         }
 
+    def activate_window(self) -> dict[str, Any]:
+        """Invoke the host desktop activation callback to show the main window."""
+        handled = False
+        callback = self.on_activate
+        if callable(callback):
+            try:
+                callback()
+                handled = True
+            except Exception:  # noqa: BLE001
+                handled = False
+        return {
+            "ok": True,
+            "activated": handled,
+            "message": "已唤醒主窗口",
+        }
+
     # ------------------------------------------------------------------ FastAPI app
 
     @staticmethod
@@ -1158,6 +1176,15 @@ class HubServer:
             except Exception as exc:  # noqa: BLE001
                 return self._json_error(
                     str(exc), status_code=400, error="open_admin_error"
+                )
+
+        @app.post("/api/desktop/activate")
+        async def _activate() -> Any:
+            try:
+                return await run_in_threadpool(self.activate_window)
+            except Exception as exc:  # noqa: BLE001
+                return self._json_error(
+                    str(exc), status_code=500, error="activate_error"
                 )
 
         return app

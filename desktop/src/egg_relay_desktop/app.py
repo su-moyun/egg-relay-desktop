@@ -19,7 +19,9 @@ from __future__ import annotations
 import contextlib
 import json
 import logging
+import os
 import threading
+import time
 from pathlib import Path
 from typing import Any, Callable, Mapping
 from urllib.parse import urlsplit
@@ -30,6 +32,7 @@ from .hub_server import HubServer, open_folder_path
 from .login_window import DEFAULT_LOGIN_TIMEOUT
 from .paths import AppPaths, resolve_app_paths
 from .secrets_mgr import SecretsBundle, ensure_secrets
+from .single_instance import SingleInstanceGuard
 from .supervisor import RelaySupervisor
 from .tray import TrayController
 
@@ -72,6 +75,7 @@ class EggRelayApp:
         supervisor: RelaySupervisor | None = None,
         hub: HubServer | None = None,
         tray: TrayController | None = None,
+        single_instance: SingleInstanceGuard | Any | None = None,
     ) -> None:
         self.paths = paths or resolve_app_paths()
         self.paths.ensure_user_dirs()
@@ -86,6 +90,12 @@ class EggRelayApp:
             settings=self.settings,
             on_login_complete=self._on_login_complete,
             on_open_admin=self._on_open_admin_request,
+            on_activate=self.activate_window,
+        )
+        self._single_instance = (
+            single_instance
+            if single_instance is not None
+            else SingleInstanceGuard(self.paths)
         )
         self.tray = tray or TrayController(
             self.paths,
@@ -261,13 +271,24 @@ class EggRelayApp:
         """Bootstrap services, show the main window and block until exit."""
         configure = _configure_logging
         configure(self.paths)
+        guard = self._single_instance
+        if guard is not None and not guard.acquire():
+            _LOGGER.info("检测到已有 Egg Relay 实例在运行，正在唤醒已有窗口并退出")
+            with contextlib.suppress(Exception):
+                guard.notify_existing_instance()
+            return 0
         try:
-            import webview
-        except ImportError as exc:
-            _LOGGER.error("pywebview 不可用: %s", exc)
-            return 1
-        try:
+            try:
+                import webview
+            except ImportError as exc:
+                _LOGGER.error("pywebview 不可用: %s", exc)
+                return 1
             self.bootstrap()
+            hub_port = getattr(self.hub, "port", None)
+            hub_token = getattr(self.hub, "token", None)
+            if guard is not None and hub_port and hub_token:
+                with contextlib.suppress(Exception):
+                    guard.publish_hub(int(hub_port), str(hub_token))
             window = self._create_window(webview)
             self._window = window
             self._bind_window_events(window)
@@ -292,6 +313,9 @@ class EggRelayApp:
             return 1
         finally:
             self.shutdown()
+            if guard is not None:
+                with contextlib.suppress(Exception):
+                    guard.release()
         return 0
 
     # ------------------------------------------------------------------ window events
@@ -433,6 +457,33 @@ class EggRelayApp:
 
     # ------------------------------------------------------------------ navigation / actions
 
+    def _restore_windows_native_foreground(self) -> None:
+        if os.name != "nt":
+            return
+        import ctypes
+        from ctypes import wintypes
+
+        user32 = ctypes.WinDLL("user32", use_last_error=False)
+        sw_restore = 9
+        pid = os.getpid()
+        hwnds: list[int] = []
+
+        enum_proc_t = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+
+        def _cb(hwnd: int, _lparam: int) -> bool:
+            win_pid = wintypes.DWORD(0)
+            user32.GetWindowThreadProcessId(hwnd, ctypes.byref(win_pid))
+            if int(win_pid.value) == pid and user32.IsWindowVisible(hwnd):
+                hwnds.append(int(hwnd))
+            return True
+
+        user32.EnumWindows(enum_proc_t(_cb), 0)
+        for hwnd in hwnds:
+            if user32.IsIconic(hwnd):
+                user32.ShowWindow(hwnd, sw_restore)
+            with contextlib.suppress(Exception):
+                user32.SetForegroundWindow(hwnd)
+
     def _restore_window(self) -> None:
         window = self._window
         if window is None:
@@ -441,6 +492,18 @@ class EggRelayApp:
             window.show()
         except Exception:  # noqa: BLE001
             pass
+        with contextlib.suppress(Exception):
+            self._restore_windows_native_foreground()
+
+    def activate_window(self) -> None:
+        """Restore and raise the main window on duplicate-launch activation."""
+        window = self._window
+        if window is not None and getattr(window, "minimized", False):
+            restorer = getattr(window, "restore", None)
+            if callable(restorer):
+                with contextlib.suppress(Exception):
+                    restorer()
+        self._restore_window()
 
     def _navigate(self, url: str) -> None:
         window = self._window
@@ -586,11 +649,23 @@ class EggRelayApp:
 
     def shutdown(self) -> None:
         """Idempotent cleanup invoked from ``run`` finally and explicit exit."""
-        with self._lock:
-            if self._shutdown_done:
-                return
-            self._shutdown_done = True
-            self._exiting = True
+        deadline = time.monotonic() + 25.0
+        while True:
+            with self._lock:
+                if self._shutdown_done:
+                    return
+                if not self._exit_in_progress:
+                    self._shutdown_done = True
+                    self._exiting = True
+                    break
+            if time.monotonic() >= deadline:
+                with self._lock:
+                    if self._shutdown_done:
+                        return
+                    self._shutdown_done = True
+                    self._exiting = True
+                    break
+            time.sleep(0.05)
         with contextlib.suppress(Exception):
             self.tray.stop()
         with contextlib.suppress(Exception):

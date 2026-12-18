@@ -16,6 +16,7 @@ watches ``sys.stdin`` for ``STOP`` lines or EOF, immediately setting
 from __future__ import annotations
 
 import argparse
+import multiprocessing
 import sys
 import threading
 
@@ -210,6 +211,7 @@ def ensure_std_streams() -> None:
 
 def main(argv: list[str] | None = None) -> int:
     """Entry point returned as a process exit code."""
+    multiprocessing.freeze_support()
     ensure_std_streams()
     parser = build_parser()
     args = parser.parse_args(argv)

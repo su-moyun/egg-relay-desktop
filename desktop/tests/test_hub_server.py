@@ -702,3 +702,35 @@ def test_hub_login_edge_channel_and_worker_not_ready(hub_env, monkeypatch):
     assert r.json()["error"] == "worker_not_ready"
     assert client.get("/api/desktop/login/status", headers=_AUTH).json()["running"] is False
     fake.is_running = True
+
+
+def test_hub_activate_endpoint_requires_auth_and_triggers_callback(tmp_path):
+    paths = resolve_app_paths(tmp_path / "activate-hub")
+    paths.ensure_user_dirs()
+    activated: list[bool] = []
+    hub = HubServer(
+        paths,
+        FakeSupervisor(),
+        hub_token=_TOKEN,
+        on_activate=lambda: activated.append(True),
+    )
+    client = TestClient(hub.app, base_url=f"http://127.0.0.1:{hub.port}")
+    try:
+        assert client.post("/api/desktop/activate", json={}).status_code == 401
+        assert (
+            client.post(
+                "/api/desktop/activate",
+                headers={"X-Egg-Desktop-Token": "wrong"},
+                json={},
+            ).status_code
+            == 403
+        )
+        r = client.post("/api/desktop/activate", headers=_AUTH, json={})
+        assert r.status_code == 200
+        body = r.json()
+        assert body["ok"] is True
+        assert body["activated"] is True
+        assert activated == [True]
+    finally:
+        client.close()
+        hub.stop()

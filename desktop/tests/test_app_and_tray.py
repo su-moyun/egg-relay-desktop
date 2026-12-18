@@ -299,3 +299,100 @@ def test_tray_menu_labels_and_callback_dispatch(tmp_path):
     hub_item(None)
     assert actions == ["hub"]
     assert tray.running is False  # never started in this unit test
+
+
+def test_app_single_instance_wakes_existing_without_starting_tray(tmp_path):
+    class _BusyGuard:
+        def __init__(self) -> None:
+            self.notified = 0
+            self.released = 0
+
+        def acquire(self) -> bool:
+            return False
+
+        def notify_existing_instance(self) -> bool:
+            self.notified += 1
+            return True
+
+        def publish_hub(self, *_args) -> None:
+            raise AssertionError("duplicate instance must not publish hub")
+
+        def release(self) -> None:
+            self.released += 1
+
+    paths = resolve_app_paths(tmp_path / "dup-app")
+    events: list[str] = []
+    secrets = SecretsBundle(
+        web_password="web-pw",
+        admin_password="admin-pw",
+        upstream_api_key="sk-aistudio-test",
+        admin_secret="a" * 64,
+        admin_portal_token="b" * 16,
+    )
+    supervisor = _FakeSupervisor(events)
+    hub = _FakeHub(events)
+    tray = _FakeTray(events)
+    guard = _BusyGuard()
+    app = app_module.EggRelayApp(
+        paths,
+        settings=supervisor.settings,
+        secrets=secrets,
+        supervisor=supervisor,
+        hub=hub,
+        tray=tray,
+        single_instance=guard,
+    )
+
+    import logging
+
+    pkg_logger = logging.getLogger("egg_relay_desktop")
+    prev_level = pkg_logger.level
+    prev_handlers = list(pkg_logger.handlers)
+    try:
+        assert app.run() == 0
+    finally:
+        for handler in list(pkg_logger.handlers):
+            if handler not in prev_handlers:
+                pkg_logger.removeHandler(handler)
+                handler.close()
+        pkg_logger.setLevel(prev_level)
+    assert guard.notified == 1
+    assert guard.released == 0
+    assert tray.started is False
+    assert hub.started is False
+    assert events == []
+
+
+def test_app_concurrent_request_exit_and_shutdown_only_stops_once(tmp_path):
+    import threading
+    import time
+
+    app, supervisor, hub, tray, events = _make_app(tmp_path)
+
+    orig_stop_all = supervisor.stop_all
+    entered_stop = threading.Event()
+    allow_finish = threading.Event()
+
+    def slow_stop_all() -> None:
+        entered_stop.set()
+        allow_finish.wait(timeout=2.0)
+        orig_stop_all()
+
+    supervisor.stop_all = slow_stop_all  # type: ignore[method-assign]
+
+    t1 = threading.Thread(target=app.request_exit, daemon=True)
+    t1.start()
+    assert entered_stop.wait(timeout=1.5) is True
+
+    t2 = threading.Thread(target=app.shutdown, daemon=True)
+    t2.start()
+    time.sleep(0.1)
+    # shutdown() must wait for request_exit() instead of calling stop_all() twice.
+    assert events.count("supervisor.stop_all") == 0
+
+    allow_finish.set()
+    t1.join(timeout=2.0)
+    t2.join(timeout=2.0)
+    assert events.count("supervisor.stop_all") == 1
+    assert events.count("hub.stop") == 1
+    assert events.count("tray.stop") == 1
