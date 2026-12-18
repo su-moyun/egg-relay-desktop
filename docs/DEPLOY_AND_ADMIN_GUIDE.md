@@ -2,7 +2,7 @@
 
 本手册面向自建与维护整套中转系统的管理员，涵盖 **本地反代（`aistudio-api`）+ 云端中转网关（`gateway`）+ 内网穿透（Tailscale）+ 公网入口（Cloudflare Tunnel）** 的完整搭建与日常管理流程。
 
-> 💡 **普通 Windows 用户提示**：如果不想手动配置 Python、Docker 或命令行，可以直接使用独立开源的 Windows 桌面客户端仓库 **[sumoyunran/egg-relay-desktop](https://github.com/sumoyunran/egg-relay-desktop)**（[Releases 下载安装包或绿色便携版](https://github.com/sumoyunran/egg-relay-desktop/releases)），内置图形向导、内嵌 WebView2/Edge 自动抓 Cookie、`waa-signer.exe` 与 `cloudflared.exe` 一键临时公网隧道。
+> 💡 **普通 Windows 用户提示**：如果不想手动配置 Python、Docker 或命令行，可以直接使用独立开源的 Windows 桌面客户端仓库 **[su-moyun/egg-relay-desktop](https://github.com/su-moyun/egg-relay-desktop)**（[Releases 下载安装包或绿色便携版](https://github.com/su-moyun/egg-relay-desktop/releases)），内置图形向导、内嵌 WebView2/Edge 自动抓 Cookie、`waa-signer.exe` 与 `cloudflared.exe` 一键临时公网隧道。
 
 ---
 
@@ -38,11 +38,11 @@ Egg Relay 独立网关 (gateway/gateway.py)
 
 ### 0. 方式零：Windows 桌面版（普通用户免配置推荐）
 
-前往 **[sumoyunran/egg-relay-desktop](https://github.com/sumoyunran/egg-relay-desktop/releases)** 下载 `EggRelay-Setup-win-x64.exe`（安装版，无需管理员权限）或 `EggRelay-win-x64-portable.zip`（绿色便携版），双击 `EggRelay.exe` 按「Egg Relay 快捷助手」向导完成代理设置、WebView2/Edge 一键登录导 Cookie 与密钥创建即可使用；如需切换临时公网隧道协议（`auto` / `QUIC（推荐 TUN 代理）` / `HTTP/2`），直接在快捷助手下拉框调整即可。桌面端详细说明见桌面仓库 `desktop/README.md`。
+前往 **[su-moyun/egg-relay-desktop](https://github.com/su-moyun/egg-relay-desktop/releases)** 下载 `EggRelay-Setup-win-x64.exe`（安装版，无需管理员权限）或 `EggRelay-win-x64-portable.zip`（绿色便携版），双击 `EggRelay.exe` 按「Egg Relay 快捷助手」向导完成代理设置、WebView2/Edge 一键登录导 Cookie 与密钥创建即可使用；如需切换临时公网隧道协议（`auto` / `QUIC（推荐 TUN 代理）` / `HTTP/2`），直接在快捷助手下拉框调整即可。桌面端详细说明见桌面仓库 `desktop/README.md`。
 
 ### 1. 获取源码（服务器 / Docker / 原生高级部署）
 ```bash
-git clone https://github.com/sumoyunran/egg-relay.git
+git clone https://github.com/sumo-yunran/egg-relay.git
 cd egg-relay
 ```
 

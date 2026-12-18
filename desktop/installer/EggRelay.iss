@@ -26,7 +26,7 @@
 #define AppName "Egg Relay"
 #define AppPublisher "Egg Relay contributors"
 #define AppExeName "EggRelay.exe"
-#define AppURL "https://github.com/sumoyunran/egg-relay-desktop"
+#define AppURL "https://github.com/su-moyun/egg-relay-desktop"
 #define AppIconFile AddBackslash(SourcePath) + "..\resources\icon.ico"
 
 ; Inno Setup's default language set does not always ship ChineseSimplified.isl

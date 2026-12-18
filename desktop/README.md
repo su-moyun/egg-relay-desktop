@@ -10,7 +10,7 @@
 
 ### 1. 下载与安装
 
-到 [egg-relay-desktop GitHub Releases](https://github.com/sumoyunran/egg-relay-desktop/releases) 下载最新版本（本仓库为独立桌面客户端仓库，后端核心上游见 [sumoyunran/egg-relay](https://github.com/sumoyunran/egg-relay)）：
+到 [egg-relay-desktop GitHub Releases](https://github.com/su-moyun/egg-relay-desktop/releases) 下载最新版本（本仓库为独立桌面客户端仓库，后端核心上游见 [sumo-yunran/egg-relay](https://github.com/sumo-yunran/egg-relay)）：
 
 | 文件 | 说明 |
 | --- | --- |
@@ -184,17 +184,15 @@ powershell -ExecutionPolicy Bypass -File desktop\build.ps1 `
 ISCC.exe /DAppVersion=0.1.0 /DSourceDir=desktop\dist\EggRelay /Odesktop\Output desktop\installer\EggRelay.iss
 ```
 
-### GitHub Actions 自动发布模板
+### GitHub Actions 自动发布
 
-仓库的 `desktop/ci/desktop-release.yml` 提供了完整的 GitHub Actions 自动构建与发布工作流模板，包含：
+仓库根目录的 `.github/workflows/desktop-release.yml` 提供：
 
 - **轻量测试 job**（Ubuntu）：运行 `keeper`、`gateway/test_token_logs.py` 与 `desktop/tests`（跳过需要已编译 `waa-signer.exe` 的生命周期测试与源布局资源探测测试）；Windows 构建 job 会在准备好 signer 后通过 `build.ps1` 完整跑 `desktop/tests`。
-- **Windows 构建发布 job**：安装 Python 3.12 + `uv` + Go + Zig + Inno Setup，下载 `cloudflared-windows-amd64.exe`，构建 `waa-signer.exe`，运行单元测试，执行 `desktop/build.ps1`，生成 `SHA256SUMS.txt`，上传 Workflow Artifacts；**触发标签推送后自动创建 GitHub Release** 并附带：
+- **Windows 构建发布 job**：安装 Python 3.12 + `uv` + Go + Zig + Inno Setup，下载 `cloudflared-windows-amd64.exe`，构建 `waa-signer.exe`，运行单元测试，执行 `desktop/build.ps1`，生成 `SHA256SUMS.txt`，上传 Workflow Artifacts；**推送 `v*` 标签时自动创建 GitHub Release** 并附带：
   - `EggRelay-win-x64-portable.zip`
   - `EggRelay-Setup-win-x64.exe`
   - `SHA256SUMS.txt`
-
-> 说明：由于本地 CLI OAuth 凭据默认不包含 `workflow` 作用域，模板存放在 `desktop/ci/desktop-release.yml`；如希望在自己的 Fork/仓库启用标签自动构建发布，请在网页端或具备 `workflow` 权限的环境下将其复制到 `.github/workflows/desktop-release.yml`。
 
 发布新版本示例：
 
