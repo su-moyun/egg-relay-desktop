@@ -51,6 +51,35 @@ ADMIN_HTML = r"""<!doctype html>
   #tab-upstream { flex: 1; display: flex; flex-direction: column; min-height: 0; }
   .up-bar { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 10px 18px; background: var(--card); border-bottom: 1px solid var(--border); font-size: 13px; }
   .up-frame { flex: 1; width: 100%; border: 0; background: var(--bg); min-height: calc(100vh - 48px); }
+  .err-box { margin-top: 10px; padding: 10px 12px; border-radius: 10px; background: #fef2f2; border: 1px solid #fecaca; color: #991b1b; font-size: 12.5px; line-height: 1.5; }
+  .err-copyable { cursor: pointer; transition: background .15s ease, border-color .15s ease; }
+  .err-copyable:hover { background: #fee2e2; border-color: #fca5a5; }
+  .err-copy-hint { display: block; margin-top: 4px; font-size: 11.5px; font-weight: 600; color: var(--err); }
+  .err-mini-actions { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+  .err-mini-btn { padding: 4px 10px; border-radius: 999px; border: 1px solid #fca5a5; background: #fff; color: #991b1b; font-size: 11.5px; font-weight: 600; cursor: pointer; }
+  .err-mini-btn:hover { background: #fee2e2; }
+  .diag-bar { margin-top: 12px; padding-top: 12px; border-top: 1px dashed var(--border); display: flex; flex-wrap: wrap; gap: 8px; align-items: center; justify-content: space-between; }
+  .toast {
+    position: fixed; left: 50%; bottom: 24px; transform: translate(-50%, 18px);
+    background: #111827; color: #fff; padding: 10px 18px; border-radius: 14px; font-size: 13px;
+    opacity: 0; pointer-events: none; transition: all .2s ease; z-index: 9999; max-width: min(720px, 92vw);
+    box-shadow: 0 12px 28px rgba(15, 23, 42, .28); word-break: break-word; line-height: 1.45;
+  }
+  .toast.show { opacity: 1; transform: translate(-50%, 0); pointer-events: auto; }
+  .toast.ok { background: #065f46; border-radius: 999px; }
+  .toast.err { background: #991b1b; padding: 12px 16px; border: 1px solid rgba(254, 202, 202, .35); }
+  .toast.err.clickable { cursor: pointer; }
+  .toast.err.clickable:hover { background: #b91c1c; }
+  .toast-row { display: flex; align-items: flex-start; gap: 10px; }
+  .toast-main { flex: 1; min-width: 0; }
+  .toast-msg { font-weight: 500; overflow-wrap: anywhere; }
+  .toast-tip { margin-top: 6px; padding-top: 6px; border-top: 1px dashed rgba(255, 255, 255, .28); font-size: 12px; color: #fee2e2; display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+  .toast-tip code { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 11.5px; background: rgba(0, 0, 0, .24); padding: 2px 6px; border-radius: 6px; word-break: break-all; }
+  .toast-actions { margin-top: 7px; display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+  .toast-btn { border: 1px solid rgba(255, 255, 255, .36); background: rgba(255, 255, 255, .14); color: #fff; padding: 3px 9px; border-radius: 999px; font-size: 11.5px; font-weight: 600; cursor: pointer; }
+  .toast-btn:hover { background: rgba(255, 255, 255, .26); }
+  .toast-close { border: 0; background: rgba(255, 255, 255, .14); color: #fff; width: 22px; height: 22px; border-radius: 999px; cursor: pointer; font-size: 14px; line-height: 22px; text-align: center; flex: 0 0 auto; padding: 0; }
+  .toast-close:hover { background: rgba(255, 255, 255, .26); }
   @media (max-width: 768px) {
     aside { position: static; width: 100%; flex-direction: row; flex-wrap: wrap; }
     main { margin-left: 0; padding: 16px; }
@@ -95,10 +124,12 @@ ADMIN_HTML = r"""<!doctype html>
     <div class="card" id="ov-upstream-box">加载本地反代状态中...</div>
     <div class="card">
       <div class="row" style="justify-content:space-between">
-        <div><strong>快捷操作</strong></div>
+        <div><strong>快捷操作与排障</strong></div>
         <div class="row">
           <button class="btn" id="btn-ov-refresh">刷新状态</button>
           <button class="btn" id="btn-ov-accounts">管理上游账号</button>
+          <button class="btn" id="btn-ov-diag-download">导出脱敏诊断报告 (.txt)</button>
+          <button class="btn" id="btn-ov-diag-copy">复制脱敏日志</button>
           <button class="btn primary" id="btn-ov-logs">查看调用日志</button>
         </div>
       </div>
@@ -212,10 +243,288 @@ ADMIN_HTML = r"""<!doctype html>
     <iframe id="upstream-frame" class="up-frame" title="aistudio-api 控制台"></iframe>
   </section>
 </main>
+<div id="toast" class="toast" role="status" aria-live="polite"></div>
 
 <script>
 const $ = (id) => document.getElementById(id);
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+let _diagPaths = {};
+
+const WIN_LOG_RE = /([A-Za-z]:(?:\\|\/)+(?:[^\\/:*?"<>|\r\n{}\[\]()（）'"`,;；，。！？】]+(?:\\|\/))*[^\\/:*?"<>|\r\n{}\[\]()（）'"`,;；，。！？】]+\.(?:log|txt))(?=$|[\s"'`)\]},;；，。！？）\]】])/i;
+const POSIX_LOG_RE = /(?:^|[^A-Za-z0-9_:])(\/(?:[^/\r\n{}\[\]()（）'"`,;；，。！？】\s]+\/)*[^/\r\n{}\[\]()（）'"`,;；，。！？】\s]+\.(?:log|txt))(?=$|[\s"'`)\]},;；，。！？）\]】])/i;
+
+function extractLogPathFromMessage(message) {
+  const raw = String(message || '').trim();
+  if (!raw) return '';
+  const normalized = raw.replace(/\\{2,}/g, '\\');
+  const winMatch = normalized.match(WIN_LOG_RE);
+  if (winMatch && winMatch[1]) {
+    return winMatch[1].replace(/\\{2,}/g, '\\').trim();
+  }
+  const posixMatch = normalized.match(POSIX_LOG_RE);
+  if (posixMatch && posixMatch[1]) {
+    return posixMatch[1].trim();
+  }
+  return '';
+}
+
+function resolveErrorLogPath(message, explicitPath, category) {
+  const extracted = extractLogPathFromMessage(message);
+  if (extracted) return extracted;
+  if (explicitPath) return String(explicitPath);
+  const paths = _diagPaths || {};
+  const text = String(message || '').toLowerCase();
+  const cat = String(category || '').toLowerCase();
+  if (cat === 'tunnel' || /quick-url|quick_tunnel|quick-gw|cloudflared|trycloudflare|隧道/.test(text)) {
+    return paths.quick_gw_log || paths.logs_dir || '';
+  }
+  if (cat === 'upstream' || /aistudio|upstream|上游|cookie|账号/.test(text)) {
+    return paths.aistudio_log || paths.gateway_err_log || paths.logs_dir || '';
+  }
+  if (cat === 'gateway' || /gateway|网关|密钥|配额|缓存/.test(text)) {
+    return paths.gateway_err_log || paths.gateway_out_log || paths.logs_dir || '';
+  }
+  return paths.gateway_err_log || paths.quick_gw_log || paths.logs_dir || '';
+}
+
+function fallbackExecCopy(text) {
+  try {
+    const ta = document.createElement('textarea');
+    ta.value = String(text || '');
+    ta.setAttribute('readonly', '');
+    ta.style.position = 'fixed';
+    ta.style.top = '-9999px';
+    ta.style.left = '-9999px';
+    document.body.appendChild(ta);
+    ta.focus();
+    ta.select();
+    const ok = document.execCommand && document.execCommand('copy');
+    document.body.removeChild(ta);
+    return Boolean(ok);
+  } catch {
+    return false;
+  }
+}
+
+async function copyTextValue(text, successMsg) {
+  const value = String(text || '');
+  if (!value) return false;
+  let copied = false;
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    try {
+      await navigator.clipboard.writeText(value);
+      copied = true;
+    } catch {
+      copied = false;
+    }
+  }
+  if (!copied) copied = fallbackExecCopy(value);
+  if (copied) {
+    toast(successMsg || '已复制到剪贴板', 'ok');
+  } else {
+    toast('复制失败，请手动选中复制', 'err');
+  }
+  return copied;
+}
+
+function hideToast() {
+  const el = $('toast');
+  if (!el) return;
+  clearTimeout(el._timer);
+  el.className = 'toast';
+  el.onclick = null;
+  el.onmouseenter = null;
+  el.onmouseleave = null;
+  el.title = '';
+}
+
+function scheduleToastHide(delayMs) {
+  const el = $('toast');
+  if (!el) return;
+  clearTimeout(el._timer);
+  el._timer = setTimeout(hideToast, delayMs);
+}
+
+function toast(message, kind = 'ok', options = {}) {
+  const el = $('toast');
+  if (!el) return;
+  clearTimeout(el._timer);
+  el.innerHTML = '';
+  el.onclick = null;
+  el.onmouseenter = null;
+  el.onmouseleave = null;
+  el.title = '';
+
+  const isErr = kind === 'err';
+  const logPath = isErr ? resolveErrorLogPath(message, options.logPath, options.category) : '';
+
+  const row = document.createElement('div');
+  row.className = 'toast-row';
+  const main = document.createElement('div');
+  main.className = 'toast-main';
+  const msgEl = document.createElement('div');
+  msgEl.className = 'toast-msg';
+  msgEl.textContent = String(message || '');
+  main.appendChild(msgEl);
+
+  if (isErr && logPath) {
+    const tip = document.createElement('div');
+    tip.className = 'toast-tip';
+    const label = document.createElement('span');
+    label.textContent = '点击此报错直接复制日志路径：';
+    const code = document.createElement('code');
+    code.textContent = logPath;
+    tip.appendChild(label);
+    tip.appendChild(code);
+    main.appendChild(tip);
+  }
+  if (isErr) {
+    const actions = document.createElement('div');
+    actions.className = 'toast-actions';
+    const btnTxt = document.createElement('button');
+    btnTxt.type = 'button';
+    btnTxt.className = 'toast-btn';
+    btnTxt.textContent = '导出脱敏诊断报告 (.txt)';
+    btnTxt.onclick = (ev) => {
+      ev.stopPropagation();
+      exportDiagnostics('download', message, logPath);
+    };
+    const btnCopy = document.createElement('button');
+    btnCopy.type = 'button';
+    btnCopy.className = 'toast-btn';
+    btnCopy.textContent = '复制脱敏日志';
+    btnCopy.onclick = (ev) => {
+      ev.stopPropagation();
+      exportDiagnostics('clipboard', message, logPath);
+    };
+    actions.appendChild(btnTxt);
+    actions.appendChild(btnCopy);
+    main.appendChild(actions);
+  }
+  row.appendChild(main);
+
+  if (isErr) {
+    const closeBtn = document.createElement('button');
+    closeBtn.type = 'button';
+    closeBtn.className = 'toast-close';
+    closeBtn.textContent = '×';
+    closeBtn.title = '关闭';
+    closeBtn.setAttribute('aria-label', '关闭');
+    closeBtn.onclick = (ev) => {
+      ev.stopPropagation();
+      hideToast();
+    };
+    row.appendChild(closeBtn);
+  }
+
+  el.appendChild(row);
+  el.className = 'toast show ' + kind + (isErr && logPath ? ' clickable' : '');
+  if (isErr && logPath) {
+    el.title = '点击直接复制日志路径：' + logPath;
+    el.onclick = () => copyTextValue(logPath, '已复制日志路径：' + logPath);
+  }
+
+  const autoHideMs = isErr ? 15000 : 3400;
+  if (isErr) {
+    el.onmouseenter = () => clearTimeout(el._timer);
+    el.onmouseleave = () => {
+      if (el.classList.contains('show')) scheduleToastHide(5000);
+    };
+  }
+  scheduleToastHide(autoHideMs);
+}
+
+function showErrorToast(errOrMsg, category) {
+  if (errOrMsg && typeof errOrMsg === 'object') {
+    const payload = errOrMsg.payload || {};
+    toast(errOrMsg.message || payload.message || '操作失败', 'err', {
+      logPath: payload.log_path || '',
+      category: category || '',
+    });
+    return;
+  }
+  toast(String(errOrMsg || '操作失败'), 'err', { category: category || '' });
+}
+
+function appendDiagnosticMiniButtons(container, message, logPath) {
+  if (!container) return;
+  const bar = document.createElement('div');
+  bar.className = 'err-mini-actions';
+  const btnTxt = document.createElement('button');
+  btnTxt.type = 'button';
+  btnTxt.className = 'err-mini-btn';
+  btnTxt.textContent = '导出脱敏诊断报告 (.txt)';
+  btnTxt.onclick = (ev) => {
+    ev.stopPropagation();
+    exportDiagnostics('download', message, logPath);
+  };
+  const btnCopy = document.createElement('button');
+  btnCopy.type = 'button';
+  btnCopy.className = 'err-mini-btn';
+  btnCopy.textContent = '复制脱敏日志';
+  btnCopy.onclick = (ev) => {
+    ev.stopPropagation();
+    exportDiagnostics('clipboard', message, logPath);
+  };
+  bar.appendChild(btnTxt);
+  bar.appendChild(btnCopy);
+  container.appendChild(bar);
+}
+
+function bindCopyableError(el, message, explicitPath, category) {
+  if (!el) return '';
+  const logPath = resolveErrorLogPath(message, explicitPath, category);
+  if (!logPath) {
+    el.classList.remove('err-copyable');
+    el.onclick = null;
+    el.title = '';
+    return '';
+  }
+  el.classList.add('err-copyable');
+  el.title = '点击直接复制日志路径：' + logPath;
+  el.onclick = () => copyTextValue(logPath, '已复制日志路径：' + logPath);
+  return logPath;
+}
+
+async function exportDiagnostics(mode, errorMessage, logPath) {
+  try {
+    const res = await api('/__gateway/diagnostics/export', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({
+        mode: 'text',
+        error_message: String(errorMessage || ''),
+        log_path: String(logPath || ''),
+      }),
+    });
+    const content = String(res.content || '');
+    const filename = res.filename || 'egg-relay-diagnostic.txt';
+    if (mode === 'clipboard') {
+      await copyTextValue(content, `已复制脱敏诊断日志（${res.chars || content.length} 字符），可直接粘贴到 Discord`);
+      return;
+    }
+    if (window.Blob && window.URL && URL.createObjectURL) {
+      const blob = new Blob([content], {type: 'text/plain;charset=utf-8'});
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = filename;
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      setTimeout(() => URL.revokeObjectURL(url), 1500);
+      toast(`已导出脱敏诊断报告：${filename}（可直接发到 Discord）`, 'ok');
+    } else {
+      const qs = new URLSearchParams({
+        error_message: String(errorMessage || ''),
+        log_path: String(logPath || ''),
+      });
+      location.href = '/__gateway/diagnostics/download?' + qs.toString();
+    }
+  } catch (err) {
+    showErrorToast(err, 'gateway');
+  }
+}
 
 function getCookie(name) {
   const m = document.cookie.match(new RegExp('(?:^|; )' + name + '=([^;]*)'));
@@ -236,8 +545,16 @@ async function api(url, opt = {}) {
   }
   if (!r.ok) {
     let msg = 'HTTP ' + r.status;
-    try { const j = await r.json(); msg = j.message || (j.error && j.error.message) || msg; } catch {}
-    throw new Error(msg);
+    let payload = {};
+    try {
+      const j = await r.json();
+      payload = j && typeof j === 'object' ? j : {};
+      msg = payload.message || (payload.error && payload.error.message) || msg;
+    } catch {}
+    const err = new Error(msg);
+    err.status = r.status;
+    err.payload = payload;
+    throw err;
   }
   return r.json();
 }
@@ -320,21 +637,23 @@ function switchTab(tab, upPath) {
   if (mainEl) mainEl.classList.remove('upstream-mode');
   document.querySelectorAll('.nav-btn').forEach(b => b.classList.toggle('active', b.dataset.tab === tab));
   document.querySelectorAll('main > section').forEach(s => s.classList.toggle('hidden', s.id !== 'tab-' + tab));
-  if (tab === 'overview') loadOverview();
+  if (tab === 'overview') loadOverview().catch(err => showErrorToast(err, 'gateway'));
   if (tab === 'tokens') loadTokens();
   if (tab === 'logs') loadLogs();
   if (tab === 'friend') loadFriend();
   if (tab === 'cache') loadCache();
 }
-function run(fn) {
+function run(fn, category = 'gateway') {
   return async (...args) => {
     try { await fn(...args); }
-    catch (err) { alert(err && err.message ? err.message : String(err)); }
+    catch (err) { showErrorToast(err, category); }
   };
 }
 document.querySelectorAll('.nav-btn').forEach(b => b.addEventListener('click', run(() => switchTab(b.dataset.tab, b.dataset.upPath))));
 $('btn-ov-refresh').addEventListener('click', run(loadOverview));
 $('btn-ov-accounts').addEventListener('click', () => switchTab('upstream', '/accounts'));
+$('btn-ov-diag-download').addEventListener('click', () => exportDiagnostics('download', '', ''));
+$('btn-ov-diag-copy').addEventListener('click', () => exportDiagnostics('clipboard', '', ''));
 $('btn-ov-logs').addEventListener('click', () => switchTab('logs'));
 $('btn-up-reload').addEventListener('click', () => {
   const frame = $('upstream-frame');
@@ -361,6 +680,9 @@ async function loadOverview() {
   const st = h.stats || {};
   const ls = l.stats || {};
   const ch = h.cache || {};
+  if (h.paths && typeof h.paths === 'object') {
+    _diagPaths = {..._diagPaths, ...h.paths};
+  }
   $('ov-stats').innerHTML = [
     ['总请求', st.requests ?? 0],
     ['非流/SSE 保活', `${st.keepalive_nonstream ?? 0} / ${st.keepalive_stream ?? 0}`],
@@ -370,15 +692,21 @@ async function loadOverview() {
 
   const ubox = $('ov-upstream-box');
   if (!u || !u.reachable) {
+    const upErr = (u && u.error) ? String(u.error) : '';
     ubox.innerHTML = `
       <div class="row" style="justify-content:space-between">
-        <div>
+        <div style="flex:1;min-width:220px">
           <strong>本地反代上游 (aistudio-api)</strong>
           <span class="tag err" style="margin-left:8px">未连通</span>
-          <div style="font-size:12px;color:var(--muted);margin-top:6px">地址：<span class="mono">${esc((u && u.upstream) || h.upstream || '-')}</span>${u && u.error ? ' · ' + esc(u.error) : ''}</div>
+          <div style="font-size:12px;color:var(--muted);margin-top:6px">地址：<span class="mono">${esc((u && u.upstream) || h.upstream || '-')}</span>${upErr ? ' · ' + esc(upErr) : ''}</div>
+          ${upErr ? '<div id="ov-up-err-box" class="err-box err-copyable"><div>' + esc(upErr) + '</div><span class="err-copy-hint">点击复制日志路径</span></div>' : ''}
         </div>
         <button class="btn" id="btn-ov-up-open">打开上游面板</button>
       </div>`;
+    if (upErr && $('ov-up-err-box')) {
+      const lp = bindCopyableError($('ov-up-err-box'), upErr, '', 'upstream');
+      appendDiagnosticMiniButtons($('ov-up-err-box'), upErr, lp);
+    }
   } else {
     const authHint = u.auth_enabled
       ? (u.auth_ok === false ? '<span class="tag warn">需在上游面板输入管理密码</span>' : '<span class="tag ok">已自动鉴权连通</span>')
@@ -713,6 +1041,10 @@ async function loadFriend() {
     abox.innerHTML = '<div style="color:var(--muted);font-size:13px">管理入口：当前浏览器地址 + /admin</div>';
   }
 
+  if (q && typeof q === 'object') {
+    if (q.log_path) _diagPaths.quick_gw_log = q.log_path;
+    if (q.logs_dir) _diagPaths.logs_dir = q.logs_dir;
+  }
   const fixedText = s.url
     ? s.url
     : (s.slug
@@ -726,12 +1058,13 @@ async function loadFriend() {
         ? '<span class="tag warn" id="quick-reg-badge" style="margin-left:8px">未注册</span>'
         : '<span class="tag" id="quick-reg-badge" style="margin-left:8px;background:#f3f4f6;color:var(--muted)">未运行</span>');
   const errHint = q.last_error
-    ? `<div id="quick-last-err" style="font-size:12px;color:var(--err);margin-top:4px">最近隧道错误：${esc(q.last_error)}</div>`
+    ? `<div id="quick-last-err" class="err-box err-copyable"><div><b>最近隧道错误：</b>${esc(q.last_error)}</div><span class="err-copy-hint">点击此报错直接复制日志路径</span></div>`
     : '';
   $('friend-box').innerHTML = `
     <div style="margin-bottom:10px"><strong>朋友 API 分发入口</strong></div>
     <p><b>固定域名当前入口：</b><span class="mono">${esc(fixedText)}</span></p>
-    <p><b>临时隧道当前地址：</b><span class="mono" id="quick-url-val">${esc(quickText)}</span>${regBadge}${errHint}</p>
+    <p><b>临时隧道当前地址：</b><span class="mono" id="quick-url-val">${esc(quickText)}</span>${regBadge}</p>
+    ${errHint}
     <div class="row" style="margin-top:12px">
       <select id="quick-proto" title="cloudflared 传输协议">
         <option value="auto" ${curProto === 'auto' ? 'selected' : ''}>协议：自动 (auto)</option>
@@ -743,22 +1076,33 @@ async function loadFriend() {
       <button class="btn" id="btn-quick-copy">复制临时地址</button>
       <button class="btn danger" id="btn-quick-stop">停止临时隧道</button>
     </div>
-    <div id="friend-msg" style="margin-top:10px;font-size:13px;color:var(--muted)"></div>`;
-  $('btn-slug-rotate').addEventListener('click', run(rotateSlug));
-  $('btn-quick-rotate').addEventListener('click', run(rotateQuickUrl));
-  $('btn-quick-stop').addEventListener('click', run(stopQuickTunnel));
+    <div id="friend-msg" style="margin-top:10px;font-size:13px;color:var(--muted)"></div>
+    <div class="diag-bar">
+      <span style="font-size:12px;color:var(--muted)">隧道 / 服务排障：若 <span class="mono">quick-gw.log</span> 卡在请求 <span class="mono">trycloudflare.com</span> 超时，请开启代理 TUN 模式、在分流规则中让 <span class="mono">trycloudflare.com</span> 走代理，或设置 <span class="mono">GATEWAY_CLOUDFLARED_PROXY</span>。</span>
+      <div class="row">
+        <button class="btn" id="btn-diag-download">导出脱敏诊断报告 (.txt)</button>
+        <button class="btn" id="btn-diag-copy">复制脱敏日志</button>
+      </div>
+    </div>`;
+  if (q.last_error && $('quick-last-err')) {
+    const qPath = bindCopyableError($('quick-last-err'), q.last_error, q.log_path || '', 'tunnel');
+    appendDiagnosticMiniButtons($('quick-last-err'), q.last_error, qPath);
+  }
+  $('btn-diag-download').addEventListener('click', () => exportDiagnostics('download', q.last_error || '', q.log_path || _diagPaths.quick_gw_log || ''));
+  $('btn-diag-copy').addEventListener('click', () => exportDiagnostics('clipboard', q.last_error || '', q.log_path || _diagPaths.quick_gw_log || ''));
+  $('btn-slug-rotate').addEventListener('click', run(rotateSlug, 'gateway'));
+  $('btn-quick-rotate').addEventListener('click', run(rotateQuickUrl, 'tunnel'));
+  $('btn-quick-stop').addEventListener('click', run(stopQuickTunnel, 'tunnel'));
   $('btn-quick-copy').addEventListener('click', () => {
     const val = ($('quick-url-val').textContent || '').trim();
     const msg = $('friend-msg');
     if (!val.startsWith('http')) {
+      msg.className = '';
       msg.style.color = 'var(--err)';
       msg.textContent = '当前没有可复制的临时地址，请先点击「生成 / 换一个临时域名」。';
       return;
     }
-    navigator.clipboard.writeText(val).then(() => {
-      msg.style.color = 'var(--ok)';
-      msg.textContent = '已复制: ' + val;
-    });
+    copyTextValue(val, '已复制临时地址: ' + val);
   });
 }
 
@@ -768,6 +1112,9 @@ async function rotateQuickUrl() {
   const old = btn.textContent;
   btn.disabled = true;
   btn.textContent = '正在申请临时隧道...';
+  msg.className = '';
+  msg.onclick = null;
+  msg.title = '';
   msg.style.color = 'var(--muted)';
   msg.textContent = '正在连接 Cloudflare 申请 *.trycloudflare.com 临时地址（最长约 20 秒）...';
   const protoSel = $('quick-proto');
@@ -789,6 +1136,27 @@ async function rotateQuickUrl() {
       $('friend-msg').style.color = 'var(--ok)';
       $('friend-msg').textContent = '新临时地址已就绪: ' + d.api_url + (d.protocol ? ` (${d.protocol})` : '') + (d.portal_url ? ' （私密入口已同步更新）' : '');
     }
+  } catch (err) {
+    const errText = (err && err.message) ? err.message : String(err || '申请临时隧道失败');
+    const explicitLog = (err && err.payload && err.payload.log_path) ? err.payload.log_path : '';
+    const m = $('friend-msg');
+    if (m) {
+      m.className = 'err-box err-copyable';
+      m.style.color = '';
+      m.innerHTML = '';
+      const txt = document.createElement('div');
+      txt.textContent = errText;
+      m.appendChild(txt);
+      const lp = bindCopyableError(m, errText, explicitLog, 'tunnel');
+      if (lp) {
+        const hint = document.createElement('span');
+        hint.className = 'err-copy-hint';
+        hint.textContent = '点击此报错直接复制日志路径：' + lp;
+        m.appendChild(hint);
+      }
+      appendDiagnosticMiniButtons(m, errText, lp);
+    }
+    throw err;
   } finally {
     if ($('btn-quick-rotate')) {
       $('btn-quick-rotate').disabled = false;
@@ -835,7 +1203,7 @@ async function loadCache() {
   box.querySelectorAll('.js-cdel').forEach(btn => {
     const e = entries[Number(btn.dataset.idx)];
     if (!e) return;
-    btn.addEventListener('click', () => deleteOneCache(e.key_id, e.model));
+    btn.addEventListener('click', run(() => deleteOneCache(e.key_id, e.model)));
   });
 }
 
@@ -850,7 +1218,7 @@ async function clearAllCache() {
   loadCache();
 }
 
-loadOverview();
+loadOverview().catch(err => showErrorToast(err, 'gateway'));
 </script>
 </body>
 </html>
