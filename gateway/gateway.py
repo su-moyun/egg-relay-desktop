@@ -204,7 +204,9 @@ CLOUDFLARED_EXE = Path(
     os.getenv("GATEWAY_CLOUDFLARED_EXE", "cloudflared")
 )
 QUICK_TUNNEL_TARGET = f"http://127.0.0.1:{GATEWAY_PORT}"
-_QUICK_URL_RE = re.compile(r"https://[a-z0-9-]+\.trycloudflare\.com")
+_QUICK_URL_RE = re.compile(
+    r"https://(?!(?:api|www|update)\.trycloudflare\.com)[a-z0-9-]+\.trycloudflare\.com"
+)
 _QUICK_PROC: subprocess.Popen[bytes] | None = None
 
 _HOP = {
@@ -1640,6 +1642,7 @@ _QUICK_ERR_MARKERS = (
     "failed to request quick Tunnel",
     "failed to dial to edge",
     "Failed to dial a quic connection",
+    "QUIC connection failed",
     "no recent network activity",
     "context deadline exceeded",
     "no such host",
@@ -1794,6 +1797,8 @@ def _inspect_quick_log(log_file: Path | None = None) -> dict[str, Any]:
     json_reg_protocols: list[str] = []
     suggested_protocol = ""
     quic_error_count = 0
+    udp_precheck_fail = False
+    tcp_precheck_pass = False
     last_error = ""
 
     for raw_line in combined_text.splitlines():
@@ -1806,6 +1811,8 @@ def _inspect_quick_log(log_file: Path | None = None) -> dict[str, Any]:
             status = str(obj.get("status") or "").strip().lower()
             err_val = str(obj.get("error") or "").strip()
             msg_val = str(obj.get("message") or "").strip()
+            component_val = str(obj.get("component") or "").strip()
+            details_val = str(obj.get("details") or "").strip()
             sugg_val = str(obj.get("suggested_protocol") or "").strip().lower()
             proto_val = str(obj.get("protocol") or "").strip().lower()
 
@@ -1813,8 +1820,13 @@ def _inspect_quick_log(log_file: Path | None = None) -> dict[str, Any]:
                 json_reg_protocols.append(proto_val)
             if sugg_val in ("quic", "http2"):
                 suggested_protocol = sugg_val
+            comp_low = component_val.lower()
+            if "udp" in comp_low and status in ("fail", "failed", "error"):
+                udp_precheck_fail = True
+            if "tcp" in comp_low and status in ("pass", "ok", "success"):
+                tcp_precheck_pass = True
 
-            combined_msg = f"{msg_val} {err_val}".lower()
+            combined_msg = f"{msg_val} {err_val} {details_val}".lower()
             if any(
                 k in combined_msg
                 for k in (
@@ -1830,8 +1842,11 @@ def _inspect_quick_log(log_file: Path | None = None) -> dict[str, Any]:
             if is_real_err or is_status_fail:
                 if msg_val and err_val and err_val not in msg_val:
                     summary = f"{msg_val}: {err_val}"
+                elif component_val and (details_val or status):
+                    prefix = f"{msg_val} ({component_val})" if msg_val else component_val
+                    summary = f"{prefix}: {details_val or status}"
                 else:
-                    summary = err_val or msg_val
+                    summary = err_val or details_val or msg_val
                 if sugg_val in ("quic", "http2") and "suggested_protocol" not in summary:
                     summary = (
                         f"{summary} (suggested_protocol={sugg_val})"
@@ -1884,6 +1899,7 @@ def _inspect_quick_log(log_file: Path | None = None) -> dict[str, Any]:
         "connections": connections,
         "protocol": protocol,
         "suggested_protocol": suggested_protocol,
+        "udp_fail_tcp_pass": bool(udp_precheck_fail and tcp_precheck_pass),
         "quic_error_count": quic_error_count,
         "last_error": last_error,
     }
@@ -2093,6 +2109,7 @@ def _wait_quick_url(timeout: float = 20.0, log_file: Path | None = None) -> str:
             and not info["registered"]
             and (
                 info.get("suggested_protocol") == "http2"
+                or bool(info.get("udp_fail_tcp_pass"))
                 or int(info.get("quic_error_count") or 0) >= 2
             )
         ):
@@ -2138,6 +2155,7 @@ def _auto_fallback_protocol(last_error: str) -> str | None:
         for k in (
             "failed to dial to edge with quic",
             "failed to dial a quic connection",
+            "quic connection failed",
             "no recent network activity",
             "quic",
             "udp",
@@ -2188,16 +2206,20 @@ def _rotate_quick_tunnel(
 
     new_proc = _QUICK_PROC
     t0 = time.monotonic()
-    first_timeout = 14.0 if auto_mode else 20.0
+    first_timeout = 15.0 if auto_mode else 20.0
     url = _wait_quick_url(first_timeout, log_file=used_log)
     if not url:
         _sync_quick_stderr_to_log(used_log)
     info = _inspect_quick_log(used_log)
     round1_err = info.get("last_error") or ""
 
-    # 配置为 auto 且未显式强制协议时，遇到连接/TLS EOF 或 QUIC/UDP 失败（含 JSON precheck suggested_protocol）自动切换协议重试一次
+    # 配置为 auto 且未显式强制协议时，遇到连接/TLS EOF 或 QUIC/UDP 失败（含 JSON precheck suggested_protocol / UDP fail + TCP pass）自动切换协议重试一次
     if not url and auto_mode:
-        fallback_proto = info.get("suggested_protocol") or _auto_fallback_protocol(round1_err)
+        fallback_proto = (
+            info.get("suggested_protocol")
+            or ("http2" if info.get("udp_fail_tcp_pass") else "")
+            or _auto_fallback_protocol(round1_err)
+        )
         if fallback_proto and fallback_proto != _ACTIVE_QUICK_PROTOCOL:
             if new_proc is not None and new_proc is not old_proc:
                 _terminate_proc(new_proc)
@@ -2206,7 +2228,7 @@ def _rotate_quick_tunnel(
                 new_proc = _QUICK_PROC
                 used_log = used_log2
                 elapsed = time.monotonic() - t0
-                retry_timeout = max(12.0, min(18.0, 30.0 - elapsed))
+                retry_timeout = max(15.0, min(20.0, 35.0 - elapsed))
                 url = _wait_quick_url(retry_timeout, log_file=used_log)
                 if not url:
                     _sync_quick_stderr_to_log(used_log)
@@ -2241,9 +2263,9 @@ def _rotate_quick_tunnel(
         elif is_trycloudflare_stall:
             msg = (
                 "20 秒内没拿到新临时地址（卡在请求 trycloudflare.com："
-                "网关启动 cloudflared 时默认清空代理并设 NO_PROXY=*，若直连 api.trycloudflare.com 被阻断，"
-                "请开启代理 TUN 模式、在分流规则中让 trycloudflare.com 走代理，"
-                "或设置 GATEWAY_CLOUDFLARED_PROXY）"
+                "cloudflared 原生不读取 HTTP_PROXY，需依赖 TUN 模式且确保代理规则未设置 "
+                "PROCESS-NAME,cloudflared.exe,DIRECT 或直连 trycloudflare.com；"
+                "特殊环境下也可尝试配置 GATEWAY_CLOUDFLARED_PROXY）"
             )
         elif proc_rc is not None and not last_err:
             msg = (

@@ -2552,17 +2552,36 @@ class TestQuickTunnelJsonAndStderrFix(unittest.TestCase):
         log_file.write_text(
             '{"level":"info","message":"Requesting new quick Tunnel on trycloudflare.com..."}\n'
             '{"level":"info","message":"|  https://json-quic.trycloudflare.com  |"}\n'
-            '{"level":"error","error":"failed to dial to edge with quic: timeout: no recent network activity","connIndex":0,"message":"Failed to dial a quic connection"}\n'
-            '{"level":"info","hard_fail":false,"suggested_protocol":"http2","status":"fail","message":"precheck complete"}\n',
+            '{"level":"error","event":0,"ip":"198.18.0.59","connIndex":0,"error":"failed to dial to edge with quic: timeout: no recent network activity","message":"Failed to dial a quic connection"}\n'
+            '{"level":"info","component":"UDP Connectivity","status":"fail","details":"QUIC connection failed","message":"precheck"}\n'
+            '{"level":"info","component":"TCP Connectivity","status":"pass","details":"HTTP/2 connection successful","message":"precheck"}\n'
+            '{"level":"info","hard_fail":false,"suggested_protocol":"http2","message":"precheck complete"}\n',
             encoding="utf-8",
         )
-        info = gateway._inspect_quick_log(log_file)
-        self.assertEqual(info["url"], "https://json-quic.trycloudflare.com")
-        self.assertFalse(info["registered"])
-        self.assertEqual(info["suggested_protocol"], "http2")
-        self.assertEqual(info["quic_error_count"], 1)
-        self.assertIn("failed to dial to edge with quic", info["last_error"])
-        self.assertIn("no recent network activity", info["last_error"])
+        orig_log = gateway.QUICK_LOG_FILE
+        orig_active_log = gateway._ACTIVE_QUICK_LOG
+        gateway.QUICK_LOG_FILE = log_file
+        gateway._ACTIVE_QUICK_LOG = log_file
+        try:
+            info = gateway._inspect_quick_log(log_file)
+            self.assertEqual(info["url"], "https://json-quic.trycloudflare.com")
+            self.assertFalse(info["registered"])
+            self.assertEqual(info["suggested_protocol"], "http2")
+            self.assertTrue(info["udp_fail_tcp_pass"])
+            self.assertEqual(info["quic_error_count"], 1)
+            self.assertIn("failed to dial to edge with quic", info["last_error"])
+            self.assertIn("no recent network activity", info["last_error"])
+            diag = gateway.build_diagnostic_report()
+            self.assertNotIn("Quick Tunnel 最近错误: 无", diag)
+            self.assertIn("failed to dial to edge with quic", diag)
+        finally:
+            gateway.QUICK_LOG_FILE = orig_log
+            gateway._ACTIVE_QUICK_LOG = orig_active_log
+
+        self.assertEqual(
+            gateway._auto_fallback_protocol("precheck (UDP Connectivity): QUIC connection failed"),
+            "http2",
+        )
 
         self.assertEqual(
             gateway._auto_fallback_protocol(
@@ -2624,7 +2643,19 @@ class TestQuickTunnelJsonAndStderrFix(unittest.TestCase):
             self.assertEqual(got, "")
             self.assertLess(time.monotonic() - t0, 1.0)
 
-            # 情况 2：连续两次 Failed to dial a quic connection 也提前结束首轮等待
+            # 情况 2：UDP Connectivity fail + TCP Connectivity pass 也可触发提前结束首轮等待
+            log_file.write_text(
+                '{"level":"info","message":"|  https://udp-tcp-precheck.trycloudflare.com  |"}\n'
+                '{"level":"info","component":"UDP Connectivity","status":"fail","details":"QUIC connection failed","message":"precheck"}\n'
+                '{"level":"info","component":"TCP Connectivity","status":"pass","details":"HTTP/2 connection successful","message":"precheck"}\n',
+                encoding="utf-8",
+            )
+            t_pre = time.monotonic()
+            got_pre = gateway._wait_quick_url(timeout=10.0, log_file=log_file)
+            self.assertEqual(got_pre, "")
+            self.assertLess(time.monotonic() - t_pre, 1.0)
+
+            # 情况 3：连续两次 Failed to dial a quic connection 也提前结束首轮等待
             log_file.write_text(
                 '{"level":"info","message":"|  https://two-quic.trycloudflare.com  |"}\n'
                 '{"level":"error","error":"failed to dial to edge with quic: timeout","message":"Failed to dial a quic connection"}\n'
@@ -2724,6 +2755,9 @@ class TestQuickTunnelJsonAndStderrFix(unittest.TestCase):
             self.assertIn("failed to request quick Tunnel", err)
             self.assertIn("context deadline exceeded", err)
             self.assertIn("trycloudflare.com", err)
+            self.assertIn("PROCESS-NAME,cloudflared.exe,DIRECT", err)
+            self.assertIn("最长约 35~40 秒", gateway.admin_ui.ADMIN_HTML)
+            self.assertIn("PROCESS-NAME,cloudflared.exe,DIRECT", gateway.admin_ui.ADMIN_HTML)
             merged_log = log_file.read_text(encoding="utf-8")
             self.assertIn("--- captured cloudflared stderr ---", merged_log)
             self.assertIn("failed to request quick Tunnel", merged_log)

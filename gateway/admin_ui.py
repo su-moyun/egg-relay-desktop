@@ -1492,7 +1492,7 @@ async function loadFriend() {
     </div>
     <div id="friend-msg" style="margin-top:10px;font-size:13px;color:var(--muted)"></div>
     <div class="diag-bar">
-      <span style="font-size:12px;color:var(--muted)">隧道 / 服务排障：若 <span class="mono">quick-gw.log</span> 卡在请求 <span class="mono">trycloudflare.com</span> 超时，请开启代理 TUN 模式、在分流规则中让 <span class="mono">trycloudflare.com</span> 走代理，或设置 <span class="mono">GATEWAY_CLOUDFLARED_PROXY</span>。</span>
+      <span style="font-size:12px;color:var(--muted)">隧道 / 服务排障：若 <span class="mono">quick-gw.log</span> 卡在请求 <span class="mono">trycloudflare.com</span> 超时，注意 <span class="mono">cloudflared</span> 原生不读取 HTTP_PROXY，需开启代理 TUN 模式并确保规则未设置 <span class="mono">PROCESS-NAME,cloudflared.exe,DIRECT</span> 或直连 <span class="mono">trycloudflare.com</span>。</span>
       <div class="row">
         <button class="btn" id="btn-diag-download">导出脱敏诊断报告 (.txt)</button>
         <button class="btn" id="btn-diag-copy">复制脱敏日志</button>
@@ -1530,7 +1530,7 @@ async function rotateQuickUrl() {
   msg.onclick = null;
   msg.title = '';
   msg.style.color = 'var(--muted)';
-  msg.textContent = '正在连接 Cloudflare 申请 *.trycloudflare.com 临时地址（最长约 20 秒）...';
+  msg.textContent = '正在连接 Cloudflare 申请 *.trycloudflare.com 临时地址（最长约 35~40 秒，auto 模式失败会自动切换协议重试）...';
   const protoSel = $('quick-proto');
   const proto = protoSel ? protoSel.value : '';
   try {
