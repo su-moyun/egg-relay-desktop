@@ -566,3 +566,71 @@ async def test_rotate_google_cookies_and_sibling_sync(tmp_path):
         assert session.active_context.cookies["__Secure-1PSIDTS"] == "rotated_ts_999"
     finally:
         await mock_client.aclose()
+
+
+def test_parse_benefit_tier_response_distinguishes_trial_tiers():
+    from aistudio_api.infrastructure.account.cookie_parser import (
+        get_tier_header_value,
+        is_trial_tier,
+        normalize_benefit_tier,
+        parse_benefit_tier_response,
+    )
+
+    assert parse_benefit_tier_response("[1,null,0]") == "Pro_Trial"
+    assert parse_benefit_tier_response([1, None, False]) == "Pro_Trial"
+    assert parse_benefit_tier_response([1, None, 1]) == "Pro"
+    assert parse_benefit_tier_response([1]) == "Pro"
+    assert parse_benefit_tier_response([2, None, 0]) == "Ultra_Trial"
+    assert parse_benefit_tier_response([2, None, 1]) == "Ultra"
+    assert parse_benefit_tier_response([0, None, 0]) == "Free"
+
+    assert normalize_benefit_tier("pro-t") == "Pro_Trial"
+    assert normalize_benefit_tier("Pro Trial") == "Pro_Trial"
+    assert is_trial_tier("Pro_Trial") is True
+    assert is_trial_tier("Pro") is False
+    assert get_tier_header_value("Pro_Trial") == "TIER1"
+
+
+def test_model_discovery_parses_trial_blocked_and_gates_pro_trial(monkeypatch, tmp_path):
+    from aistudio_api.infrastructure.gateway.model_defaults import invalidate_config_cache
+    from aistudio_api.infrastructure.gateway.model_discovery import ModelDiscoveryService
+
+    repo_cfg = (
+        __import__("pathlib").Path(__file__).resolve().parents[2] / "config.yaml"
+    )
+    monkeypatch.setenv("AISTUDIO_CONFIG_FILE", str(repo_cfg))
+    invalidate_config_cache()
+
+    svc = ModelDiscoveryService()
+    neon_item = [None] * 96
+    neon_item[0] = "models/gemini-4-neon"
+    neon_item[3] = "Gemini Neon"
+    neon_item[7] = ["generateContent"]
+    neon_item[77] = 2
+    neon_item[82] = [1, 3]
+    neon_item[95] = 1
+
+    pro31_item = [None] * 86
+    pro31_item[0] = "models/gemini-3.1-pro-preview"
+    pro31_item[3] = "Gemini 3.1 Pro Preview"
+    pro31_item[7] = ["generateContent"]
+    pro31_item[77] = 2
+    pro31_item[82] = [1, 3]
+
+    helium_item = [None] * 86
+    helium_item[0] = "models/gemini-helium"
+    helium_item[3] = "Gemini Helium"
+    helium_item[7] = ["generateContent"]
+
+    parsed = svc._parse_raw_models([[neon_item, pro31_item, helium_item]])
+    svc._cached_models = parsed
+    by_id = {m["id"]: m for m in parsed}
+    assert by_id["gemini-4-neon"]["trialBlocked"] is True
+    assert by_id["gemini-3.1-pro-preview"]["trialBlocked"] is False
+    assert by_id["gemini-helium"]["trialBlocked"] is False
+
+    assert svc.is_model_allowed_for_tier("gemini-4-neon", "Pro_Trial") is False
+    assert svc.is_model_allowed_for_tier("gemini-4-neon", "Pro") is True
+    assert svc.is_model_allowed_for_tier("gemini-3.1-pro-preview", "Pro_Trial") is True
+    assert svc.is_model_allowed_for_tier("gemini-helium", "Free") is True
+    assert svc.is_model_allowed_for_tier("gemini-helium", "Pro_Trial") is True

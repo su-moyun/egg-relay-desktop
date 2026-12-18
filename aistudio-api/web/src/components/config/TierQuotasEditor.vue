@@ -35,7 +35,7 @@ const emit = defineEmits<{
   'update:tierQuotas': [val: TierQuotasConfig]
 }>()
 
-const STANDARD_TIERS = ['Free', 'Plus', 'Pro', 'Ultra', 'Ultra_20X']
+const STANDARD_TIERS = ['Free', 'Plus', 'Pro_Trial', 'Pro', 'Ultra', 'Ultra_20X']
 
 const TOKEN_PRESETS = [
   { label: '500万', value: 5_000_000 },
@@ -43,12 +43,13 @@ const TOKEN_PRESETS = [
   { label: '1300万', value: 13_000_000 },
   { label: '1500万', value: 15_000_000 },
   { label: '2500万', value: 25_000_000 },
+  { label: '3500万', value: 35_000_000 },
   { label: '不限', value: null },
 ]
 
 const tierNames = computed(() => {
   const keys = Object.keys(props.tierQuotas || {}).filter((k) => k !== 'overrides')
-  return keys.length ? keys : ['Free', 'Plus', 'Pro', 'Ultra', 'Ultra_20X']
+  return keys.length ? keys : ['Free', 'Plus', 'Pro_Trial', 'Pro', 'Ultra', 'Ultra_20X']
 })
 
 const selectedTier = ref<string>(tierNames.value[0] || 'Free')
@@ -418,6 +419,7 @@ function handleDeleteOverride(modelId: string) {
                   :class="[
                     tName.startsWith('Ultra') ? 'bg-purple-50 text-purple-800 border-purple-200' :
                     tName === 'Pro' ? 'bg-amber-50 text-amber-800 border-amber-200' :
+                    tName === 'Pro_Trial' ? 'bg-amber-50/70 text-amber-700 border-amber-300 border-dashed' :
                     tName === 'Plus' ? 'bg-emerald-50 text-emerald-800 border-emerald-200' :
                     'bg-gray-100 text-gray-700 border-gray-200',
                   ]"

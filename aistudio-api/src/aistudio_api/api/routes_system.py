@@ -224,6 +224,7 @@ async def stats_quotas(
         "gemini-4-carbon",
         "gemini-4-neon",
         "gemini-4-hydrogen",
+        "gemini-helium",
         "gemini-3.1-pro-preview",
         "gemini-3.8-flash",
         "gemini-3.6-flash",
@@ -510,48 +511,164 @@ class ConfigYamlUpdateRequest(BaseModel):
 
 async def _grouped_discovered_models(
     runtime_state: RuntimeState,
+    *,
+    force_refresh: bool = False,
 ) -> tuple[list[dict[str, object]], int]:
-    """发现并按版本号倒序分组基础模型列表，供设置页多个接口复用。"""
+    """发现并按代际/版本号倒序分组基础模型列表，供设置页多个接口复用。"""
+    from aistudio_api.application import model_catalog
     from aistudio_api.application.model_alias import split_model_alias
     from aistudio_api.infrastructure.gateway.model_discovery import model_discovery
 
     session = runtime_state.client.session if runtime_state.client else None
-    discovered = await model_discovery.get_models(session=session)
-    bases: set[str] = set()
+    discovered = await model_discovery.get_models(
+        session=session, force_refresh=force_refresh
+    )
+    customs = model_catalog.load_custom_models()
+    bases: dict[str, dict[str, object]] = {}
     for item in discovered:
         raw = str(item.get("id") or item.get("name") or "")
         base = split_model_alias(raw)[0].removeprefix("models/")
-        if base:
-            bases.add(base)
-
-    def _version_of(name: str) -> str:
-        m = re.search(r"-(\d+(?:\.\d+)?)(?:-|$)", name)
-        return m.group(1) if m else "其他"
-
-    def _vkey(v: str) -> tuple[int, float]:
-        if v == "其他":
-            return (0, 0.0)
-        try:
-            return (1, float(v))
-        except ValueError:
-            return (0, 0.0)
+        if base and base not in bases:
+            bases[base] = item
 
     groups: dict[str, list[str]] = {}
+    sort_keys: dict[str, tuple[int, tuple[int, ...]]] = {}
     for b in sorted(bases):
-        groups.setdefault(_version_of(b), []).append(b)
-    ordered = sorted(groups.items(), key=lambda kv: _vkey(kv[0]), reverse=True)
+        ov_series = str((customs.get(b) or {}).get("series_override") or bases[b].get("seriesOverride") or "")
+        info = model_catalog.classify_model_version(b, override_series=ov_series or None)
+        ver = str(info["version"])
+        sort_keys[ver] = info["version_sort_key"]
+        groups.setdefault(ver, []).append(b)
+    ordered = sorted(groups.items(), key=lambda kv: sort_keys.get(kv[0], (0, (0,))), reverse=True)
     return [{"version": v, "models": ms} for v, ms in ordered], len(bases)
+
+
+async def _build_model_filter_catalog_payload(
+    runtime_state: RuntimeState,
+    *,
+    force_refresh: bool = False,
+) -> dict[str, object]:
+    from aistudio_api.application import model_catalog, model_filter
+    from aistudio_api.application.model_alias import split_model_alias
+    from aistudio_api.infrastructure.gateway.model_discovery import model_discovery
+
+    session = runtime_state.client.session if runtime_state.client else None
+    discovered = await model_discovery.get_models(
+        session=session, force_refresh=force_refresh
+    )
+    customs = model_catalog.load_custom_models()
+    starred_low = {m.lower() for m in model_catalog.load_starred_models()}
+    new_low = {m.lower() for m in model_catalog.inspect_new_models(discovered)}
+
+    by_base: dict[str, dict[str, object]] = {}
+    for item in discovered:
+        raw = str(item.get("id") or item.get("name") or "")
+        base = split_model_alias(raw)[0].removeprefix("models/")
+        if base and base not in by_base:
+            by_base[base] = item
+
+    ver_groups: dict[str, list[str]] = {}
+    ver_sort_keys: dict[str, tuple[int, tuple[int, ...]]] = {}
+    series_groups_map: dict[str, dict[str, object]] = {}
+    models_meta: list[dict[str, object]] = []
+
+    for b in sorted(by_base):
+        item = by_base[b]
+        c_entry = customs.get(b)
+        ov_series = str((c_entry or {}).get("series_override") or item.get("seriesOverride") or "")
+        sinfo = model_catalog.classify_model_version(b, override_series=ov_series or None)
+        ver = str(sinfo["version"])
+        ver_sort_keys[ver] = sinfo["version_sort_key"]
+        ver_groups.setdefault(ver, []).append(b)
+
+        skey = str(sinfo["series_key"])
+        sg = series_groups_map.setdefault(
+            skey,
+            {
+                "series_key": skey,
+                "label": str(sinfo["series_label"]),
+                "wildcard": skey,
+                "sort_key": sinfo["series_sort_key"],
+                "versions": set(),
+                "models": [],
+            },
+        )
+        sg["versions"].add(ver)  # type: ignore[union-attr]
+        sg["models"].append(b)  # type: ignore[union-attr]
+
+        rel_raw = (c_entry or {}).get("released_at") or item.get("releasedAt")
+        rel_at = int(rel_raw) if isinstance(rel_raw, (int, float)) and not isinstance(rel_raw, bool) else None
+        access_tiers = [
+            tier for tier in model_catalog.ALL_TIERS if model_discovery.is_model_allowed_for_tier(b, tier)
+        ]
+        models_meta.append(
+            {
+                "id": b,
+                "displayName": str((c_entry or {}).get("displayName") or item.get("displayName") or b),
+                "released_at": rel_at,
+                "version": ver,
+                "major_series": skey,
+                "series_label": str(sinfo["series_label"]),
+                "series_override": ov_series,
+                "is_starred": b.lower() in starred_low,
+                "is_new": b.lower() in new_low,
+                "is_custom": c_entry is not None,
+                "is_custom_only": bool(c_entry and c_entry.get("is_custom_only", True)),
+                "is_configured": model_catalog.is_model_explicitly_configured(b),
+                "trial_blocked": bool(item.get("trialBlocked")),
+                "access_tiers": access_tiers,
+                "in_whitelist": model_filter.is_allowed(b),
+            }
+        )
+
+    models_meta.sort(key=lambda m: (-(int(m["released_at"] or 0)), str(m["id"])))
+    ordered_versions = sorted(ver_groups.items(), key=lambda kv: ver_sort_keys.get(kv[0], (0, (0,))), reverse=True)
+    groups = [{"version": v, "models": ms} for v, ms in ordered_versions]
+
+    series_groups = []
+    for sg in sorted(series_groups_map.values(), key=lambda x: x["sort_key"], reverse=True):  # type: ignore[arg-type,return-value]
+        series_groups.append(
+            {
+                "series_key": sg["series_key"],
+                "label": sg["label"],
+                "wildcard": sg["wildcard"],
+                "versions": sorted(sg["versions"], key=lambda v: ver_sort_keys.get(v, (0, (0,))), reverse=True),  # type: ignore[arg-type]
+                "models": sorted(
+                    sg["models"],  # type: ignore[arg-type]
+                    key=lambda mid: (
+                        -next((int(mm["released_at"] or 0) for mm in models_meta if mm["id"] == mid), 0),
+                        mid,
+                    ),
+                ),
+            }
+        )
+
+    new_models = [m for m in models_meta if m["is_new"]]
+    templates = model_catalog.list_reference_candidates(discovered)
+
+    return {
+        "config": model_filter.load(),
+        "groups": groups,
+        "series_groups": series_groups,
+        "models_meta": models_meta,
+        "new_models": new_models,
+        "templates": templates,
+        "total_models": len(by_base),
+    }
 
 
 @protected_router.get("/thinking-config")
 async def get_thinking_config(
+    refresh: bool = False,
     runtime_state: RuntimeState = Depends(get_runtime_state),
 ) -> dict[str, object]:
     """读取按模型区分的思考强度配置 + 可选模型列表。"""
     from aistudio_api.application import thinking_settings
 
     cfg = thinking_settings.load()
-    model_groups, _ = await _grouped_discovered_models(runtime_state)
+    model_groups, _ = await _grouped_discovered_models(
+        runtime_state, force_refresh=refresh
+    )
     return {
         "default": cfg["default"],
         "models": cfg["models"],
@@ -599,12 +716,15 @@ async def put_search_config(payload: SearchConfigPayload) -> dict[str, object]:
 
 @protected_router.get("/account-acl")
 async def get_account_acl(
+    refresh: bool = False,
     runtime_state: RuntimeState = Depends(get_runtime_state),
 ) -> dict[str, object]:
     """账号 × 模型访问控制：返回全部账号、可选模型、以及当前限制。"""
     from aistudio_api.application import account_acl
 
-    model_groups, total_models = await _grouped_discovered_models(runtime_state)
+    model_groups, total_models = await _grouped_discovered_models(
+        runtime_state, force_refresh=refresh
+    )
 
     accounts: list[dict[str, object]] = []
     svc = runtime_state.account_service
@@ -662,23 +782,21 @@ async def clear_restricted(
 
 @protected_router.get("/model-filter")
 async def get_model_filter(
+    refresh: bool = False,
     runtime_state: RuntimeState = Depends(get_runtime_state),
 ) -> dict[str, object]:
-    """返回 OpenAI 模型白名单配置 + 全部可选模型（按版本分组）。"""
-    from aistudio_api.application import model_filter
-
-    groups, total_models = await _grouped_discovered_models(runtime_state)
-    return {
-        "config": model_filter.load(),
-        "groups": groups,
-        "total_models": total_models,
-    }
+    """返回 OpenAI 模型白名单配置 + 全量模型分组、出场时间元数据、新模型与参考模板。"""
+    return await _build_model_filter_catalog_payload(
+        runtime_state, force_refresh=refresh
+    )
 
 
 class ModelFilterConfig(BaseModel):
     mode: str = "versions"
     versions: list[str] = []
     models: list[str] = []
+    sort_by: str = "released_desc"
+    apply_order_to_v1: bool = False
 
 
 @protected_router.put("/model-filter")
@@ -687,9 +805,227 @@ async def put_model_filter(cfg: ModelFilterConfig) -> dict[str, object]:
     from aistudio_api.application import model_filter
 
     saved = model_filter.save(
-        {"mode": cfg.mode, "versions": cfg.versions, "models": cfg.models}
+        {
+            "mode": cfg.mode,
+            "versions": cfg.versions,
+            "models": cfg.models,
+            "sort_by": cfg.sort_by,
+            "apply_order_to_v1": cfg.apply_order_to_v1,
+        }
     )
     return {"ok": True, "config": saved}
+
+
+class ModelOnboardPayload(BaseModel):
+    model_id: str
+    display_name: str | None = None
+    description: str | None = None
+    series_override: str | None = None
+    released_at: int | None = None
+    is_custom: bool = False
+    add_to_whitelist: bool | None = True
+    access_tiers: list[str] = []
+    mode: str = "copy"
+    reference_model: str | None = None
+    quotas: dict[str, dict[str, object]] = {}
+    thinking_level: str | None = None
+    starred: bool | None = None
+
+
+class ModelStarPayload(BaseModel):
+    model_id: str
+    starred: bool
+
+
+class ModelDismissNewPayload(BaseModel):
+    model_ids: list[str] = []
+
+
+class ModelProbePayload(BaseModel):
+    model_id: str
+
+
+@protected_router.get("/models/catalog/{model_id:path}")
+async def get_model_catalog_profile(
+    model_id: str,
+    runtime_state: RuntimeState = Depends(get_runtime_state),
+) -> dict[str, object]:
+    """获取单个模型的实时画像与推荐参考模板（支持默认智能推荐 + 全量参考下拉）。"""
+    from aistudio_api.application import model_catalog
+    from aistudio_api.infrastructure.gateway.model_discovery import model_discovery
+
+    session = runtime_state.client.session if runtime_state.client else None
+    discovered = await model_discovery.get_models(session=session)
+    clean_id = model_id.strip().removeprefix("models/")
+    disc_item = next(
+        (
+            dict(x)
+            for x in discovered
+            if str(x.get("id") or x.get("name") or "").removeprefix("models/").lower()
+            == clean_id.lower()
+        ),
+        None,
+    )
+    profile = model_catalog.build_model_profile(clean_id, discovered_item=disc_item)
+    templates = model_catalog.list_reference_candidates(discovered, exclude_id=clean_id)
+    suggested_ref = model_catalog.suggest_default_reference(clean_id, discovered)
+    return {
+        "profile": profile,
+        "templates": templates,
+        "suggested_reference": suggested_ref,
+    }
+
+
+@protected_router.post("/models/onboard")
+async def post_model_onboard(
+    req: ModelOnboardPayload,
+    runtime_state: RuntimeState = Depends(get_runtime_state),
+) -> dict[str, object]:
+    """一键新增或编辑模型：同步保存自定义模型、权限、6层级配额、白名单、分类与标星模板。"""
+    from aistudio_api.application import model_catalog
+
+    try:
+        profile = model_catalog.apply_model_onboarding(req.model_dump())
+    except ValueError as exc:
+        raise HTTPException(400, detail=str(exc)) from exc
+    catalog = await _build_model_filter_catalog_payload(runtime_state, force_refresh=False)
+    return {"ok": True, "profile": profile, "catalog": catalog}
+
+
+@protected_router.post("/models/star")
+async def post_model_star(
+    req: ModelStarPayload,
+    runtime_state: RuntimeState = Depends(get_runtime_state),
+) -> dict[str, object]:
+    """标星或取消标星参考模型（对内置默认模型与后加入模型一律可逆且不改动已有规则）。"""
+    from aistudio_api.application import model_catalog
+    from aistudio_api.infrastructure.gateway.model_discovery import model_discovery
+
+    try:
+        starred_list = model_catalog.set_starred(req.model_id, req.starred)
+    except ValueError as exc:
+        raise HTTPException(400, detail=str(exc)) from exc
+    session = runtime_state.client.session if runtime_state.client else None
+    discovered = await model_discovery.get_models(session=session)
+    return {
+        "ok": True,
+        "starred": starred_list,
+        "templates": model_catalog.list_reference_candidates(discovered),
+    }
+
+
+@protected_router.post("/models/dismiss-new")
+async def post_model_dismiss_new(
+    req: ModelDismissNewPayload,
+    runtime_state: RuntimeState = Depends(get_runtime_state),
+) -> dict[str, object]:
+    """确认新发现模型，清除顶部提示横幅。"""
+    from aistudio_api.application import model_catalog
+
+    known = model_catalog.acknowledge_models(req.model_ids)
+    return {"ok": True, "known_count": len(known)}
+
+
+@protected_router.delete("/models/custom/{model_id:path}")
+async def delete_custom_model_route(model_id: str) -> dict[str, object]:
+    """移除用户手动登记的自定义模型或元数据覆盖条目。"""
+    from aistudio_api.application import model_catalog
+
+    deleted = model_catalog.delete_custom_model(model_id)
+    if not deleted:
+        raise HTTPException(404, detail="未找到对应的自定义模型条目")
+    return {"ok": True}
+
+
+@protected_router.post("/models/probe")
+async def post_model_probe(
+    req: ModelProbePayload,
+    runtime_state: RuntimeState = Depends(get_runtime_state),
+) -> dict[str, object]:
+    """使用当前可用账号向指定模型试发一条极简探活请求，检验是否真正通畅（200/403/404）。"""
+    from aistudio_api.api.schemas import (
+        GeminiContent,
+        GeminiGenerateContentRequest,
+        GeminiGenerationConfig,
+        GeminiPart,
+    )
+    from aistudio_api.application.api_service_gemini import handle_gemini_generate_content
+
+    client = runtime_state.client
+    if client is None:
+        raise HTTPException(503, detail="上游网关客户端尚未就绪")
+    clean_id = req.model_id.strip().removeprefix("models/")
+    if not clean_id:
+        raise HTTPException(400, detail="模型 ID 不能为空")
+    probe_req = GeminiGenerateContentRequest(
+        contents=[
+            GeminiContent(
+                role="user",
+                parts=[GeminiPart(text="Reply OK only.")],
+            )
+        ],
+        generationConfig=GeminiGenerationConfig(maxOutputTokens=24, temperature=0.0),
+    )
+    t0 = time.monotonic()
+    try:
+        resp = await handle_gemini_generate_content(
+            f"models/{clean_id}",
+            probe_req,
+            client,
+            stream=False,
+        )
+        preview = ""
+        candidates = getattr(resp, "candidates", None)
+        if isinstance(resp, dict):
+            candidates = resp.get("candidates")
+        if candidates:
+            first = candidates[0]
+            content = getattr(first, "content", None) if not isinstance(first, dict) else first.get("content")
+            parts = (getattr(content, "parts", None) if not isinstance(content, dict) else content.get("parts")) or []
+            texts = []
+            for p in parts:
+                txt = getattr(p, "text", None) if not isinstance(p, dict) else p.get("text")
+                if txt:
+                    texts.append(str(txt))
+            preview = "".join(texts).strip()[:120]
+        elif hasattr(resp, "body_iterator"):
+            chunks: list[bytes] = []
+            async for ch in resp.body_iterator:  # type: ignore[union-attr]
+                chunks.append(ch if isinstance(ch, bytes) else str(ch).encode("utf-8"))
+            raw_json = b"".join(chunks).decode("utf-8", errors="ignore").strip()
+            if raw_json:
+                import json
+
+                try:
+                    parsed = json.loads(raw_json)
+                    cands = parsed.get("candidates") if isinstance(parsed, dict) else None
+                    if isinstance(cands, list) and cands:
+                        parts = ((cands[0] or {}).get("content") or {}).get("parts") or []
+                        preview = "".join(str(p.get("text") or "") for p in parts if isinstance(p, dict)).strip()[:120]
+                except Exception:
+                    preview = raw_json[:120]
+        return {
+            "ok": True,
+            "status": 200,
+            "latency_ms": int((time.monotonic() - t0) * 1000),
+            "preview": preview or "(响应成功)",
+        }
+    except HTTPException as he:
+        detail = he.detail
+        msg = detail.get("message") if isinstance(detail, dict) else str(detail)
+        return {
+            "ok": False,
+            "status": he.status_code,
+            "latency_ms": int((time.monotonic() - t0) * 1000),
+            "error": str(msg),
+        }
+    except Exception as exc:  # noqa: BLE001
+        return {
+            "ok": False,
+            "status": 500,
+            "latency_ms": int((time.monotonic() - t0) * 1000),
+            "error": str(exc)[:200],
+        }
 
 
 @protected_router.get("/config")

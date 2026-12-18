@@ -80,6 +80,18 @@ ADMIN_HTML = r"""<!doctype html>
   .toast-btn:hover { background: rgba(255, 255, 255, .26); }
   .toast-close { border: 0; background: rgba(255, 255, 255, .14); color: #fff; width: 22px; height: 22px; border-radius: 999px; cursor: pointer; font-size: 14px; line-height: 22px; text-align: center; flex: 0 0 auto; padding: 0; }
   .toast-close:hover { background: rgba(255, 255, 255, .26); }
+  .modal-mask { position: fixed; inset: 0; background: rgba(15, 23, 42, .45); display: flex; align-items: center; justify-content: center; padding: 16px; z-index: 10000; }
+  .modal-box { width: min(600px, 100%); max-height: 90vh; overflow-y: auto; background: var(--card); border: 1px solid var(--border); border-radius: 16px; padding: 18px 20px; box-shadow: 0 20px 44px rgba(15, 23, 42, .22); }
+  .modal-hd { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding-bottom: 10px; border-bottom: 1px solid var(--border); margin-bottom: 14px; }
+  .modal-ft { display: flex; flex-wrap: wrap; gap: 8px; justify-content: flex-end; padding-top: 12px; border-top: 1px solid var(--border); margin-top: 14px; }
+  .chk-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 8px; margin-bottom: 12px; }
+  .chk-item { display: flex; align-items: center; gap: 7px; font-size: 13px; padding: 7px 10px; border: 1px solid var(--border); border-radius: 9px; background: #f9fafb; cursor: pointer; user-select: none; }
+  .chk-item input { margin: 0; padding: 0; }
+  .copy-preview { width: 100%; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; line-height: 1.5; padding: 10px 12px; border: 1px solid var(--border); border-radius: 10px; background: #f8fafc; color: var(--text); resize: vertical; }
+  .field-row { margin-bottom: 12px; }
+  .field-lbl { display: block; font-size: 12px; color: var(--muted); font-weight: 600; margin-bottom: 5px; }
+  .badge-muted { background: #f3f4f6; color: #4b5563; }
+  .badge-info { background: #eff6ff; color: #1d4ed8; }
   @media (max-width: 768px) {
     aside { position: static; width: 100%; flex-direction: row; flex-wrap: wrap; }
     main { margin-left: 0; padding: 16px; }
@@ -140,14 +152,42 @@ ADMIN_HTML = r"""<!doctype html>
   <section id="tab-tokens" class="hidden">
     <h1>密钥与配额</h1>
     <div class="sub">集中管理对外 API 密钥与每个密钥的模型调用次数上限（带 -缓存 后缀模型不计次）</div>
-    <div class="card row">
-      <input id="tok-name" placeholder="密钥备注名（例如：朋友A）" />
-      <button class="btn primary" id="btn-tok-create">新建密钥</button>
-      <button class="btn" id="btn-tok-refresh">刷新</button>
+    <div class="card">
+      <div class="row">
+        <input id="tok-name" placeholder="密钥备注名（例如：朋友A）" />
+        <select id="tok-ttl" title="密钥有效期">
+          <option value="">有效期：永久有效</option>
+          <option value="3600">有效期：1 小时</option>
+          <option value="21600">有效期：6 小时</option>
+          <option value="86400">有效期：1 天</option>
+          <option value="259200">有效期：3 天</option>
+          <option value="604800">有效期：7 天</option>
+          <option value="2592000">有效期：30 天</option>
+          <option value="custom">有效期：自定义…</option>
+        </select>
+        <span id="tok-ttl-custom" class="row hidden">
+          <input id="tok-ttl-num" type="number" min="1" value="1" style="width:76px" />
+          <select id="tok-ttl-unit">
+            <option value="60">分钟</option>
+            <option value="3600">小时</option>
+            <option value="86400" selected>天</option>
+          </select>
+        </span>
+        <select id="tok-expire-action" title="到期后的处理方式（设了有效期时生效）">
+          <option value="delete">到期：直接删除</option>
+          <option value="rotate_key">到期：自动换新密钥</option>
+          <option value="renew_quota">到期：自动刷新周期配额</option>
+        </select>
+        <button class="btn primary" id="btn-tok-create">新建密钥</button>
+        <button class="btn" id="btn-tok-refresh">刷新</button>
+      </div>
+      <div id="tok-ttl-hint" style="font-size:12px;color:var(--muted);margin-top:8px">
+        支持按周期自动刷新（更换新 sk- 密钥 或 原密钥自动重置周期配额）或到期直接删除；复制时可按需勾选连同入口地址、配额一起分享。
+      </div>
     </div>
     <div class="card" style="overflow-x:auto">
       <table>
-        <thead><tr><th>名称</th><th>密钥</th><th>状态</th><th>操作</th></tr></thead>
+        <thead><tr><th>名称</th><th>密钥</th><th>有效期 / 到期策略</th><th>状态</th><th>操作</th></tr></thead>
         <tbody id="tok-body"></tbody>
       </table>
     </div>
@@ -243,6 +283,101 @@ ADMIN_HTML = r"""<!doctype html>
     <iframe id="upstream-frame" class="up-frame" title="aistudio-api 控制台"></iframe>
   </section>
 </main>
+<div id="copy-modal" class="modal-mask hidden" role="dialog" aria-modal="true">
+  <div class="modal-box">
+    <div class="modal-hd">
+      <strong>复制密钥与配置信息</strong>
+      <button type="button" class="btn" id="btn-copy-modal-close" style="padding:4px 10px;font-size:12px">关闭</button>
+    </div>
+    <div style="font-size:12px;color:var(--muted);margin-bottom:10px">默认全选常用配置，可按需取消勾选或在下方直接微调要发送的内容：</div>
+    <div class="chk-grid">
+      <label class="chk-item"><input type="checkbox" id="chk-copy-key" checked /> <span>API 密钥 (<span class="mono">sk-...</span>)</span></label>
+      <label class="chk-item"><input type="checkbox" id="chk-copy-url" checked /> <span>API 入口地址 (URL)</span></label>
+      <label class="chk-item"><input type="checkbox" id="chk-copy-quota" checked /> <span>配额与模型限制</span></label>
+      <label class="chk-item"><input type="checkbox" id="chk-copy-meta" checked /> <span>有效期与搜索权限</span></label>
+      <label class="chk-item"><input type="checkbox" id="chk-copy-my" checked /> <span>自助查额度 (/my) 与用法</span></label>
+    </div>
+    <div id="copy-url-row" class="field-row hidden">
+      <label class="field-lbl">要附带的 API 地址：</label>
+      <select id="copy-url-select" style="width:100%"></select>
+    </div>
+    <div class="field-row">
+      <label class="field-lbl">预览（可直接编辑）：</label>
+      <textarea id="copy-preview" class="copy-preview" rows="9"></textarea>
+    </div>
+    <div class="modal-ft">
+      <button type="button" class="btn" id="btn-copy-only-key">仅复制密钥</button>
+      <button type="button" class="btn primary" id="btn-copy-confirm">复制所选内容</button>
+    </div>
+  </div>
+</div>
+
+<div id="tok-settings-modal" class="modal-mask hidden" role="dialog" aria-modal="true">
+  <div class="modal-box" style="width:min(520px,100%)">
+    <div class="modal-hd">
+      <strong>密钥设置与有效期管理</strong>
+      <button type="button" class="btn" id="btn-set-modal-close" style="padding:4px 10px;font-size:12px">关闭</button>
+    </div>
+    <div class="field-row">
+      <label class="field-lbl">备注名称</label>
+      <input id="set-tok-name" type="text" style="width:100%" />
+    </div>
+    <div class="field-row">
+      <label class="field-lbl">有效期</label>
+      <div class="row">
+        <select id="set-tok-ttl" style="flex:1;min-width:160px">
+          <option value="keep">保留当前有效期（不改倒计时）</option>
+          <option value="">永久有效</option>
+          <option value="3600">1 小时</option>
+          <option value="21600">6 小时</option>
+          <option value="86400">1 天</option>
+          <option value="259200">3 天</option>
+          <option value="604800">7 天</option>
+          <option value="2592000">30 天</option>
+          <option value="custom">自定义时长…</option>
+        </select>
+        <span id="set-tok-ttl-custom" class="row hidden">
+          <input id="set-tok-ttl-num" type="number" min="1" value="7" style="width:76px" />
+          <select id="set-tok-ttl-unit">
+            <option value="60">分钟</option>
+            <option value="3600">小时</option>
+            <option value="86400" selected>天</option>
+          </select>
+        </span>
+      </div>
+      <div id="set-tok-exp-cur" style="font-size:12px;color:var(--muted);margin-top:5px"></div>
+      <label style="display:flex;align-items:center;gap:6px;font-size:12px;margin-top:6px;cursor:pointer">
+        <input type="checkbox" id="set-tok-reset-timer" />
+        <span>从现在起重新开始计时</span>
+      </label>
+    </div>
+    <div class="field-row">
+      <label class="field-lbl">到期处理方式（设置有效期后生效）</label>
+      <select id="set-tok-expire-action" style="width:100%">
+        <option value="delete">直接删除（到期自动作废并删除此密钥）</option>
+        <option value="rotate_key">自动刷新：更换新 sk- 密钥（旧密钥失效，配额迁移清零）</option>
+        <option value="renew_quota">自动刷新：原密钥顺延下一周期并清零已用配额</option>
+      </select>
+    </div>
+    <div class="row" style="gap:16px;margin-bottom:8px">
+      <label style="display:flex;align-items:center;gap:6px;font-size:13px;cursor:pointer">
+        <input type="checkbox" id="set-tok-search" />
+        <span>允许联网搜索</span>
+      </label>
+      <label style="display:flex;align-items:center;gap:6px;font-size:13px;cursor:pointer">
+        <input type="checkbox" id="set-tok-enabled" />
+        <span>启用此密钥</span>
+      </label>
+    </div>
+    <div class="modal-ft" style="justify-content:space-between">
+      <button type="button" class="btn danger" id="btn-set-rotate-now" title="立即生成新的 sk- 密钥并作废旧密钥">立即换新密钥</button>
+      <div class="row">
+        <button type="button" class="btn" id="btn-set-cancel">取消</button>
+        <button type="button" class="btn primary" id="btn-set-save">保存设置</button>
+      </div>
+    </div>
+  </div>
+</div>
 <div id="toast" class="toast" role="status" aria-live="polite"></div>
 
 <script>
@@ -739,26 +874,107 @@ async function loadOverview() {
 }
 
 let _selectedQuotaKey = '';
+let _tokensCache = [];
+let _copyModalCtx = null;
+let _settingsModalTokenId = null;
+
+function expireActionLabel(action) {
+  if (action === 'rotate_key') return '到期自动换新密钥';
+  if (action === 'renew_quota') return '到期自动刷新配额';
+  return '到期直接删除';
+}
+
+function expireActionShortBadge(action) {
+  if (action === 'rotate_key') return '自动换密';
+  if (action === 'renew_quota') return '刷新配额';
+  return '到期删除';
+}
+
+function formatDurationSeconds(sec) {
+  const s = Number(sec || 0);
+  if (!s || s <= 0) return '永久有效';
+  if (s % 86400 === 0) return `${s / 86400} 天`;
+  if (s % 3600 === 0) return `${s / 3600} 小时`;
+  if (s % 60 === 0) return `${s / 60} 分钟`;
+  return `${s} 秒`;
+}
+
+function formatRemainUntil(expiresAt) {
+  if (!expiresAt) return '';
+  const diff = Math.max(0, Math.floor(Number(expiresAt) - Date.now() / 1000));
+  if (diff <= 0) return '即将触发';
+  const d = Math.floor(diff / 86400);
+  const h = Math.floor((diff % 86400) / 3600);
+  const m = Math.floor((diff % 3600) / 60);
+  if (d > 0) return `余 ${d}天${h}时`;
+  if (h > 0) return `余 ${h}时${m}分`;
+  return `余 ${Math.max(1, m)}分`;
+}
+
+function readTtlInput(selId, numId, unitId) {
+  const val = $(selId).value;
+  if (val === 'keep') return { keep: true, ttlSeconds: undefined };
+  if (!val) return { keep: false, ttlSeconds: null };
+  if (val === 'custom') {
+    const n = Math.max(1, Math.floor(Number($(numId).value || 1)));
+    const u = Math.max(1, Math.floor(Number($(unitId).value || 86400)));
+    return { keep: false, ttlSeconds: n * u };
+  }
+  return { keep: false, ttlSeconds: Number(val) };
+}
+
+function setupTtlSelector(selId, customWrapId) {
+  const sel = $(selId);
+  const wrap = $(customWrapId);
+  if (!sel || !wrap) return;
+  const sync = () => { wrap.classList.toggle('hidden', sel.value !== 'custom'); };
+  sel.addEventListener('change', sync);
+  sync();
+}
+
+setupTtlSelector('tok-ttl', 'tok-ttl-custom');
+setupTtlSelector('set-tok-ttl', 'set-tok-ttl-custom');
+if ($('tok-ttl') && $('tok-expire-action')) {
+  const syncExpAct = () => {
+    const isPerm = !$('tok-ttl').value;
+    $('tok-expire-action').style.opacity = isPerm ? '0.6' : '1';
+  };
+  $('tok-ttl').addEventListener('change', syncExpAct);
+  syncExpAct();
+}
 
 async function loadTokens() {
   const d = await api('/api/token/?p=0&size=50');
   const rows = (d.data && d.data.items) || d.data || [];
+  _tokensCache = rows;
   const tbody = $('tok-body');
-  tbody.innerHTML = rows.map(t => `
+  tbody.innerHTML = rows.map(t => {
+    const fullKey = 'sk-' + t.key;
+    const expHtml = t.expires_at
+      ? `<div><span class="tag badge-info">${esc(formatRemainUntil(t.expires_at))}</span> <span class="tag badge-muted">${esc(expireActionShortBadge(t.expire_action))}</span></div>`
+        + `<div style="font-size:11px;color:var(--muted);margin-top:3px">周期 ${esc(formatDurationSeconds(t.ttl_seconds))} · 至 ${esc(fmtTime(t.expires_at))}</div>`
+      : `<span class="tag badge-muted">永久有效</span>`;
+    return `
     <tr>
       <td><b>${esc(t.name)}</b></td>
-      <td class="mono">sk-${esc(t.key)}</td>
+      <td class="mono">${esc(fullKey)}</td>
+      <td>${expHtml}</td>
       <td><span class="tag ${t.status === 1 ? 'ok' : 'err'}">${t.status === 1 ? '启用' : '禁用'}</span></td>
       <td class="row">
-        <button class="btn js-copy" data-key="sk-${esc(t.key)}">复制</button>
-        <button class="btn js-quota" data-key="sk-${esc(t.key)}">配额</button>
+        <button class="btn js-copy" data-id="${esc(t.id)}" data-key="${esc(fullKey)}">复制</button>
+        <button class="btn js-settings" data-id="${esc(t.id)}">设置</button>
+        <button class="btn js-quota" data-key="${esc(fullKey)}">配额</button>
         <button class="btn js-search ${t.allow_web_search !== false ? 'primary' : ''}" data-id="${esc(t.id)}">${t.allow_web_search !== false ? '允许搜索' : '禁止搜索'}</button>
         <button class="btn js-toggle" data-id="${esc(t.id)}">${t.status === 1 ? '禁用' : '启用'}</button>
         <button class="btn danger js-del" data-id="${esc(t.id)}">删除</button>
       </td>
-    </tr>`).join('') || '<tr><td colspan="4">暂无密钥</td></tr>';
+    </tr>`;
+  }).join('') || '<tr><td colspan="5">暂无密钥</td></tr>';
   tbody.querySelectorAll('.js-copy').forEach(btn => {
-    btn.addEventListener('click', () => navigator.clipboard.writeText(btn.dataset.key || ''));
+    btn.addEventListener('click', run(() => openCopyModal(Number(btn.dataset.id))));
+  });
+  tbody.querySelectorAll('.js-settings').forEach(btn => {
+    btn.addEventListener('click', () => openTokenSettingsModal(Number(btn.dataset.id)));
   });
   tbody.querySelectorAll('.js-quota').forEach(btn => {
     btn.classList.toggle('primary', (btn.dataset.key || '') === _selectedQuotaKey);
@@ -783,6 +999,194 @@ async function loadTokens() {
   sel.value = _selectedQuotaKey;
   await Promise.all([loadQuotaDetail(), loadModelDefaults()]);
 }
+
+function buildCopyText() {
+  if (!_copyModalCtx) return '';
+  const { token, quotaSummary } = _copyModalCtx;
+  const fullKey = 'sk-' + token.key;
+  const includeKey = $('chk-copy-key').checked;
+  const includeUrl = $('chk-copy-url').checked;
+  const includeQuota = $('chk-copy-quota').checked;
+  const includeMeta = $('chk-copy-meta').checked;
+  const includeMy = $('chk-copy-my').checked;
+
+  const selectedApiUrl = ($('copy-url-select').value || (location.origin + '/v1')).trim();
+  const baseRoot = selectedApiUrl.replace(/\/v1\/?$/, '');
+  const lines = [];
+  if (includeUrl) {
+    lines.push(`API 地址 (Base URL): ${selectedApiUrl}`);
+  }
+  if (includeKey) {
+    lines.push(`API 密钥 (${token.name}): ${fullKey}`);
+  }
+  if (includeMeta) {
+    const searchStr = token.allow_web_search !== false ? '允许联网搜索' : '禁止联网搜索';
+    const expStr = token.expires_at
+      ? `${fmtTime(token.expires_at)}（周期 ${formatDurationSeconds(token.ttl_seconds)}，${expireActionLabel(token.expire_action)}）`
+      : '永久有效';
+    lines.push(`权限与有效期: ${searchStr} · 有效期: ${expStr}`);
+  }
+  if (includeQuota && quotaSummary) {
+    const defVal = quotaSummary.default;
+    const defText = defVal === -1 ? '不限' : `${defVal ?? 0} 次/模型`;
+    const rows = quotaSummary.rows || [];
+    const customRows = rows.filter(r => r.personal || (r.used || 0) > 0 || (r.quota !== defVal));
+    if (customRows.length) {
+      const detail = customRows.slice(0, 12).map(r => {
+        const qT = r.quota === -1 ? '不限' : `${r.quota}次`;
+        const uT = r.used ? `（已用 ${r.used}）` : '';
+        return `${r.model}: ${qT}${uT}`;
+      }).join('；');
+      const more = customRows.length > 12 ? ` 等 ${customRows.length} 个模型` : '';
+      lines.push(`模型配额: 默认 ${defText}；特殊限制: ${detail}${more}`);
+    } else if (rows.length) {
+      lines.push(`模型配额: 全模型统一 ${defText}（共 ${rows.length} 个已知模型）`);
+    } else {
+      lines.push(`模型配额: 默认 ${defText}`);
+    }
+  }
+  if (includeMy) {
+    lines.push(`自助查额度: ${baseRoot}/my（或在客户端模型里选「查询额度」发任意消息；-缓存 模型可免费取回上次回复）`);
+  }
+  return lines.join('\n');
+}
+
+async function openCopyModal(tokenId) {
+  const token = _tokensCache.find(t => Number(t.id) === Number(tokenId));
+  if (!token) return;
+  const fullKey = 'sk-' + token.key;
+  const [slugRes, quickRes, quotaRes] = await Promise.all([
+    api('/__gateway/slug').catch(() => null),
+    api('/__gateway/quick-url').catch(() => null),
+    api('/__gateway/quota?key=' + encodeURIComponent(fullKey)).catch(() => null),
+  ]);
+  const urlCandidates = [];
+  if (quickRes && (quickRes.api_url || quickRes.url)) {
+    const qApi = quickRes.api_url || (String(quickRes.url).replace(/\/+$/, '') + '/v1');
+    urlCandidates.push({ label: `临时隧道地址: ${qApi}`, value: qApi });
+  }
+  if (slugRes && slugRes.url) {
+    urlCandidates.push({ label: `固定域名地址: ${slugRes.url}`, value: slugRes.url });
+  }
+  const localApi = location.origin + '/v1';
+  if (!urlCandidates.some(u => u.value === localApi)) {
+    urlCandidates.push({ label: `当前访问地址: ${localApi}`, value: localApi });
+  }
+  const sel = $('copy-url-select');
+  sel.innerHTML = urlCandidates.map(u => `<option value="${esc(u.value)}">${esc(u.label)}</option>`).join('');
+  $('copy-url-row').classList.toggle('hidden', urlCandidates.length <= 0);
+
+  // 打开弹窗时默认全选所有可选项
+  ['chk-copy-key', 'chk-copy-url', 'chk-copy-quota', 'chk-copy-meta', 'chk-copy-my'].forEach(id => {
+    $(id).checked = true;
+  });
+  _copyModalCtx = { token, quotaSummary: quotaRes };
+  $('copy-preview').value = buildCopyText();
+  $('copy-modal').classList.remove('hidden');
+}
+
+['chk-copy-key', 'chk-copy-url', 'chk-copy-quota', 'chk-copy-meta', 'chk-copy-my', 'copy-url-select'].forEach(id => {
+  if ($(id)) {
+    $(id).addEventListener('change', () => {
+      if (id === 'chk-copy-url') {
+        $('copy-url-row').classList.toggle('hidden', !$('chk-copy-url').checked);
+      }
+      $('copy-preview').value = buildCopyText();
+    });
+  }
+});
+
+$('btn-copy-modal-close').addEventListener('click', () => $('copy-modal').classList.add('hidden'));
+$('copy-modal').addEventListener('click', (ev) => {
+  if (ev.target === $('copy-modal')) $('copy-modal').classList.add('hidden');
+});
+$('btn-copy-only-key').addEventListener('click', async () => {
+  if (!_copyModalCtx) return;
+  await copyTextValue('sk-' + _copyModalCtx.token.key, '已复制 API 密钥');
+  $('copy-modal').classList.add('hidden');
+});
+$('btn-copy-confirm').addEventListener('click', async () => {
+  const txt = ($('copy-preview').value || '').trim();
+  if (!txt) { toast('请至少勾选一项要复制的内容', 'err'); return; }
+  await copyTextValue(txt, '已复制所选密钥与配置信息');
+  $('copy-modal').classList.add('hidden');
+});
+
+function openTokenSettingsModal(tokenId) {
+  const t = _tokensCache.find(item => Number(item.id) === Number(tokenId));
+  if (!t) return;
+  _settingsModalTokenId = Number(t.id);
+  $('set-tok-name').value = t.name || '';
+  $('set-tok-expire-action').value = t.expire_action || 'delete';
+  $('set-tok-search').checked = t.allow_web_search !== false;
+  $('set-tok-enabled').checked = t.status === 1;
+  const sel = $('set-tok-ttl');
+  if (!t.expires_at && !t.ttl_seconds) {
+    sel.value = '';
+    $('set-tok-exp-cur').textContent = '当前：永久有效';
+  } else {
+    const presetVals = ['3600', '21600', '86400', '259200', '604800', '2592000'];
+    const ttlStr = t.ttl_seconds ? String(t.ttl_seconds) : '';
+    sel.value = 'keep';
+    if (presetVals.includes(ttlStr)) {
+      sel.options[0].textContent = `保持当前到期：${fmtTime(t.expires_at)}（周期 ${formatDurationSeconds(t.ttl_seconds)}）`;
+    } else {
+      sel.options[0].textContent = `保持当前到期：${fmtTime(t.expires_at)}`;
+    }
+    $('set-tok-exp-cur').textContent = `当前截止：${fmtTime(t.expires_at)}（${formatRemainUntil(t.expires_at)} · ${expireActionLabel(t.expire_action)}）`;
+  }
+  $('set-tok-ttl-custom').classList.add('hidden');
+  $('set-tok-reset-timer').checked = false;
+  $('tok-settings-modal').classList.remove('hidden');
+}
+
+$('set-tok-ttl').addEventListener('change', () => {
+  const val = $('set-tok-ttl').value;
+  $('set-tok-reset-timer').checked = Boolean(val && val !== 'keep');
+});
+
+['btn-set-modal-close', 'btn-set-cancel'].forEach(id => {
+  $(id).addEventListener('click', () => $('tok-settings-modal').classList.add('hidden'));
+});
+$('tok-settings-modal').addEventListener('click', (ev) => {
+  if (ev.target === $('tok-settings-modal')) $('tok-settings-modal').classList.add('hidden');
+});
+
+$('btn-set-save').addEventListener('click', run(async () => {
+  if (!_settingsModalTokenId) return;
+  const ttlInfo = readTtlInput('set-tok-ttl', 'set-tok-ttl-num', 'set-tok-ttl-unit');
+  const payload = {
+    name: $('set-tok-name').value.trim() || 'friend',
+    expire_action: $('set-tok-expire-action').value || 'delete',
+    allow_web_search: $('set-tok-search').checked,
+    status: $('set-tok-enabled').checked ? 1 : 2,
+    reset_timer: $('set-tok-reset-timer').checked,
+  };
+  if (!ttlInfo.keep) {
+    payload.ttl_seconds = ttlInfo.ttlSeconds;
+  }
+  await api('/api/token/' + encodeURIComponent(_settingsModalTokenId) + '/settings', {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify(payload),
+  });
+  $('tok-settings-modal').classList.add('hidden');
+  toast('已保存密钥设置', 'ok');
+  await loadTokens();
+}));
+
+$('btn-set-rotate-now').addEventListener('click', run(async () => {
+  if (!_settingsModalTokenId) return;
+  const res = await api('/api/token/' + encodeURIComponent(_settingsModalTokenId) + '/rotate', {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({ reset_timer: true, reset_quota: true }),
+  });
+  $('tok-settings-modal').classList.add('hidden');
+  const newKey = res && res.data && res.data.key ? ('sk-' + res.data.key) : '';
+  toast(newKey ? '已换新密钥：' + newKey : '已换新密钥', 'ok');
+  await loadTokens();
+}));
 
 async function loadModelDefaults() {
   const d = await api('/__gateway/quota/model-defaults');
@@ -923,13 +1327,23 @@ async function toggleToken(id) {
 
 async function createToken() {
   const name = $('tok-name').value.trim() || 'friend';
+  const ttlInfo = readTtlInput('tok-ttl', 'tok-ttl-num', 'tok-ttl-unit');
+  const expireAction = $('tok-expire-action') ? $('tok-expire-action').value : 'delete';
   await api('/api/token/', {
     method: 'POST',
     headers: {'Content-Type': 'application/json'},
-    body: JSON.stringify({name, remain_quota: 500000, unlimited_quota: true, expired_time: -1})
+    body: JSON.stringify({
+      name,
+      remain_quota: 500000,
+      unlimited_quota: true,
+      expired_time: -1,
+      ttl_seconds: ttlInfo.ttlSeconds,
+      expire_action: expireAction,
+    })
   });
   $('tok-name').value = '';
-  loadTokens();
+  await loadTokens();
+  toast('已新建密钥：' + name, 'ok');
 }
 
 async function delToken(id) {
@@ -1078,7 +1492,7 @@ async function loadFriend() {
     </div>
     <div id="friend-msg" style="margin-top:10px;font-size:13px;color:var(--muted)"></div>
     <div class="diag-bar">
-      <span style="font-size:12px;color:var(--muted)">隧道 / 服务排障：若 <span class="mono">quick-gw.log</span> 卡在请求 <span class="mono">trycloudflare.com</span> 超时，请开启代理 TUN 模式、在分流规则中让 <span class="mono">trycloudflare.com</span> 走代理，或设置 <span class="mono">GATEWAY_CLOUDFLARED_PROXY</span>。</span>
+      <span style="font-size:12px;color:var(--muted)">隧道 / 服务排障：若 <span class="mono">quick-gw.log</span> 卡在请求 <span class="mono">trycloudflare.com</span> 超时，注意 <span class="mono">cloudflared</span> 原生不读取 HTTP_PROXY，需开启代理 TUN 模式并确保规则未设置 <span class="mono">PROCESS-NAME,cloudflared.exe,DIRECT</span> 或直连 <span class="mono">trycloudflare.com</span>。</span>
       <div class="row">
         <button class="btn" id="btn-diag-download">导出脱敏诊断报告 (.txt)</button>
         <button class="btn" id="btn-diag-copy">复制脱敏日志</button>
@@ -1116,7 +1530,7 @@ async function rotateQuickUrl() {
   msg.onclick = null;
   msg.title = '';
   msg.style.color = 'var(--muted)';
-  msg.textContent = '正在连接 Cloudflare 申请 *.trycloudflare.com 临时地址（最长约 20 秒）...';
+  msg.textContent = '正在连接 Cloudflare 申请 *.trycloudflare.com 临时地址（最长约 35~40 秒，auto 模式失败会自动切换协议重试）...';
   const protoSel = $('quick-proto');
   const proto = protoSel ? protoSel.value : '';
   try {

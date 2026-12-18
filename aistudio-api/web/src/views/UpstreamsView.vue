@@ -285,9 +285,12 @@ onMounted(fetchAll)
           <input
             v-model="createForm.base_url"
             type="text"
-            placeholder="https://example.com"
+            placeholder="https://example.com（填根地址，无需带 /v1）"
             class="w-full px-3.5 py-2 rounded-xl border border-gray-200 text-sm focus:outline-none focus:ring-2 focus:ring-brand-500/20 focus:border-brand-500"
           />
+          <p class="mt-1 text-xs text-gray-500">
+            填根地址即可，系统会自动拼接 <code class="font-mono">/v1/models</code> 与 <code class="font-mono">/v1/chat/completions</code>；若误带末尾 <code class="font-mono">/v1</code>，保存时会自动兼容去掉。
+          </p>
         </div>
         <div>
           <label class="block text-sm font-medium text-gray-700 mb-1">API Key</label>
@@ -456,8 +459,12 @@ onMounted(fetchAll)
           <input
             v-model="drafts[item.id].base_url"
             type="text"
+            placeholder="https://example.com（无需带 /v1）"
             class="w-full px-3 py-2 rounded-xl border border-gray-200 text-sm focus:outline-none focus:ring-2 focus:ring-brand-500/20 focus:border-brand-500"
           />
+          <p class="mt-1 text-xs text-gray-400">
+            无需带末尾 <code class="font-mono">/v1</code>（误带时保存会自动去掉并规范化）。
+          </p>
         </div>
         <div class="md:col-span-2">
           <label class="block text-xs font-medium text-gray-600 mb-1">

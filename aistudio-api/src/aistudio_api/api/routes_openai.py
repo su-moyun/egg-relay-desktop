@@ -492,7 +492,28 @@ async def list_models(
     except Exception:
         data = {}
 
-    for item in data.get("models", []):
+    mf_cfg = model_filter.load()
+    raw_models = list(data.get("models", []))
+    if mf_cfg.get("apply_order_to_v1"):
+        from aistudio_api.infrastructure.gateway.model_discovery import model_discovery
+
+        session = runtime_state.client.session if runtime_state.client else None
+        discovered = await model_discovery.get_models(session=session)
+        rel_map: dict[str, int] = {}
+        for d_item in discovered:
+            d_id = str(d_item.get("id") or d_item.get("name") or "").removeprefix("models/").lower()
+            r_ts = d_item.get("releasedAt")
+            if d_id and isinstance(r_ts, (int, float)) and not isinstance(r_ts, bool):
+                rel_map[d_id] = int(r_ts)
+
+        def _v1_order_key(item: dict[str, Any]) -> tuple[int, str]:
+            mid = str(item.get("name") or "").removeprefix("models/")
+            b = split_model_alias(mid)[0].lower()
+            return (-rel_map.get(b, 0), b)
+
+        raw_models.sort(key=_v1_order_key)
+
+    for item in raw_models:
         model_id = item["name"].removeprefix("models/")
         base = split_model_alias(model_id)[0]
         if not model_filter.is_allowed(base):

@@ -157,7 +157,7 @@ async function handleDetectTier() {
           u/{{ account.auth_user }}
         </span>
 
-        <!-- Benefit Tier Badge: Free / Plus / Pro / Ultra -->
+        <!-- Benefit Tier Badge: Free / Plus / Pro Trial / Pro / Ultra -->
         <button
           type="button"
           class="px-2 py-0.5 rounded-full text-[11px] font-mono font-semibold shrink-0 transition-opacity hover:opacity-80 cursor-pointer"
@@ -166,16 +166,18 @@ async function handleDetectTier() {
               ? 'bg-purple-100 text-purple-800 border border-purple-300'
               : accountTier === 'Pro'
                 ? 'bg-amber-100 text-amber-800 border border-amber-300'
-                : accountTier === 'Plus'
-                  ? 'bg-emerald-100 text-emerald-800 border border-emerald-300'
-                  : 'bg-gray-100 text-gray-600 border border-gray-200/80',
+                : accountTier === 'Pro_Trial'
+                  ? 'bg-amber-50 text-amber-700 border border-amber-300 border-dashed'
+                  : accountTier === 'Plus'
+                    ? 'bg-emerald-100 text-emerald-800 border border-emerald-300'
+                    : 'bg-gray-100 text-gray-600 border border-gray-200/80',
             { 'opacity-50 cursor-wait': detectingTier },
           ]"
           :disabled="detectingTier"
-          title="点击重新探测此子账号的订阅类型 (Free / Plus / Pro / Ultra)"
+          title="点击重新探测此子账号的订阅类型 (Free / Plus / Pro Trial / Pro / Ultra)"
           @click="handleDetectTier"
         >
-          {{ detectingTier ? '...' : accountTier }}
+          {{ detectingTier ? '...' : (accountTier === 'Pro_Trial' ? 'Pro Trial' : accountTier) }}
         </button>
 
         <!-- Group Tag / Inline Editor -->

@@ -166,7 +166,8 @@ def test_is_paid_model_handles_mixed_access_modes():
         }
     ]
     assert svc.is_paid_model("custom-mixed-paid") is True
-    assert svc.get_required_tiers("custom-mixed-paid") == ["Pro", "Ultra", "Ultra_20X"]
+    assert svc.get_required_tiers("custom-mixed-paid") == ["Pro_Trial", "Pro", "Ultra", "Ultra_20X"]
+    assert svc.is_model_allowed_for_tier("custom-mixed-paid", "pro_trial") is True
     assert svc.is_model_allowed_for_tier("custom-mixed-paid", "pro") is True
     assert svc.is_model_allowed_for_tier("custom-mixed-paid", "Free") is False
 
@@ -341,3 +342,65 @@ async def test_session_signer_headers_isolated_per_account_context():
     assert headers_b["X-AIStudio-Visit-Id"] == "visit_u1"
     assert headers_b["X-Goog-Ext-519733851-Bin"] == "ext_u1"
     assert headers_b["X-Goog-AuthUser"] == "1"
+
+
+@pytest.mark.asyncio
+async def test_pro_trial_runs_pro_models_but_preempts_to_paid_pro_for_neon(
+    tmp_path, monkeypatch
+):
+    """Pro_Trial shares regular Pro models (e.g. gemini-3.1-pro-preview) but preempts to paid Pro for gemini-4-neon."""
+    from pathlib import Path
+
+    from aistudio_api.infrastructure.gateway.model_defaults import invalidate_config_cache
+
+    repo_cfg = Path(__file__).resolve().parents[2] / "config.yaml"
+    monkeypatch.setenv("AISTUDIO_CONFIG_FILE", str(repo_cfg))
+    invalidate_config_cache()
+
+    service, session, backup, activation, selection, _ = await _tier_runtime(
+        tmp_path, monkeypatch, "Pro_Trial", "Pro"
+    )
+    assert backup is not None
+
+    # 1. Under round_robin, both Pro_Trial and Pro serve gemini-3.1-pro-preview across consecutive turns
+    ctx_a = await ensure_active_account(attempt=0, model="gemini-3.1-pro-preview")
+    ctx_b = await ensure_active_account(attempt=0, model="gemini-3.1-pro-preview")
+    assert ctx_a is not None and ctx_b is not None
+    assert {ctx_a.tier, ctx_b.tier} == {"Pro_Trial", "Pro"}
+
+    # 2. Force active back to Pro_Trial, then request gemini-4-neon -> must strictly preempt to paid Pro
+    service.set_active_account("acc_pro_trial")
+    await service.activate_account("acc_pro_trial", session)
+    ctx_neon1 = await ensure_active_account(attempt=0, model="gemini-4-neon")
+    ctx_neon2 = await ensure_active_account(attempt=0, model="gemini-4-neon")
+    assert ctx_neon1 is not None and ctx_neon1.tier == "Pro"
+    assert ctx_neon2 is not None and ctx_neon2.tier == "Pro"
+    required_tiers = selection.call_args.kwargs["required_tiers"]
+    assert "pro" in {t.lower() for t in required_tiers}
+    assert "pro_trial" not in {t.lower() for t in required_tiers}
+
+
+@pytest.mark.asyncio
+async def test_pro_trial_only_pool_serves_31_pro_but_fast_fails_for_neon(tmp_path, monkeypatch):
+    """When only Pro_Trial accounts exist, gemini-3.1-pro-preview succeeds while gemini-4-neon fast-fails with 403."""
+    from pathlib import Path
+
+    from aistudio_api.infrastructure.gateway.model_defaults import invalidate_config_cache
+
+    repo_cfg = Path(__file__).resolve().parents[2] / "config.yaml"
+    monkeypatch.setenv("AISTUDIO_CONFIG_FILE", str(repo_cfg))
+    invalidate_config_cache()
+
+    _, session, _, activation, _, _ = await _tier_runtime(
+        tmp_path, monkeypatch, "Pro_Trial"
+    )
+    ctx_pro31 = await ensure_active_account(attempt=0, model="gemini-3.1-pro-preview")
+    assert ctx_pro31 is not None and ctx_pro31.tier == "Pro_Trial"
+
+    with pytest.raises(HTTPException) as exc_info:
+        await ensure_active_account(attempt=0, model="gemini-4-neon")
+
+    assert exc_info.value.status_code == 403
+    assert "需要 Google AI Studio Pro" in str(exc_info.value.detail)
+    activation.assert_not_awaited()
+    assert not session.is_ready

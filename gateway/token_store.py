@@ -10,12 +10,100 @@ import sqlite3
 import threading
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 _LOCK = threading.Lock()
 _TOKENS: list[dict[str, Any]] = []
 _NEXT_ID = 1
 _LOADED = False
+
+VALID_EXPIRE_ACTIONS = ("delete", "rotate_key", "renew_quota")
+_EXPIRE_ACTION_ALIASES = {
+    "delete": "delete",
+    "del": "delete",
+    "remove": "delete",
+    "rotate_key": "rotate_key",
+    "rotate": "rotate_key",
+    "refresh_key": "rotate_key",
+    "renew_quota": "renew_quota",
+    "renew": "renew_quota",
+    "refresh_quota": "renew_quota",
+    "reset_quota": "renew_quota",
+}
+_UNSET = object()
+
+_ON_DELETE_HOOK: Callable[[str], Any] | None = None
+_ON_ROTATE_HOOK: Callable[[str, str, bool], Any] | None = None
+_ON_RENEW_QUOTA_HOOK: Callable[[str], Any] | None = None
+
+
+def set_lifecycle_hooks(
+    *,
+    on_delete: Callable[[str], Any] | None = None,
+    on_rotate: Callable[[str, str, bool], Any] | None = None,
+    on_renew_quota: Callable[[str], Any] | None = None,
+) -> None:
+    """注册密钥到期或轮换时的外部联动回调（同步配额/缓存）。"""
+    global _ON_DELETE_HOOK, _ON_ROTATE_HOOK, _ON_RENEW_QUOTA_HOOK
+    _ON_DELETE_HOOK = on_delete
+    _ON_ROTATE_HOOK = on_rotate
+    _ON_RENEW_QUOTA_HOOK = on_renew_quota
+
+
+def normalize_expire_action(raw: object) -> str:
+    text = str(raw or "").strip().lower()
+    return _EXPIRE_ACTION_ALIASES.get(text, "delete")
+
+
+def _as_optional_int(raw: object) -> int | None:
+    if raw is None or isinstance(raw, bool):
+        return None
+    if isinstance(raw, str) and not raw.strip():
+        return None
+    try:
+        val = int(float(raw)) if isinstance(raw, (str, float)) else int(raw)
+        return val if val > 0 else None
+    except (ValueError, TypeError):
+        return None
+
+
+def _resolve_initial_expiry(
+    ttl_seconds: object = None,
+    expires_at: object = None,
+    *,
+    now: int,
+) -> tuple[int | None, int | None]:
+    ttl = _as_optional_int(ttl_seconds)
+    exp = _as_optional_int(expires_at)
+    if ttl is not None:
+        if exp is None or exp <= now:
+            exp = now + ttl
+        return ttl, exp
+    if exp is not None:
+        inferred_ttl = max(1, exp - now) if exp > now else None
+        return inferred_ttl, exp
+    return None, None
+
+
+def _full_key(raw_key: object) -> str:
+    s = str(raw_key or "").strip()
+    if not s:
+        return ""
+    return s if s.startswith("sk-") else f"sk-{s}"
+
+
+def _format_token(it: dict[str, Any]) -> dict[str, Any]:
+    out = dict(it)
+    out.setdefault("allow_web_search", True)
+    out["ttl_seconds"] = _as_optional_int(out.get("ttl_seconds"))
+    out["expires_at"] = _as_optional_int(out.get("expires_at"))
+    out["expire_action"] = normalize_expire_action(out.get("expire_action"))
+    last_ref = _as_optional_int(out.get("last_refreshed_at"))
+    if last_ref is not None:
+        out["last_refreshed_at"] = last_ref
+    elif "last_refreshed_at" not in out:
+        out["last_refreshed_at"] = None
+    return out
 
 
 def storage_path() -> Path:
@@ -125,16 +213,137 @@ def load(force: bool = False) -> int:
         return len(_TOKENS)
 
 
-def list_all() -> list[dict[str, Any]]:
+def _dispatch_lifecycle_events(events: list[dict[str, Any]]) -> None:
+    for ev in events:
+        act = ev.get("action")
+        if act == "delete" and _ON_DELETE_HOOK is not None:
+            try:
+                _ON_DELETE_HOOK(str(ev.get("old_key") or ""))
+            except Exception:
+                pass
+        elif act == "rotate_key" and _ON_ROTATE_HOOK is not None:
+            try:
+                _ON_ROTATE_HOOK(
+                    str(ev.get("old_key") or ""),
+                    str(ev.get("new_key") or ""),
+                    bool(ev.get("reset_used", True)),
+                )
+            except Exception:
+                pass
+        elif act == "renew_quota" and _ON_RENEW_QUOTA_HOOK is not None:
+            try:
+                _ON_RENEW_QUOTA_HOOK(str(ev.get("key") or ""))
+            except Exception:
+                pass
+
+
+def sweep_expired(now: float | None = None) -> list[dict[str, Any]]:
+    """检查并处理已到期的密钥（直接删除 / 自动更换新密钥 / 自动刷新周期配额）。"""
     load()
+    cur_ts = int(time.time() if now is None else float(now))
+    events: list[dict[str, Any]] = []
     with _LOCK:
-        return [dict(it) for it in reversed(_TOKENS)]
+        changed = False
+        kept: list[dict[str, Any]] = []
+        for it in _TOKENS:
+            exp = _as_optional_int(it.get("expires_at"))
+            if exp is None or cur_ts < exp:
+                kept.append(it)
+                continue
+            action = normalize_expire_action(it.get("expire_action"))
+            old_full = _full_key(it.get("key"))
+            if action == "delete":
+                changed = True
+                events.append(
+                    {
+                        "action": "delete",
+                        "id": it.get("id"),
+                        "name": it.get("name") or "",
+                        "old_key": old_full,
+                    }
+                )
+                continue
+
+            ttl = _as_optional_int(it.get("ttl_seconds"))
+            if ttl is None:
+                created = _as_optional_int(it.get("created_at")) or cur_ts
+                ttl = max(60, exp - created) if exp > created else 86400
+            if action == "rotate_key":
+                new_raw = secrets.token_hex(24)
+                it["key"] = new_raw
+                it["ttl_seconds"] = ttl
+                it["expires_at"] = cur_ts + ttl
+                it["last_refreshed_at"] = cur_ts
+                changed = True
+                events.append(
+                    {
+                        "action": "rotate_key",
+                        "id": it.get("id"),
+                        "name": it.get("name") or "",
+                        "old_key": old_full,
+                        "new_key": _full_key(new_raw),
+                        "expires_at": it["expires_at"],
+                        "reset_used": True,
+                    }
+                )
+                kept.append(it)
+                continue
+
+            # action == "renew_quota": 保持原密钥不变，顺延下一周期并清零已用配额
+            it["ttl_seconds"] = ttl
+            it["expires_at"] = cur_ts + ttl
+            it["last_refreshed_at"] = cur_ts
+            changed = True
+            events.append(
+                {
+                    "action": "renew_quota",
+                    "id": it.get("id"),
+                    "name": it.get("name") or "",
+                    "key": old_full,
+                    "expires_at": it["expires_at"],
+                }
+            )
+            kept.append(it)
+
+        if changed:
+            _TOKENS[:] = kept
+            _persist()
+
+    if events:
+        _dispatch_lifecycle_events(events)
+    return events
 
 
-def create(name: str) -> dict[str, Any]:
+def list_all(*, now: float | None = None) -> list[dict[str, Any]]:
+    sweep_expired(now=now)
+    with _LOCK:
+        return [_format_token(it) for it in reversed(_TOKENS)]
+
+
+def get(token_id: int, *, now: float | None = None) -> dict[str, Any] | None:
+    sweep_expired(now=now)
+    with _LOCK:
+        for it in _TOKENS:
+            if it.get("id") == token_id:
+                return _format_token(it)
+    return None
+
+
+def create(
+    name: str,
+    *,
+    ttl_seconds: object = None,
+    expires_at: object = None,
+    expire_action: object = "delete",
+    allow_web_search: bool = True,
+    now: float | None = None,
+) -> dict[str, Any]:
     load()
     global _NEXT_ID
     clean_name = (name or "").strip() or "friend"
+    cur_ts = int(time.time() if now is None else float(now))
+    ttl, exp = _resolve_initial_expiry(ttl_seconds, expires_at, now=cur_ts)
+    action = normalize_expire_action(expire_action)
     with _LOCK:
         tid = _NEXT_ID
         _NEXT_ID += 1
@@ -143,27 +352,146 @@ def create(name: str) -> dict[str, Any]:
             "name": clean_name,
             "key": secrets.token_hex(24),
             "status": 1,
-            "allow_web_search": True,
-            "created_at": int(time.time()),
+            "allow_web_search": bool(allow_web_search),
+            "created_at": cur_ts,
+            "ttl_seconds": ttl,
+            "expires_at": exp,
+            "expire_action": action,
+            "last_refreshed_at": None,
         }
         _TOKENS.append(item)
         _persist()
-        return dict(item)
+        return _format_token(item)
 
 
-def seed_for_test(api_key: str, name: str = "test-key", status: int = 1) -> dict[str, Any]:
+def update(
+    token_id: int,
+    *,
+    name: object = _UNSET,
+    ttl_seconds: object = _UNSET,
+    expires_at: object = _UNSET,
+    expire_action: object = _UNSET,
+    allow_web_search: object = _UNSET,
+    status: object = _UNSET,
+    reset_timer: bool = False,
+    now: float | None = None,
+) -> dict[str, Any] | None:
+    """更新密钥备注、有效期、到期策略、状态或搜索权限。"""
+    sweep_expired(now=now)
+    cur_ts = int(time.time() if now is None else float(now))
+    with _LOCK:
+        for it in _TOKENS:
+            if it.get("id") != token_id:
+                continue
+            if name is not _UNSET:
+                clean = str(name or "").strip()
+                if clean:
+                    it["name"] = clean
+            if expire_action is not _UNSET:
+                it["expire_action"] = normalize_expire_action(expire_action)
+            if allow_web_search is not _UNSET and isinstance(allow_web_search, bool):
+                it["allow_web_search"] = allow_web_search
+            if status is not _UNSET and isinstance(status, int) and status in (1, 2):
+                it["status"] = status
+
+            old_ttl = _as_optional_int(it.get("ttl_seconds"))
+            if ttl_seconds is not _UNSET:
+                new_ttl = _as_optional_int(ttl_seconds)
+                if new_ttl is None:
+                    # 明确切回永久有效
+                    it["ttl_seconds"] = None
+                    it["expires_at"] = None
+                else:
+                    it["ttl_seconds"] = new_ttl
+                    if expires_at is _UNSET:
+                        if reset_timer or old_ttl != new_ttl or not _as_optional_int(it.get("expires_at")):
+                            it["expires_at"] = cur_ts + new_ttl
+            if expires_at is not _UNSET:
+                exp_val = _as_optional_int(expires_at)
+                if exp_val is None:
+                    it["ttl_seconds"] = None
+                    it["expires_at"] = None
+                else:
+                    it["expires_at"] = exp_val
+                    if ttl_seconds is _UNSET and exp_val > cur_ts:
+                        it["ttl_seconds"] = max(1, exp_val - cur_ts)
+            elif reset_timer:
+                cur_ttl = _as_optional_int(it.get("ttl_seconds"))
+                if cur_ttl is not None:
+                    it["expires_at"] = cur_ts + cur_ttl
+
+            _persist()
+            return _format_token(it)
+    return None
+
+
+def rotate_key(
+    token_id: int,
+    *,
+    reset_timer: bool = True,
+    reset_used: bool = True,
+    now: float | None = None,
+) -> dict[str, Any] | None:
+    """手动立即刷新生成新的 sk- 密钥，旧密钥立即失效。"""
+    sweep_expired(now=now)
+    cur_ts = int(time.time() if now is None else float(now))
+    events: list[dict[str, Any]] = []
+    updated_item: dict[str, Any] | None = None
+    with _LOCK:
+        for it in _TOKENS:
+            if it.get("id") != token_id:
+                continue
+            old_full = _full_key(it.get("key"))
+            new_raw = secrets.token_hex(24)
+            it["key"] = new_raw
+            it["last_refreshed_at"] = cur_ts
+            cur_ttl = _as_optional_int(it.get("ttl_seconds"))
+            if reset_timer and cur_ttl is not None:
+                it["expires_at"] = cur_ts + cur_ttl
+            _persist()
+            events.append(
+                {
+                    "action": "rotate_key",
+                    "id": token_id,
+                    "old_key": old_full,
+                    "new_key": _full_key(new_raw),
+                    "reset_used": reset_used,
+                }
+            )
+            updated_item = _format_token(it)
+            break
+    if events:
+        _dispatch_lifecycle_events(events)
+    return updated_item
+
+
+def seed_for_test(
+    api_key: str,
+    name: str = "test-key",
+    status: int = 1,
+    *,
+    ttl_seconds: int | None = None,
+    expires_at: int | None = None,
+    expire_action: str = "delete",
+) -> dict[str, Any]:
     load()
     global _NEXT_ID
     raw = (api_key or "").strip()
     if raw.startswith("sk-"):
         raw = raw[3:]
+    cur_ts = int(time.time())
+    ttl, exp = _resolve_initial_expiry(ttl_seconds, expires_at, now=cur_ts)
+    action = normalize_expire_action(expire_action)
     with _LOCK:
         for it in _TOKENS:
             if it.get("key") == raw:
                 it["name"] = name
                 it["status"] = status
+                it["ttl_seconds"] = ttl
+                it["expires_at"] = exp
+                it["expire_action"] = action
                 _persist()
-                return dict(it)
+                return _format_token(it)
         tid = _NEXT_ID
         _NEXT_ID += 1
         item = {
@@ -171,43 +499,53 @@ def seed_for_test(api_key: str, name: str = "test-key", status: int = 1) -> dict
             "name": name,
             "key": raw,
             "status": status,
-            "created_at": int(time.time()),
+            "allow_web_search": True,
+            "created_at": cur_ts,
+            "ttl_seconds": ttl,
+            "expires_at": exp,
+            "expire_action": action,
+            "last_refreshed_at": None,
         }
         _TOKENS.append(item)
         _persist()
-        return dict(item)
+        return _format_token(item)
 
 
 def toggle(token_id: int) -> dict[str, Any] | None:
-    load()
+    sweep_expired()
     with _LOCK:
         for it in _TOKENS:
             if it.get("id") == token_id:
                 it["status"] = 2 if it.get("status") == 1 else 1
                 _persist()
-                return dict(it)
+                return _format_token(it)
     return None
 
 
 def toggle_web_search(token_id: int) -> dict[str, Any] | None:
-    load()
+    sweep_expired()
     with _LOCK:
         for it in _TOKENS:
             if it.get("id") == token_id:
                 it["allow_web_search"] = not bool(it.get("allow_web_search", True))
                 _persist()
-                return dict(it)
+                return _format_token(it)
     return None
 
 
 def delete(token_id: int) -> bool:
     load()
+    deleted_full = ""
     with _LOCK:
         for i, it in enumerate(_TOKENS):
             if it.get("id") == token_id:
+                deleted_full = _full_key(it.get("key"))
                 _TOKENS.pop(i)
                 _persist()
-                return True
+                break
+    if deleted_full:
+        _dispatch_lifecycle_events([{"action": "delete", "id": token_id, "old_key": deleted_full}])
+        return True
     return False
 
 
@@ -220,8 +558,8 @@ def clear() -> None:
         _persist()
 
 
-def verify(api_key: str) -> dict[str, Any] | None:
-    load()
+def verify(api_key: str, *, now: float | None = None) -> dict[str, Any] | None:
+    sweep_expired(now=now)
     raw = (api_key or "").strip()
     if not raw:
         return None
@@ -230,12 +568,12 @@ def verify(api_key: str) -> dict[str, Any] | None:
     with _LOCK:
         for it in _TOKENS:
             if it.get("key") == raw and it.get("status") == 1:
-                return dict(it)
+                return _format_token(it)
     return None
 
 
-def index_active() -> dict[str, dict[str, str]]:
-    load()
+def index_active(*, now: float | None = None) -> dict[str, dict[str, str]]:
+    sweep_expired(now=now)
     out: dict[str, dict[str, str]] = {}
     with _LOCK:
         for it in _TOKENS:
@@ -250,8 +588,8 @@ def index_active() -> dict[str, dict[str, str]]:
     return out
 
 
-def display_index() -> dict[str, dict[str, Any]]:
-    load()
+def display_index(*, now: float | None = None) -> dict[str, dict[str, Any]]:
+    sweep_expired(now=now)
     out: dict[str, dict[str, Any]] = {}
     with _LOCK:
         for it in _TOKENS:

@@ -351,3 +351,40 @@ async def test_stats_quotas_aggregates_error_codes_across_prefixes(monkeypatch):
             request_log._seq = saved_seq
 
 
+@pytest.mark.asyncio
+async def test_model_filter_versions_other_and_refresh_bypasses_cache(tmp_path, monkeypatch):
+    from aistudio_api.api.state import runtime_state
+    from aistudio_api.application import model_filter
+    from aistudio_api.config import settings
+    from aistudio_api.infrastructure.gateway.model_discovery import model_discovery
+
+    monkeypatch.setenv("AISTUDIO_DATA_DIR", str(tmp_path))
+    monkeypatch.setattr(settings, "web_password", None)
+    monkeypatch.setattr(runtime_state, "client", None)
+    model_filter.invalidate()
+    try:
+        assert "gemini-helium" in model_filter.DEFAULT_WHITELIST_MODELS
+        model_filter.save({"mode": "versions", "versions": ["4", "其他"], "models": []})
+        assert model_filter.is_allowed("gemini-helium") is True
+        assert model_filter.is_allowed("gemini-4-hydrogen") is True
+        assert model_filter.is_allowed("gemini-3.6-flash") is False
+
+        seen_force_flags: list[bool] = []
+
+        async def _fake_get_models(*, session=None, force_refresh: bool = False):
+            seen_force_flags.append(force_refresh)
+            return [{"id": "gemini-4-hydrogen"}, {"id": "gemini-helium"}]
+
+        monkeypatch.setattr(model_discovery, "get_models", _fake_get_models)
+        async with _client() as client:
+            r_cached = await client.get("/model-filter")
+            r_fresh = await client.get("/model-filter?refresh=1")
+        assert r_cached.status_code == 200
+        assert r_fresh.status_code == 200
+        assert seen_force_flags == [False, True]
+        groups = {g["version"]: g["models"] for g in r_fresh.json()["groups"]}
+        assert "gemini-helium" in groups.get("其他", [])
+    finally:
+        model_filter.invalidate()
+
+

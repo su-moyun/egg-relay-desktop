@@ -15,7 +15,7 @@ const emit = defineEmits<{
   'update:rules': [val: PaidModelRulesConfig]
 }>()
 
-const DEFAULT_TIERS = ['Free', 'Plus', 'Pro', 'Ultra', 'Ultra_20X']
+const DEFAULT_TIERS = ['Free', 'Plus', 'Pro_Trial', 'Pro', 'Ultra', 'Ultra_20X']
 const newRuleKey = ref('')
 
 const tierChoices = computed(() => {
