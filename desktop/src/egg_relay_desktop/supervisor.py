@@ -20,12 +20,14 @@ import httpx
 
 from .config_init import (
     CLOUDFLARED_PROTOCOLS,
+    CLOUDFLARED_PROXY_MODES,
     DesktopSettings,
     build_aistudio_env,
     build_gateway_env,
     build_worker_base_env,
     ensure_aistudio_config,
     load_desktop_settings,
+    normalize_cloudflared_proxy_mode,
     save_desktop_settings,
 )
 from .constants import (
@@ -176,6 +178,7 @@ class RelaySupervisor:
         self._workers: dict[str, WorkerState] = {}
         self._ai_port: int | None = None
         self._gateway_port: int | None = None
+        self._gateway_cloudflared_proxy: str = ""
         self._started = False
         self._supervisor_log = RotatingLogWriter(
             self.paths.logs_dir / "supervisor.log", self.log_max_bytes
@@ -307,10 +310,23 @@ class RelaySupervisor:
             env["PYTHONPATH"] = pythonpath
         return env
 
+    def resolved_cloudflared_proxy(self) -> str:
+        """Return ``GATEWAY_CLOUDFLARED_PROXY`` for the current settings."""
+        mode = normalize_cloudflared_proxy_mode(
+            getattr(self.settings, "cloudflared_proxy_mode", "direct")
+        )
+        if mode != "follow":
+            return ""
+        eff = str(self.effective_proxy() or "").strip()
+        if eff.lower() in ("", "direct", "none", "off"):
+            return ""
+        return eff
+
     def gateway_env(self, gw_port: int) -> dict[str, str]:
         """Build the full child environment for a gateway worker."""
         ai_port = self._ai_port or DEFAULT_AI_PORT
         protocol = getattr(self.settings, "cloudflared_protocol", "auto")
+        cf_proxy = self.resolved_cloudflared_proxy()
         env = build_gateway_env(
             self.paths,
             self.secrets,
@@ -318,6 +334,7 @@ class RelaySupervisor:
             gw_port,
             base_env=self._base_env(),
             cloudflared_protocol=protocol,
+            cloudflared_proxy=cf_proxy,
         )
         pythonpath = self._compute_pythonpath(env)
         if pythonpath:
@@ -363,6 +380,9 @@ class RelaySupervisor:
             env = self.aistudio_env(port, proxy_value)
         else:
             env = self.gateway_env(port)
+            self._gateway_cloudflared_proxy = str(
+                env.get("GATEWAY_CLOUDFLARED_PROXY") or ""
+            )
         log_path = self.paths.logs_dir / f"{name}.log"
         sink = RotatingLogWriter(log_path, self.log_max_bytes)
         command = self._worker_command(name)
@@ -476,9 +496,53 @@ class RelaySupervisor:
         self.settings.proxy_url = normalized_url
         save_desktop_settings(self.paths, self.settings)
         ai_state = self._workers.get(WORKER_AISTUDIO)
-        if ai_state is None or not ai_state.alive():
-            return
-        self.restart_aistudio()
+        if ai_state is not None and ai_state.alive():
+            self.restart_aistudio()
+        gw_state = self._workers.get(WORKER_GATEWAY)
+        if (
+            gw_state is not None
+            and gw_state.alive()
+            and self.resolved_cloudflared_proxy() != self._gateway_cloudflared_proxy
+        ):
+            self.restart_gateway()
+
+    def update_cloudflared_proxy_mode(self, proxy_mode: str) -> bool:
+        """Persist ``cloudflared_proxy_mode`` and restart gateway if env changed."""
+        mode = str(proxy_mode or "").strip().lower()
+        if mode not in CLOUDFLARED_PROXY_MODES:
+            raise ValueError("隧道代理模式必须是 direct 或 follow")
+        self.settings.cloudflared_proxy_mode = mode
+        save_desktop_settings(self.paths, self.settings)
+        gw_state = self._workers.get(WORKER_GATEWAY)
+        if (
+            gw_state is not None
+            and gw_state.alive()
+            and self.resolved_cloudflared_proxy() != self._gateway_cloudflared_proxy
+        ):
+            self.restart_gateway()
+            return True
+        return False
+
+    def restart_gateway(self) -> None:
+        """Stop and restart only the gateway worker with refreshed env."""
+        if WORKER_GATEWAY not in self._workers:
+            raise RuntimeError("gateway worker 未运行")
+        with contextlib.suppress(Exception):
+            self.stop_quick_tunnel()
+        old_gw_port = self._gateway_port or DEFAULT_GATEWAY_PORT
+        self._stop_worker(WORKER_GATEWAY)
+        new_gw_port = find_free_port(old_gw_port)
+        self._gateway_port = new_gw_port
+        self._start_worker(WORKER_GATEWAY, new_gw_port, self.effective_proxy())
+        try:
+            self._wait_healthy(WORKER_GATEWAY, self.startup_timeout)
+        except Exception:
+            self._stop_worker(WORKER_GATEWAY)
+            raise
+        self._log(
+            f"restarted gateway on :{new_gw_port} "
+            f"cloudflared_proxy={self._redact_proxy(self._gateway_cloudflared_proxy) or 'direct'}"
+        )
 
     def restart_aistudio(self) -> None:
         """Stop and restart only the aistudio-api worker with fresh env."""

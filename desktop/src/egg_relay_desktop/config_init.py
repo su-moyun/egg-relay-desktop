@@ -32,6 +32,8 @@ _VALID_PROXY_MODES = frozenset({"auto", "custom", "direct"})
 _VALID_START_PAGES = frozenset({"hub", "admin"})
 CLOUDFLARED_PROTOCOLS = ("auto", "quic", "http2")
 _VALID_CLOUDFLARED_PROTOCOLS = frozenset(CLOUDFLARED_PROTOCOLS)
+CLOUDFLARED_PROXY_MODES = ("direct", "follow")
+_VALID_CLOUDFLARED_PROXY_MODES = frozenset(CLOUDFLARED_PROXY_MODES)
 
 _NO_PROXY_VALUE = "127.0.0.1,localhost,::1"
 
@@ -44,6 +46,16 @@ def normalize_cloudflared_protocol(value: Any) -> str:
     return "auto"
 
 
+def normalize_cloudflared_proxy_mode(value: Any) -> str:
+    """Return a valid cloudflared proxy mode, falling back to ``direct``."""
+    text = str(value or "").strip().lower()
+    if text in ("follow", "proxy", "desktop", "inherit", "system"):
+        return "follow"
+    if text in _VALID_CLOUDFLARED_PROXY_MODES:
+        return text
+    return "direct"
+
+
 @dataclass
 class DesktopSettings:
     """Persisted user settings for ``<user_data>/desktop_settings.json``."""
@@ -54,12 +66,14 @@ class DesktopSettings:
     start_page: str = "hub"
     minimize_to_tray: bool = True
     cloudflared_protocol: str = "auto"
+    cloudflared_proxy_mode: str = "direct"
 
     def normalized(self) -> DesktopSettings:
         """Return a copy with out-of-range enum values reset to defaults."""
         mode = self.proxy_mode if self.proxy_mode in _VALID_PROXY_MODES else "auto"
         page = self.start_page if self.start_page in _VALID_START_PAGES else "hub"
         protocol = normalize_cloudflared_protocol(self.cloudflared_protocol)
+        cf_proxy_mode = normalize_cloudflared_proxy_mode(self.cloudflared_proxy_mode)
         return DesktopSettings(
             proxy_mode=mode,
             proxy_url=str(self.proxy_url or "").strip(),
@@ -67,6 +81,7 @@ class DesktopSettings:
             start_page=page,
             minimize_to_tray=bool(self.minimize_to_tray),
             cloudflared_protocol=protocol,
+            cloudflared_proxy_mode=cf_proxy_mode,
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -79,6 +94,7 @@ class DesktopSettings:
             "start_page": normalized.start_page,
             "minimize_to_tray": normalized.minimize_to_tray,
             "cloudflared_protocol": normalized.cloudflared_protocol,
+            "cloudflared_proxy_mode": normalized.cloudflared_proxy_mode,
         }
 
     @classmethod
@@ -99,6 +115,9 @@ class DesktopSettings:
             ),
             cloudflared_protocol=normalize_cloudflared_protocol(
                 data.get("cloudflared_protocol", defaults.cloudflared_protocol)
+            ),
+            cloudflared_proxy_mode=normalize_cloudflared_proxy_mode(
+                data.get("cloudflared_proxy_mode", defaults.cloudflared_proxy_mode)
             ),
         ).normalized()
 
@@ -318,11 +337,13 @@ def build_gateway_env(
     *,
     base_env: Mapping[str, str] | None = None,
     cloudflared_protocol: str = "auto",
+    cloudflared_proxy: str = "",
 ) -> dict[str, str]:
     """Build the isolated environment for the ``gateway`` worker.
 
     Ambient proxy variables are stripped so the gateway never routes upstream
-    requests or cloudflared quick tunnels through a proxy.
+    requests through a proxy; ``cloudflared`` only uses a proxy when
+    ``GATEWAY_CLOUDFLARED_PROXY`` is explicitly enabled.
     """
     env = _base_env_dict(base_env)
     env.pop("AISTUDIO_PROXY", None)
@@ -342,6 +363,7 @@ def build_gateway_env(
             "GATEWAY_ADMIN_SECRET": secrets_bundle.admin_secret,
             "GATEWAY_ADMIN_PORTAL_TOKEN": secrets_bundle.admin_portal_token,
             "GATEWAY_QUICK_ALLOW_ADMIN": "0",
+            "GATEWAY_LOGS_DIR": str(paths.logs_dir),
             "GATEWAY_CACHE_FILE": str(paths.gateway_dir / "cache" / "responses.json"),
             "GATEWAY_TOKENS_FILE": str(paths.gateway_dir / "tokens.json"),
             "GATEWAY_QUOTA_FILE": str(paths.gateway_dir / "quotas.json"),
@@ -359,4 +381,7 @@ def build_gateway_env(
             "PYTHONDONTWRITEBYTECODE": "1",
         }
     )
+    cf_proxy = str(cloudflared_proxy or "").strip()
+    if cf_proxy and cf_proxy.lower() not in _DIRECT_PROXY_TOKENS:
+        env["GATEWAY_CLOUDFLARED_PROXY"] = cf_proxy
     return env

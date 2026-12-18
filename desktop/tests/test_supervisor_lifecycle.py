@@ -519,3 +519,50 @@ def test_supervisor_lifecycle_real_workers(tmp_path, monkeypatch):
     repo_after = _repo_snapshot(REPO_ROOT)
     new_files = sorted(repo_after - repo_before)
     assert new_files == [], f"unexpected new runtime files in repo: {new_files}"
+
+
+def test_supervisor_cloudflared_proxy_mode_env_and_restart(tmp_path, monkeypatch):
+    from egg_relay_desktop.constants import WORKER_GATEWAY
+
+    paths = resolve_app_paths(tmp_path / "root")
+    supervisor = RelaySupervisor(
+        paths,
+        settings=DesktopSettings(
+            proxy_mode="custom",
+            proxy_url="http://127.0.0.1:7897",
+            cloudflared_proxy_mode="direct",
+        ),
+        secrets=_dummy_secrets(),
+    )
+    supervisor._ai_port = 18080
+    supervisor._gateway_port = 13001
+
+    env_direct = supervisor.gateway_env(13001)
+    assert env_direct["GATEWAY_LOGS_DIR"] == str(paths.logs_dir)
+    assert "GATEWAY_CLOUDFLARED_PROXY" not in env_direct
+
+    supervisor.settings.cloudflared_proxy_mode = "follow"
+    env_follow = supervisor.gateway_env(13001)
+    assert env_follow["GATEWAY_CLOUDFLARED_PROXY"] == "http://127.0.0.1:7897"
+
+    # Follow with direct desktop proxy resolves back to direct (unset).
+    supervisor.settings.proxy_mode = "direct"
+    assert supervisor.resolved_cloudflared_proxy() == ""
+
+    # Changing cloudflared_proxy_mode restarts running gateway when effective proxy differs.
+    supervisor.settings.proxy_mode = "custom"
+    supervisor.settings.cloudflared_proxy_mode = "direct"
+    supervisor._gateway_cloudflared_proxy = ""
+    restarted: list[str] = []
+
+    class _FakeAliveWorker:
+        def alive(self) -> bool:
+            return True
+
+    supervisor._workers[WORKER_GATEWAY] = _FakeAliveWorker()  # type: ignore[assignment]
+    monkeypatch.setattr(supervisor, "restart_gateway", lambda: restarted.append("gw"))
+
+    assert supervisor.update_cloudflared_proxy_mode("direct") is False
+    assert restarted == []
+    assert supervisor.update_cloudflared_proxy_mode("follow") is True
+    assert restarted == ["gw"]

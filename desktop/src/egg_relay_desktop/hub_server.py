@@ -37,9 +37,11 @@ from starlette.concurrency import run_in_threadpool
 
 from .config_init import (
     CLOUDFLARED_PROTOCOLS,
+    CLOUDFLARED_PROXY_MODES,
     DesktopSettings,
     load_desktop_settings,
     normalize_cloudflared_protocol,
+    normalize_cloudflared_proxy_mode,
     save_desktop_settings,
 )
 from .constants import APP_NAME, APP_SLUG, APP_VERSION
@@ -381,6 +383,7 @@ def build_diagnostic_report(
             f"网关服务健康: {bool(status.get('gateway_healthy'))} (port={status.get('gateway_port')})",
             f"代理模式: {getattr(cfg, 'proxy_mode', status.get('proxy_mode', 'unknown'))} | 生效代理: {effective_proxy or 'direct'}",
             f"隧道协议配置: {getattr(cfg, 'cloudflared_protocol', 'auto')}",
+            f"隧道代理模式: {getattr(cfg, 'cloudflared_proxy_mode', 'direct')}",
             f"Quick Tunnel: running={bool(qt.get('running'))}, registered={bool(qt.get('registered'))}, connections={qt.get('connections', 0)}, protocol={qt.get('protocol', '')}",
             f"Quick Tunnel 最近错误: {qt.get('last_error') or '无'}",
             f"已导入账号数: {account_count}" + (f" [{', '.join(account_summaries)}]" if account_summaries else ""),
@@ -827,6 +830,9 @@ class HubServer:
             "quick_tunnel_url": quick_url,
             "quick_tunnel": quick_tunnel,
             "cloudflared_protocol": configured_protocol,
+            "cloudflared_proxy_mode": normalize_cloudflared_proxy_mode(
+                getattr(settings, "cloudflared_proxy_mode", "direct")
+            ),
             "tunnel_active": bool(quick_url),
             "wizard_completed": bool(settings.wizard_completed),
             "start_page": settings.start_page,
@@ -1155,8 +1161,20 @@ class HubServer:
             "message": f"成功导入 {len(accounts)} 个 Google 账号",
         }
 
-    def start_tunnel(self, protocol: str | None = None) -> dict[str, Any]:
+    def start_tunnel(
+        self, protocol: str | None = None, proxy_mode: str | None = None
+    ) -> dict[str, Any]:
         settings = self._current_settings()
+        if proxy_mode is not None and str(proxy_mode).strip():
+            mode_text = str(proxy_mode).strip().lower()
+            if mode_text not in CLOUDFLARED_PROXY_MODES:
+                raise ValueError("隧道代理模式必须是 direct 或 follow")
+            updater = getattr(self.supervisor, "update_cloudflared_proxy_mode", None)
+            if callable(updater):
+                updater(mode_text)
+            else:
+                settings.cloudflared_proxy_mode = mode_text
+                save_desktop_settings(self.paths, settings)
         requested_protocol: str | None = None
         if protocol is not None and str(protocol).strip():
             text = str(protocol).strip().lower()
@@ -1195,6 +1213,9 @@ class HubServer:
             "protocol": requested_protocol
             or normalize_cloudflared_protocol(
                 getattr(settings, "cloudflared_protocol", "auto")
+            ),
+            "cloudflared_proxy_mode": normalize_cloudflared_proxy_mode(
+                getattr(settings, "cloudflared_proxy_mode", "direct")
             ),
             "quick_tunnel": quick_tunnel,
             "message": "临时公网隧道已开启" if url else "已请求开启临时公网隧道",
@@ -1583,8 +1604,16 @@ class HubServer:
                 if protocol and protocol not in CLOUDFLARED_PROTOCOLS:
                     return self._json_error("隧道协议必须是 auto / quic / http2")
                 protocol = protocol or None
+            proxy_mode = body.get("proxy_mode")
+            if proxy_mode is not None:
+                proxy_mode = str(proxy_mode).strip().lower()
+                if proxy_mode and proxy_mode not in CLOUDFLARED_PROXY_MODES:
+                    return self._json_error("隧道代理模式必须是 direct 或 follow")
+                proxy_mode = proxy_mode or None
             try:
-                return await run_in_threadpool(self.start_tunnel, protocol)
+                return await run_in_threadpool(
+                    self.start_tunnel, protocol, proxy_mode=proxy_mode
+                )
             except ValueError as exc:
                 return self._json_error(str(exc))
             except Exception as exc:  # noqa: BLE001
@@ -2001,6 +2030,14 @@ footer { text-align: center; color: var(--muted); font-size: 12px; margin-top: 2
         </select>
         <div class="hint">Clash Verge TUN 等虚拟网卡环境若 HTTP/2 出现 TLS handshake timeout / EOF 连接失败，请选择 QUIC。</div>
       </div>
+      <div class="form-row">
+        <label for="tunnel-proxy-mode">临时公网隧道网络方式</label>
+        <select id="tunnel-proxy-mode">
+          <option value="direct">直连 / TUN 模式（默认，清空代理变量）</option>
+          <option value="follow">跟随桌面网络代理（直连卡在 trycloudflare.com 时选此项）</option>
+        </select>
+        <div class="hint">默认直连（适合裸连或已开 Clash TUN）；若未开 TUN 且直连卡在 Requesting new quick Tunnel on trycloudflare.com 超时，可切为「跟随桌面网络代理」并建议搭配 HTTP/2 协议重试。</div>
+      </div>
       <div class="row-actions">
         <button class="btn primary" onclick="openAdmin()">打开统一 Web 控制台</button>
         <button class="btn" id="tunnel-btn" onclick="toggleTunnel()">开启临时公网隧道</button>
@@ -2388,8 +2425,16 @@ function renderState(data) {
 
   $("tunnel-btn").textContent = data.tunnel_active ? "停止临时公网隧道" : "开启临时公网隧道";
   const protocolSelect = $("tunnel-protocol");
-  if (protocolSelect) {
-    protocolSelect.value = data.cloudflared_protocol || qtProtocol || "auto";
+  const serverProtocol = data.cloudflared_protocol || qtProtocol || "auto";
+  if (protocolSelect && pageState.lastTunnelProtocol !== serverProtocol) {
+    protocolSelect.value = serverProtocol;
+    pageState.lastTunnelProtocol = serverProtocol;
+  }
+  const tunnelProxySelect = $("tunnel-proxy-mode");
+  const serverTunnelProxy = data.cloudflared_proxy_mode || "direct";
+  if (tunnelProxySelect && pageState.lastTunnelProxy !== serverTunnelProxy) {
+    tunnelProxySelect.value = serverTunnelProxy;
+    pageState.lastTunnelProxy = serverTunnelProxy;
   }
 
   const accounts = Array.isArray(data.accounts) ? data.accounts : [];
@@ -2669,9 +2714,15 @@ async function toggleTunnel() {
   const active = Boolean(pageState.data && pageState.data.tunnel_active);
   const protocolEl = $("tunnel-protocol");
   const protocol = protocolEl ? protocolEl.value : "auto";
+  const proxyModeEl = $("tunnel-proxy-mode");
+  const proxyMode = proxyModeEl ? proxyModeEl.value : "direct";
   try {
-    const body = active ? {} : { protocol: protocol };
+    const body = active ? {} : { protocol: protocol, proxy_mode: proxyMode };
     const result = await api(active ? "/api/desktop/tunnel/stop" : "/api/desktop/tunnel/start", body);
+    if (!active) {
+      pageState.lastTunnelProtocol = result.protocol || protocol;
+      pageState.lastTunnelProxy = result.cloudflared_proxy_mode || proxyMode;
+    }
     toast(result.message || (active ? "已停止" : "已开启"), "ok");
     await refreshState();
   } catch (err) {

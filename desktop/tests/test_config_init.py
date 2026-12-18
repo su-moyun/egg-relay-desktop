@@ -61,6 +61,7 @@ def test_desktop_settings_defaults_and_roundtrip(tmp_path):
     assert raw["start_page"] == "admin"
     assert raw["minimize_to_tray"] is False
     assert raw["cloudflared_protocol"] == "quic"
+    assert raw["cloudflared_proxy_mode"] == "direct"
     if os.name != "nt":
         assert stat.S_IMODE(saved_path.stat().st_mode) == 0o600
 
@@ -88,10 +89,18 @@ def test_desktop_settings_sanitizes_and_tolerates_corrupt_file(tmp_path):
     assert loaded.cloudflared_protocol == "auto"
 
     app_paths.desktop_settings_file.write_text(
-        json.dumps({"cloudflared_protocol": " QUIC "}),
+        json.dumps({"cloudflared_protocol": " QUIC ", "cloudflared_proxy_mode": "inherit"}),
         encoding="utf-8",
     )
-    assert config_init.load_desktop_settings(app_paths).cloudflared_protocol == "quic"
+    loaded_norm = config_init.load_desktop_settings(app_paths)
+    assert loaded_norm.cloudflared_protocol == "quic"
+    assert loaded_norm.cloudflared_proxy_mode == "follow"
+
+    app_paths.desktop_settings_file.write_text(
+        json.dumps({"cloudflared_proxy_mode": "bogus"}),
+        encoding="utf-8",
+    )
+    assert config_init.load_desktop_settings(app_paths).cloudflared_proxy_mode == "direct"
 
     app_paths.desktop_settings_file.write_text("{not-json", encoding="utf-8")
     assert config_init.load_desktop_settings(app_paths).proxy_mode == "auto"
@@ -296,6 +305,7 @@ def test_build_gateway_env_paths_and_cleared_proxy(tmp_path):
         "GATEWAY_ADMIN_SECRET": secrets_bundle.admin_secret,
         "GATEWAY_ADMIN_PORTAL_TOKEN": secrets_bundle.admin_portal_token,
         "GATEWAY_QUICK_ALLOW_ADMIN": "0",
+        "GATEWAY_LOGS_DIR": str(app_paths.logs_dir),
         "GATEWAY_CACHE_FILE": str(
             app_paths.gateway_dir / "cache" / "responses.json"
         ),
@@ -317,6 +327,7 @@ def test_build_gateway_env_paths_and_cleared_proxy(tmp_path):
         assert env[key] == value
     assert "GATEWAY_CLOUDFLARED_EXE" in env
     assert env["GATEWAY_CLOUDFLARED_EXE"]
+    assert "GATEWAY_CLOUDFLARED_PROXY" not in env
 
     env_quic = config_init.build_gateway_env(
         app_paths,
@@ -325,16 +336,20 @@ def test_build_gateway_env_paths_and_cleared_proxy(tmp_path):
         13001,
         base_env=base_env,
         cloudflared_protocol="QUIC",
+        cloudflared_proxy="http://127.0.0.1:7897",
     )
     assert env_quic["GATEWAY_CLOUDFLARED_PROTOCOL"] == "quic"
+    assert env_quic["GATEWAY_CLOUDFLARED_PROXY"] == "http://127.0.0.1:7897"
     env_invalid = config_init.build_gateway_env(
         app_paths,
         secrets_bundle,
         19090,
         13001,
         cloudflared_protocol="bogus",
+        cloudflared_proxy="direct",
     )
     assert env_invalid["GATEWAY_CLOUDFLARED_PROTOCOL"] == "auto"
+    assert "GATEWAY_CLOUDFLARED_PROXY" not in env_invalid
     # Ensure all generated state paths stay under the temp data root.
     for key in (
         "GATEWAY_CACHE_FILE",

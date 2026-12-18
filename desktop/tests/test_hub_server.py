@@ -428,24 +428,28 @@ def test_hub_keys_tunnel_wizard_and_tool_actions(hub_env, monkeypatch):
     assert state["quick_tunnel"]["registered"] is True
     assert state["quick_tunnel"]["connections"] == 1
 
-    # Tunnel start with protocol validates, persists to settings and forwards it.
+    # Tunnel start with protocol & proxy_mode validates, persists and forwards them.
     r = client.post(
         "/api/desktop/tunnel/start",
         headers=_AUTH,
-        json={"protocol": "quic"},
+        json={"protocol": "quic", "proxy_mode": "follow"},
     )
     assert r.status_code == 200
     assert r.json()["protocol"] == "quic"
+    assert r.json()["cloudflared_proxy_mode"] == "follow"
     assert ("rotate_quick_tunnel", "quic") in fake.calls
     assert fake.settings.cloudflared_protocol == "quic"
+    assert fake.settings.cloudflared_proxy_mode == "follow"
     saved = json.loads(paths.desktop_settings_file.read_text(encoding="utf-8"))
     assert saved["cloudflared_protocol"] == "quic"
+    assert saved["cloudflared_proxy_mode"] == "follow"
     state = client.get("/api/desktop/state", headers=_AUTH).json()
     assert state["cloudflared_protocol"] == "quic"
+    assert state["cloudflared_proxy_mode"] == "follow"
     assert state["quick_tunnel"]["protocol"] == "quic"
     assert state["quick_tunnel"]["registered"] is True
 
-    # Invalid protocols are rejected with 400.
+    # Invalid protocols / proxy_mode are rejected with 400.
     for bad_protocol in ("bogus", "h2mux"):
         r_bad = client.post(
             "/api/desktop/tunnel/start",
@@ -453,6 +457,17 @@ def test_hub_keys_tunnel_wizard_and_tool_actions(hub_env, monkeypatch):
             json={"protocol": bad_protocol},
         )
         assert r_bad.status_code == 400
+    assert (
+        client.post(
+            "/api/desktop/tunnel/start",
+            headers=_AUTH,
+            json={"proxy_mode": "invalid"},
+        ).status_code
+        == 400
+    )
+    html_text = client.get("/").text
+    assert "tunnel-proxy-mode" in html_text
+    assert "跟随桌面网络代理" in html_text
     # Empty body remains accepted (optional protocol).
     r_empty = client.post("/api/desktop/tunnel/start", headers=_AUTH)
     assert r_empty.status_code == 200
