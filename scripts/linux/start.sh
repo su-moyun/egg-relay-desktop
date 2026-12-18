@@ -90,9 +90,14 @@ GW_UPSTREAM="${GATEWAY_UPSTREAM:-http://127.0.0.1:${AI_PORT}}"
 LOCAL_AISTUDIO_ENABLED=0
 if [ -d "$RELAY_DIR/aistudio-api" ] && { [ "${START_AISTUDIO:-0}" = "1" ] || [[ "$GW_UPSTREAM" == *"127.0.0.1:${AI_PORT}"* ]] || [[ "$GW_UPSTREAM" == *"localhost:${AI_PORT}"* ]]; }; then
   LOCAL_AISTUDIO_ENABLED=1
-  mkdir -p "$RELAY_DIR/aistudio-api/data"
+  # 统一导出 aistudio-api 的数据/配置路径；aistudio-api/start.sh 会继承这些环境变量，
+  # 确保后续子进程与网关读取的是同一份 config.yaml（优先使用已有环境变量）。
+  export AISTUDIO_DATA_DIR="${AISTUDIO_DATA_DIR:-$RELAY_DIR/aistudio-api/data}"
+  export AISTUDIO_CONFIG_FILE="${AISTUDIO_CONFIG_FILE:-$AISTUDIO_DATA_DIR/config.yaml}"
+  mkdir -p "$AISTUDIO_DATA_DIR" "$(dirname "$AISTUDIO_CONFIG_FILE")"
+
   if [ -z "${AISTUDIO_WEB_PASSWORD:-}" ]; then
-    WEB_PW_FILE="$RELAY_DIR/aistudio-api/data/.web_password"
+    WEB_PW_FILE="$AISTUDIO_DATA_DIR/.web_password"
     if [ -s "$WEB_PW_FILE" ]; then
       AISTUDIO_WEB_PASSWORD="$(tr -d ' \r\n' < "$WEB_PW_FILE")"
     else
@@ -101,7 +106,133 @@ if [ -d "$RELAY_DIR/aistudio-api" ] && { [ "${START_AISTUDIO:-0}" = "1" ] || [[ 
     fi
     export AISTUDIO_WEB_PASSWORD
   fi
-  if ! curl -sf "http://127.0.0.1:${AI_PORT}/health" >/dev/null 2>&1; then
+
+  # 先准备网关推理 Key 并写入 config.yaml，再拉起 aistudio-api，
+  # 避免子进程启动后才补写密钥导致上游鉴权失败（或写到错位路径）。
+  AI_PY="$RELAY_DIR/aistudio-api/.venv/bin/python"
+  CONFIG_PY="$VENV_PY"
+  if [ -x "$AI_PY" ] && "$AI_PY" -c "import yaml" >/dev/null 2>&1; then
+    CONFIG_PY="$AI_PY"
+  fi
+  GW_KEY_FILE="$AISTUDIO_DATA_DIR/.gateway_api_key"
+  GW_KEY_NEWLY_WRITTEN=0
+  if [ -z "${GATEWAY_UPSTREAM_API_KEY:-}" ]; then
+    if [ -s "$GW_KEY_FILE" ]; then
+      GATEWAY_UPSTREAM_API_KEY="$(tr -d ' \r\n' < "$GW_KEY_FILE")"
+    else
+      GATEWAY_UPSTREAM_API_KEY="$("$VENV_PY" -c "import secrets; print('sk-aistudio-' + secrets.token_hex(16))")"
+      (umask 077 && printf '%s\n' "$GATEWAY_UPSTREAM_API_KEY" > "$GW_KEY_FILE")
+      GW_KEY_NEWLY_WRITTEN=1
+    fi
+    export GATEWAY_UPSTREAM_API_KEY
+  fi
+
+  # 与 aistudio_api/config.py 的 resolve_config_file 保持一致：
+  # 配置文件不存在时优先从 defaults/config.yaml 复制，其次从 aistudio-api/config.yaml 复制；
+  # 已有配置绝不覆盖。
+  if [ ! -f "$AISTUDIO_CONFIG_FILE" ]; then
+    for CONFIG_TPL in "$RELAY_DIR/aistudio-api/defaults/config.yaml" "$RELAY_DIR/aistudio-api/config.yaml"; do
+      if [ -f "$CONFIG_TPL" ]; then
+        if cp "$CONFIG_TPL" "$AISTUDIO_CONFIG_FILE" 2>/dev/null; then
+          break
+        fi
+      fi
+    done
+  fi
+
+  AISTUDIO_WAS_RUNNING=0
+  if curl -sf "http://127.0.0.1:${AI_PORT}/health" >/dev/null 2>&1; then
+    AISTUDIO_WAS_RUNNING=1
+  fi
+
+  CONFIG_HAD_GATEWAY_KEY=0
+  if [ -n "${GATEWAY_UPSTREAM_API_KEY:-}" ] && [ -f "$AISTUDIO_CONFIG_FILE" ] && grep -Fq -- "$GATEWAY_UPSTREAM_API_KEY" "$AISTUDIO_CONFIG_FILE" 2>/dev/null; then
+    CONFIG_HAD_GATEWAY_KEY=1
+  fi
+
+  if [ -n "${GATEWAY_UPSTREAM_API_KEY:-}" ]; then
+    # 成功写入时保持静默；任何异常都会打印明确警告，不再用 `|| true` 吞掉。
+    if ! INJECT_OUTPUT="$(
+      AISTUDIO_DATA_DIR="$AISTUDIO_DATA_DIR" \
+      AISTUDIO_CONFIG_FILE="$AISTUDIO_CONFIG_FILE" \
+      GATEWAY_UPSTREAM_API_KEY="$GATEWAY_UPSTREAM_API_KEY" \
+      "$CONFIG_PY" - <<'PY' 2>&1
+import json
+import os
+import re
+from datetime import datetime, timezone
+from pathlib import Path
+
+p = Path(os.environ["AISTUDIO_CONFIG_FILE"])
+target = os.environ.get("GATEWAY_UPSTREAM_API_KEY", "").strip()
+if not target:
+    raise SystemExit(0)
+p.parent.mkdir(parents=True, exist_ok=True)
+text = p.read_text(encoding="utf-8") if p.is_file() else ""
+created_at = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+entry_name = "egg-gateway-inference"
+try:
+    import yaml
+except ImportError:
+    yaml = None
+
+if yaml is not None:
+    try:
+        data = yaml.safe_load(text) if text.strip() else {}
+    except yaml.YAMLError as exc:
+        raise RuntimeError(f"解析 YAML 失败: {exc}") from exc
+    if not isinstance(data, dict):
+        data = {}
+    keys = data.get("api_keys") if isinstance(data.get("api_keys"), list) else []
+    existing = {item.get("key") if isinstance(item, dict) else str(item) for item in keys}
+    if target in existing:
+        raise SystemExit(0)
+    keys.append({"name": entry_name, "key": target, "created_at": created_at})
+    data["api_keys"] = keys
+    content = yaml.dump(data, allow_unicode=True, sort_keys=False)
+else:
+    if target in text:
+        raise SystemExit(0)
+    new_block = (
+        "api_keys:\n"
+        f"  - name: {entry_name}\n"
+        f"    key: {json.dumps(target)}\n"
+        f"    created_at: '{created_at}'\n"
+    ).rstrip("\n")
+    content, replaced = re.subn(
+        r"(?m)^api_keys:\s*\[\s*\]\s*(?:#.*)?$",
+        lambda _match: new_block,
+        text,
+        count=1,
+    )
+    if not replaced:
+        if text.strip():
+            raise RuntimeError(
+                "当前 Python 环境缺少 PyYAML，且现有 config.yaml 不是空 api_keys 模板，"
+                "无法安全写入；请安装 PyYAML 或手动在 aistudio-api 后台添加该密钥"
+            )
+        content = new_block + "\n"
+
+tmp = p.with_name(f"{p.name}.tmp")
+fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+try:
+    os.write(fd, content.encode("utf-8"))
+finally:
+    os.close(fd)
+os.replace(tmp, p)
+PY
+    )"; then
+      echo "[start] 警告: 无法将网关推理 Key 写入 $AISTUDIO_CONFIG_FILE: ${INJECT_OUTPUT:-未知错误}" >&2
+    fi
+  fi
+
+  if [ "$AISTUDIO_WAS_RUNNING" = "1" ] && [ "$CONFIG_HAD_GATEWAY_KEY" = "0" ]; then
+    echo "[start] 注意: 检测到 aistudio-api 已在运行，但此前配置中缺少当前网关推理 Key；已写入 $AISTUDIO_CONFIG_FILE，请重启 aistudio-api 使新密钥生效" >&2
+  elif [ "$AISTUDIO_WAS_RUNNING" = "1" ] && [ "$GW_KEY_NEWLY_WRITTEN" = "1" ]; then
+    echo "[start] 注意: aistudio-api 已在运行，刚刚新写入网关推理 Key；请重启 aistudio-api 使新密钥生效" >&2
+  fi
+
+  if [ "$AISTUDIO_WAS_RUNNING" = "0" ]; then
     echo "[start] 正在启动本地上游 aistudio-api (:$AI_PORT)..."
     nohup bash "$RELAY_DIR/aistudio-api/start.sh" --port "$AI_PORT" \
       >"$RELAY_DIR/aistudio-api/aistudio.out.log" 2>"$RELAY_DIR/aistudio-api/aistudio.err.log" &
@@ -112,43 +243,6 @@ if [ -d "$RELAY_DIR/aistudio-api" ] && { [ "${START_AISTUDIO:-0}" = "1" ] || [[ 
       sleep 0.5
     done
   fi
-  if [ -z "${GATEWAY_UPSTREAM_API_KEY:-}" ]; then
-    AI_PY="$RELAY_DIR/aistudio-api/.venv/bin/python"
-    GW_KEY_FILE="$RELAY_DIR/aistudio-api/data/.gateway_api_key"
-    if [ -s "$GW_KEY_FILE" ]; then
-      GATEWAY_UPSTREAM_API_KEY="$(tr -d ' \r\n' < "$GW_KEY_FILE")"
-    elif [ -x "$AI_PY" ]; then
-      GATEWAY_UPSTREAM_API_KEY="$("$VENV_PY" -c "import secrets; print('sk-aistudio-' + secrets.token_hex(16))")"
-      (umask 077 && printf '%s\n' "$GATEWAY_UPSTREAM_API_KEY" > "$GW_KEY_FILE")
-    fi
-    if [ -n "${GATEWAY_UPSTREAM_API_KEY:-}" ] && [ -x "$AI_PY" ]; then
-      AISTUDIO_DATA_DIR="$RELAY_DIR/aistudio-api/data" \
-      AISTUDIO_CONFIG_FILE="$RELAY_DIR/aistudio-api/data/config.yaml" \
-      "$AI_PY" -c "
-import os, yaml
-from pathlib import Path
-from datetime import datetime, timezone
-p = Path(os.environ['AISTUDIO_CONFIG_FILE'])
-p.parent.mkdir(parents=True, exist_ok=True)
-data = yaml.safe_load(p.read_text(encoding='utf-8')) if p.is_file() else {}
-if not isinstance(data, dict):
-    data = {}
-keys = data.get('api_keys') if isinstance(data.get('api_keys'), list) else []
-target = '''${GATEWAY_UPSTREAM_API_KEY}'''
-existing = {item.get('key') if isinstance(item, dict) else str(item) for item in keys}
-if target and target not in existing:
-    keys.append({'name': 'egg-gateway-inference', 'key': target, 'created_at': datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M:%S')})
-    data['api_keys'] = keys
-    tmp = p.with_suffix('.yaml.tmp')
-    fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    try:
-        os.write(fd, yaml.dump(data, allow_unicode=True, sort_keys=False).encode('utf-8'))
-    finally:
-        os.close(fd)
-    os.replace(tmp, p)
-" >/dev/null 2>&1 || true
-    fi
-  fi
 fi
 
 if [ ! -f "$RELAY_DIR/cloudflared/config.yml" ]; then
@@ -157,6 +251,19 @@ else
   DEFAULT_GW_HOST="127.0.0.1"
 fi
 GW_BIND_HOST="${GATEWAY_HOST:-$DEFAULT_GW_HOST}"
+
+# Cloudflare Quick Tunnel 协议：auto（默认，优先 QUIC 并回落 HTTP/2）/ quic / http2
+# 兼容旧变量 CLOUDFLARED_PROTOCOL；非法值回落 auto，并导出给网关子进程使用。
+CF_PROTO="${GATEWAY_CLOUDFLARED_PROTOCOL:-${CLOUDFLARED_PROTOCOL:-auto}}"
+CF_PROTO="$(printf '%s' "$CF_PROTO" | tr '[:upper:]' '[:lower:]')"
+case "$CF_PROTO" in
+  auto|quic|http2) ;;
+  *)
+    echo "[start] 警告: 不支持的 cloudflared 协议 '${CF_PROTO}'，已回落为 auto（可选 auto|quic|http2）" >&2
+    CF_PROTO="auto"
+    ;;
+esac
+export GATEWAY_CLOUDFLARED_PROTOCOL="$CF_PROTO"
 
 mkdir -p "$RELAY_DIR/cloudflared"
 QUICK_URL_FILE="${GATEWAY_QUICK_URL_FILE:-$RELAY_DIR/cloudflared/current-url.txt}"
@@ -173,6 +280,7 @@ if ! pgrep -f "$GW_DIR/gateway.py" >/dev/null 2>&1; then
   GATEWAY_QUICK_ALLOW_ADMIN="${GATEWAY_QUICK_ALLOW_ADMIN:-0}" \
   GATEWAY_QUICK_URL_FILE="$QUICK_URL_FILE" \
   GATEWAY_QUICK_LOG_FILE="$QUICK_LOG_FILE" \
+  GATEWAY_CLOUDFLARED_PROTOCOL="$CF_PROTO" \
   GATEWAY_DOMAIN_SUFFIX="${GATEWAY_DOMAIN_SUFFIX:-.${DOMAIN}}" \
   nohup "$VENV_PY" "$GW_DIR/gateway.py" \
     >"$GW_DIR/gw.out.log" 2>"$GW_DIR/gw.err.log" &
@@ -185,7 +293,11 @@ elif command -v cloudflared >/dev/null 2>&1; then
   CF_BIN="$(command -v cloudflared)"
 fi
 
+CF_FAIL_RE='(TLS handshake timeout|tls: |http2: .*(EOF|timeout|connection|failed)|failed to connect|Unable to establish connection|context deadline exceeded|connection reset by peer)'
+QUICK_TUNNEL_STATE="none"
+
 if [ -n "$CF_BIN" ] && [ -f "$RELAY_DIR/cloudflared/config.yml" ]; then
+  QUICK_TUNNEL_STATE="named"
   rm -f "$QUICK_URL_FILE"
   if ! pgrep -f "run $TUNNEL_NAME" >/dev/null 2>&1; then
     rm -f "$RELAY_DIR/cloudflared/named.log"
@@ -196,28 +308,47 @@ if [ -n "$CF_BIN" ] && [ -f "$RELAY_DIR/cloudflared/config.yml" ]; then
   fi
 elif [ -n "$CF_BIN" ] && [ "${AUTO_QUICK_TUNNEL:-1}" != "0" ]; then
   if ! pgrep -f "tunnel --url http://127.0.0.1:${GW_PORT}" >/dev/null 2>&1; then
-    echo "[start] 未检测到自定义域名隧道，自动拉起 Cloudflare Quick Tunnel..."
+    echo "[start] 未检测到自定义域名隧道，自动拉起 Cloudflare Quick Tunnel (protocol=${CF_PROTO})..."
     rm -f "$QUICK_LOG_FILE" "$QUICK_URL_FILE"
     nohup "$CF_BIN" tunnel \
       --url "http://127.0.0.1:${GW_PORT}" \
       --logfile "$QUICK_LOG_FILE" \
-      --protocol http2 \
+      --protocol "$CF_PROTO" \
       --edge-ip-version 4 \
       --no-autoupdate >/dev/null 2>&1 &
-    for _ in $(seq 1 24); do
-      qurl="$(grep -oE 'https://[a-z0-9-]+\.trycloudflare\.com' "$QUICK_LOG_FILE" 2>/dev/null | head -n1 || true)"
-      if [ -n "$qurl" ]; then
-        printf '%s\n' "$qurl" > "$QUICK_URL_FILE"
+    qurl=""
+    fail_hits=0
+    for _ in $(seq 1 40); do
+      if [ -z "$qurl" ]; then
+        qurl="$(grep -oE 'https://[a-z0-9-]+\.trycloudflare\.com' "$QUICK_LOG_FILE" 2>/dev/null | head -n1 || true)"
+      fi
+      if [ -n "$qurl" ] && grep -qF 'Registered tunnel connection' "$QUICK_LOG_FILE" 2>/dev/null; then
+        QUICK_TUNNEL_STATE="registered"
+        break
+      fi
+      if grep -qEi "$CF_FAIL_RE" "$QUICK_LOG_FILE" 2>/dev/null; then
+        fail_hits=$((fail_hits + 1))
+      else
+        fail_hits=0
+      fi
+      if [ "$fail_hits" -ge 2 ] && { [ -n "$qurl" ] || [ "$fail_hits" -ge 4 ]; }; then
+        QUICK_TUNNEL_STATE="failed"
         break
       fi
       sleep 0.5
     done
-    if [ ! -s "$QUICK_URL_FILE" ]; then
+    if [ "$QUICK_TUNNEL_STATE" = "registered" ] && [ -n "$qurl" ]; then
+      printf '%s\n' "$qurl" > "$QUICK_URL_FILE"
+    fi
+    if [ -z "$QUICK_TUNNEL_STATE" ] || [ "$QUICK_TUNNEL_STATE" = "none" ]; then
+      QUICK_TUNNEL_STATE="pending"
+    fi
+    if [ "$QUICK_TUNNEL_STATE" = "pending" ] && [ ! -s "$QUICK_URL_FILE" ]; then
       (
         for _ in $(seq 1 40); do
-          qurl="$(grep -oE 'https://[a-z0-9-]+\.trycloudflare\.com' "$QUICK_LOG_FILE" 2>/dev/null | head -n1 || true)"
-          if [ -n "$qurl" ]; then
-            printf '%s\n' "$qurl" > "$QUICK_URL_FILE"
+          late_url="$(grep -oE 'https://[a-z0-9-]+\.trycloudflare\.com' "$QUICK_LOG_FILE" 2>/dev/null | head -n1 || true)"
+          if [ -n "$late_url" ] && grep -qF 'Registered tunnel connection' "$QUICK_LOG_FILE" 2>/dev/null; then
+            printf '%s\n' "$late_url" > "$QUICK_URL_FILE"
             break
           fi
           sleep 0.5
@@ -226,7 +357,22 @@ elif [ -n "$CF_BIN" ] && [ "${AUTO_QUICK_TUNNEL:-1}" != "0" ]; then
     fi
   elif [ ! -s "$QUICK_URL_FILE" ] && [ -f "$QUICK_LOG_FILE" ]; then
     qurl="$(grep -oE 'https://[a-z0-9-]+\.trycloudflare\.com' "$QUICK_LOG_FILE" 2>/dev/null | head -n1 || true)"
-    [ -n "$qurl" ] && printf '%s\n' "$qurl" > "$QUICK_URL_FILE"
+    if [ -n "$qurl" ] && grep -qF 'Registered tunnel connection' "$QUICK_LOG_FILE" 2>/dev/null; then
+      printf '%s\n' "$qurl" > "$QUICK_URL_FILE"
+      QUICK_TUNNEL_STATE="registered"
+    elif grep -qEi "$CF_FAIL_RE" "$QUICK_LOG_FILE" 2>/dev/null; then
+      QUICK_TUNNEL_STATE="failed"
+    elif [ -n "$qurl" ]; then
+      QUICK_TUNNEL_STATE="pending"
+    fi
+  elif [ -f "$QUICK_LOG_FILE" ] || [ -s "$QUICK_URL_FILE" ]; then
+    if [ -f "$QUICK_LOG_FILE" ] && grep -qF 'Registered tunnel connection' "$QUICK_LOG_FILE" 2>/dev/null; then
+      QUICK_TUNNEL_STATE="registered"
+    elif [ -f "$QUICK_LOG_FILE" ] && grep -qEi "$CF_FAIL_RE" "$QUICK_LOG_FILE" 2>/dev/null; then
+      QUICK_TUNNEL_STATE="failed"
+    elif [ -s "$QUICK_URL_FILE" ]; then
+      QUICK_TUNNEL_STATE="pending"
+    fi
   fi
 elif ! pgrep -f "tunnel --url http://127.0.0.1:${GW_PORT}" >/dev/null 2>&1; then
   rm -f "$QUICK_URL_FILE"
@@ -255,6 +401,10 @@ if [ -f "$QUICK_URL_FILE" ]; then
 fi
 
 echo "------------------------------------------------------------"
+if [ "$QUICK_TUNNEL_STATE" = "failed" ]; then
+  echo "[start] 警告: Cloudflare Quick Tunnel 未建立注册连接 (protocol=${CF_PROTO})" >&2
+  echo "[start] 排障提示: 若日志出现 TLS handshake timeout / EOF / failed to connect（Clash Verge TUN 等虚拟网卡环境常见），请在 .env 设置 CLOUDFLARED_PROTOCOL=quic（或 GATEWAY_CLOUDFLARED_PROTOCOL=quic）后重启；并确认 UDP 443 出站未被拦截。" >&2
+fi
 echo "[start] Egg Relay 已就绪 (监听 ${GW_BIND_HOST}:${GW_PORT})"
 if [ -n "$TS_IP" ]; then
   echo "[start] Tailscale 统一管理面板: http://${TS_IP}:${GW_PORT}/admin"
@@ -263,15 +413,22 @@ if [ -f "$RELAY_DIR/cloudflared/config.yml" ] && [ "$DOMAIN" != "example.com" ];
   echo "[start] 自定义域名管理面板: https://admin.${DOMAIN}/admin"
 fi
 if [ -n "$QUICK_URL" ]; then
-  echo "[start] 朋友 API 地址: ${QUICK_URL}/v1"
-  if [ -n "$PORTAL_TOKEN" ]; then
-    if [ -t 1 ]; then
-      echo "[start] 私密公网管理入口: ${QUICK_URL}/portal-${PORTAL_TOKEN}"
-    else
-      echo "[start] 私密公网管理入口已生成，可执行查看: printf '%s/portal-%s\n' \"$QUICK_URL\" \"\$(cat \"$GW_DIR/cache/.admin_portal_token\")\""
+  if [ "$QUICK_TUNNEL_STATE" = "registered" ]; then
+    echo "[start] Cloudflare Quick Tunnel 已就绪（已注册连接, protocol=${CF_PROTO}）: ${QUICK_URL}"
+    echo "[start] 朋友 API 地址: ${QUICK_URL}/v1"
+    if [ -n "$PORTAL_TOKEN" ]; then
+      if [ -t 1 ]; then
+        echo "[start] 私密公网管理入口: ${QUICK_URL}/portal-${PORTAL_TOKEN}"
+      else
+        echo "[start] 私密公网管理入口已生成，可执行查看: printf '%s/portal-%s\n' \"$QUICK_URL\" \"\$(cat \"$GW_DIR/cache/.admin_portal_token\")\""
+      fi
+    elif [ -f "$GW_DIR/cache/.admin_portal_token" ]; then
+      echo "[start] 私密入口令牌文件: $GW_DIR/cache/.admin_portal_token"
     fi
-  elif [ -f "$GW_DIR/cache/.admin_portal_token" ]; then
-    echo "[start] 私密入口令牌文件: $GW_DIR/cache/.admin_portal_token"
+  elif [ "$QUICK_TUNNEL_STATE" = "failed" ]; then
+    echo "[start] 临时隧道地址（尚未注册连接，请先按上方提示切换协议）: ${QUICK_URL}"
+  else
+    echo "[start] 临时隧道地址（仍在等待 Registered tunnel connection, protocol=${CF_PROTO}）: ${QUICK_URL}"
   fi
 fi
 echo "[start] 本机/端口转发入口: http://127.0.0.1:${GW_PORT}/login (InstaBox 端口预览域名也可直接打开 /login)"

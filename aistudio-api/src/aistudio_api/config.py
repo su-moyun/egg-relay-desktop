@@ -216,8 +216,13 @@ def discover_auth_file() -> str | None:
 
 
 def discover_proxy_url() -> str | None:
+    explicit = (os.getenv("AISTUDIO_PROXY") or "").strip()
+    # 显式直连模式：绝不再回退到系统代理环境变量或自动探测本地端口，
+    # 便于桌面端「直连模式」确定生效。
+    if explicit.lower() in ("direct", "none", "off"):
+        return None
     env_proxy = (
-        os.getenv("AISTUDIO_PROXY")
+        explicit
         or os.getenv("HTTPS_PROXY")
         or os.getenv("https_proxy")
         or os.getenv("HTTP_PROXY")

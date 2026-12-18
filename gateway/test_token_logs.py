@@ -121,6 +121,9 @@ class _FakeClient:
         payload = json.dumps(self.payload, ensure_ascii=False).encode("utf-8")
         return _FakeResponse(self.status, payload)
 
+    async def get(self, url, headers=None, timeout=None):
+        return await self.request("GET", url, headers=headers)
+
     def stream(self, method, url, headers=None, content=None):
         if content:
             self.last_body = content
@@ -1857,6 +1860,300 @@ class TestOpenSourceOutOfBox(unittest.TestCase):
             gateway.DOMAIN_SUFFIX = orig_suffix
             gateway.UPSTREAM_ADMIN_PASSWORD = orig_up_admin
             gateway.UPSTREAM_API_KEY = orig_up_key
+
+
+class TestQuotaFixesAndQuickTunnelProtocol(unittest.TestCase):
+    """验证配额系统全套修复与 Quick Tunnel 协议配置/真实注册检测。"""
+
+    def setUp(self):
+        self._orig_quota_env = os.environ.get("GATEWAY_QUOTA")
+        self._orig_quota_data = dict(gateway.quota_store._DATA)
+        self._orig_quota_loaded = gateway.quota_store._LOADED
+        self._orig_models_cache = dict(gateway._MODELS_CACHE)
+        self._orig_client = gateway._client
+        os.environ["GATEWAY_QUOTA"] = "1"
+        gateway.quota_store._DATA.clear()
+        gateway.quota_store._LOADED = True
+        gateway._ADMIN_SESSIONS["ut-quota-qt"] = time.time() + 3600
+
+    def tearDown(self):
+        gateway._ADMIN_SESSIONS.pop("ut-quota-qt", None)
+        gateway.quota_store._DATA.clear()
+        gateway.quota_store._DATA.update(self._orig_quota_data)
+        gateway.quota_store._LOADED = self._orig_quota_loaded
+        gateway._MODELS_CACHE.clear()
+        gateway._MODELS_CACHE.update(self._orig_models_cache)
+        gateway._client = self._orig_client
+        if self._orig_quota_env is None:
+            os.environ.pop("GATEWAY_QUOTA", None)
+        else:
+            os.environ["GATEWAY_QUOTA"] = self._orig_quota_env
+
+    def _admin_client(self) -> TestClient:
+        c = TestClient(gateway.app, base_url=ADMIN_HOST)
+        c.cookies.set("gw_admin", "ut-quota-qt", domain="admin.example.com")
+        return c
+
+    def test_quota_store_set_default_and_summary_consistency(self):
+        qs = gateway.quota_store
+        k = "sk-quota-consistency-1234"
+        qs.set_fallback_default(50)
+        qs.set_model_default("m-defaulted", 30)
+
+        # 新建槽位默认 default=None，动态跟随 fallback_default
+        s0 = qs.summary(k, ["m-plain", "m-defaulted"])
+        self.assertEqual(s0["default"], 50)
+        rows0 = {r["model"]: r for r in s0["rows"]}
+        self.assertEqual(rows0["m-plain"]["quota"], 50)
+        self.assertEqual(qs.effective_quota(k, "m-plain"), (50, "fallback"))
+        self.assertEqual(rows0["m-defaulted"]["quota"], 30)
+        self.assertEqual(qs.effective_quota(k, "m-defaulted"), (30, "model_default"))
+
+        # 全局兜底改变后，未设专属默认的密钥自动跟随新兜底
+        qs.set_fallback_default(80)
+        self.assertEqual(qs.effective_quota(k, "m-plain"), (80, "fallback"))
+        self.assertEqual(qs.get(k)["default"], 80)
+
+        # 设置单密钥专属默认上限，effective_quota 与 summary 严格一致
+        qs.set_default(k, 12)
+        qs.set_model(k, "m-personal", 5)
+        s1 = qs.summary(k, ["m-plain", "m-defaulted", "m-personal"])
+        self.assertEqual(s1["default"], 12)
+        rows1 = {r["model"]: r for r in s1["rows"]}
+        self.assertEqual(rows1["m-plain"]["quota"], 12)
+        self.assertEqual(qs.effective_quota(k, "m-plain"), (12, "fallback"))
+        self.assertEqual(rows1["m-defaulted"]["quota"], 30)
+        self.assertEqual(qs.effective_quota(k, "m-defaulted"), (30, "model_default"))
+        self.assertEqual(rows1["m-personal"]["quota"], 5)
+        self.assertTrue(rows1["m-personal"]["personal"])
+        self.assertEqual(qs.effective_quota(k, "m-personal"), (5, "personal"))
+
+        # set_default(k, None) 恢复跟随全局兜底
+        qs.set_default(k, None)
+        s2 = qs.summary(k, ["m-plain"])
+        self.assertEqual(s2["default"], 80)
+        rows2 = {r["model"]: r for r in s2["rows"]}
+        self.assertEqual(rows2["m-plain"]["quota"], 80)
+        self.assertEqual(qs.effective_quota(k, "m-plain"), (80, "fallback"))
+
+    def test_quota_admin_endpoints_and_ui_alignment(self):
+        adm = self._admin_client()
+        gateway._MODELS_CACHE.clear()
+        gateway._client = _FakeClient({"data": [{"id": "m-alpha"}, {"id": "m-beta"}]})
+        k = "sk-quota-api-9999"
+
+        # POST /__gateway/quota/model-defaults 支持批量 models 格式与整数校验
+        bad = adm.post("/__gateway/quota/model-defaults", json={"models": {"m-alpha": "not-int"}})
+        self.assertEqual(bad.status_code, 400)
+        ok_md = adm.post(
+            "/__gateway/quota/model-defaults",
+            json={"fallback_default": 40, "models": {"m-alpha": 15, "m-beta": -1}},
+        )
+        self.assertEqual(ok_md.status_code, 200)
+        md_rows = {r["model"]: r for r in ok_md.json()["rows"]}
+        self.assertEqual(md_rows["m-alpha"]["effective"], 15)
+        self.assertEqual(md_rows["m-beta"]["effective"], -1)
+
+        # 清空单模型默认（null 回落兜底）
+        clr = adm.post("/__gateway/quota/model-defaults", json={"models": {"m-beta": None}})
+        self.assertEqual(clr.status_code, 200)
+        md_rows2 = {r["model"]: r for r in clr.json()["rows"]}
+        self.assertIsNone(md_rows2["m-beta"]["custom"])
+        self.assertEqual(md_rows2["m-beta"]["effective"], 40)
+
+        # POST /__gateway/quota/default 可正常调用（不再报错），且使用 _fetch_known_models 返回 rows
+        gateway._MODELS_CACHE.clear()
+        r_def = adm.post("/__gateway/quota/default", json={"key": k, "n": 0})
+        self.assertEqual(r_def.status_code, 200)
+        body = r_def.json()
+        self.assertTrue(body["success"])
+        self.assertEqual(body["default"], 0)
+        rows = {r["model"]: r for r in body["rows"]}
+        self.assertEqual(rows["m-beta"]["quota"], 0)
+        self.assertEqual(rows["m-alpha"]["quota"], 15)
+
+        # 支持 -1（不限）
+        r_unlim = adm.post("/__gateway/quota/default", json={"key": k, "n": -1})
+        self.assertEqual(r_unlim.status_code, 200)
+        rows_u = {r["model"]: r for r in r_unlim.json()["rows"]}
+        self.assertEqual(rows_u["m-beta"]["quota"], -1)
+        self.assertEqual(rows_u["m-beta"]["remaining"], -1)
+
+        # admin_ui.py 配额前端字段对齐 s.rows / m.quota / m.personal / 不限
+        self.assertIn("s.rows || []", gateway.admin_ui.ADMIN_HTML)
+        self.assertIn("m.personal ? esc(m.quota) : ''", gateway.admin_ui.ADMIN_HTML)
+        self.assertIn("m.remaining === -1 ? '不限'", gateway.admin_ui.ADMIN_HTML)
+
+    def test_my_quota_api_and_virtual_query_model_output(self):
+        k = "sk-my-quota-user-5678"
+        gateway.token_store.seed_for_test(k, name="额度测试好友")
+        gateway._MODELS_CACHE["ids"] = ["m-lim", "m-unlim"]
+        gateway._MODELS_CACHE["at"] = time.time()
+        gateway.quota_store.set_model(k, "m-lim", 10)
+        gateway.quota_store.consume(k, "m-lim")
+        gateway.quota_store.set_model(k, "m-unlim", -1)
+
+        client = TestClient(gateway.app, base_url="http://127.0.0.1:3001")
+        r = client.post("/__gateway/my-quota", json={"key": k})
+        self.assertEqual(r.status_code, 200)
+        data = r.json()
+        self.assertTrue(data["success"])
+        rows = {m["model"]: m for m in data["rows"]}
+        self.assertEqual(rows["m-lim"]["quota"], 10)
+        self.assertEqual(rows["m-lim"]["used"], 1)
+        self.assertEqual(rows["m-lim"]["remaining"], 9)
+        self.assertIn("cooldown_remaining", rows["m-lim"])
+        self.assertEqual(rows["m-unlim"]["quota"], -1)
+        self.assertEqual(rows["m-unlim"]["remaining"], -1)
+
+        # MY_QUOTA_HTML 使用 d.rows 与 m.quota
+        self.assertIn("const rows = d.rows || [];", gateway.MY_QUOTA_HTML)
+        self.assertIn("m.quota === -1 ? '不限'", gateway.MY_QUOTA_HTML)
+
+        # 虚拟模型「查询额度」正确渲染表格与「不限」
+        q_resp = client.post(
+            "/v1/chat/completions",
+            headers={"Authorization": f"Bearer {k}"},
+            json={"model": "查询额度", "messages": [{"role": "user", "content": "查额度"}]},
+        )
+        self.assertEqual(q_resp.status_code, 200)
+        content = q_resp.json()["choices"][0]["message"]["content"]
+        self.assertIn("| m-lim | 1 | 10 | 9 | 可用 |", content)
+        self.assertIn("| m-unlim | 0 | 不限 | 不限 | 可用 |", content)
+
+    def test_cloudflared_protocol_env_and_start_args(self):
+        from unittest import mock
+
+        orig_gw_p = os.environ.get("GATEWAY_CLOUDFLARED_PROTOCOL")
+        orig_cf_p = os.environ.get("CLOUDFLARED_PROTOCOL")
+        orig_proc = gateway._QUICK_PROC
+        orig_log = gateway._ACTIVE_QUICK_LOG
+        orig_proto = gateway._ACTIVE_QUICK_PROTOCOL
+        try:
+            os.environ.pop("GATEWAY_CLOUDFLARED_PROTOCOL", None)
+            os.environ.pop("CLOUDFLARED_PROTOCOL", None)
+            self.assertEqual(gateway._cloudflared_protocol(), "auto")
+
+            os.environ["CLOUDFLARED_PROTOCOL"] = "QUIC"
+            self.assertEqual(gateway._cloudflared_protocol(), "quic")
+
+            os.environ["GATEWAY_CLOUDFLARED_PROTOCOL"] = "HTTP2"
+            self.assertEqual(gateway._cloudflared_protocol(), "http2")
+
+            os.environ["GATEWAY_CLOUDFLARED_PROTOCOL"] = "invalid-proto"
+            self.assertEqual(gateway._cloudflared_protocol(), "auto")
+
+            # _start_quick_tunnel 透传 --protocol 参数
+            fake_proc = mock.MagicMock(pid=4321)
+            fake_proc.poll.return_value = None
+            log_path = _tmp_path("start-proto.log")
+            with (
+                mock.patch.object(gateway, "_resolve_cloudflared_exe", return_value="/usr/bin/cloudflared"),
+                mock.patch.object(gateway.subprocess, "Popen", return_value=fake_proc) as popen_mock,
+            ):
+                os.environ["GATEWAY_CLOUDFLARED_PROTOCOL"] = "quic"
+                ok, err, _ = gateway._start_quick_tunnel(log_file=log_path)
+                self.assertTrue(ok)
+                self.assertEqual(err, "")
+                cmd = popen_mock.call_args[0][0]
+                self.assertIn("--protocol", cmd)
+                self.assertEqual(cmd[cmd.index("--protocol") + 1], "quic")
+
+                ok2, _, _ = gateway._start_quick_tunnel(log_file=log_path, protocol="http2")
+                self.assertTrue(ok2)
+                cmd2 = popen_mock.call_args[0][0]
+                self.assertEqual(cmd2[cmd2.index("--protocol") + 1], "http2")
+        finally:
+            gateway._QUICK_PROC = orig_proc
+            gateway._ACTIVE_QUICK_LOG = orig_log
+            gateway._ACTIVE_QUICK_PROTOCOL = orig_proto
+            if orig_gw_p is None:
+                os.environ.pop("GATEWAY_CLOUDFLARED_PROTOCOL", None)
+            else:
+                os.environ["GATEWAY_CLOUDFLARED_PROTOCOL"] = orig_gw_p
+            if orig_cf_p is None:
+                os.environ.pop("CLOUDFLARED_PROTOCOL", None)
+            else:
+                os.environ["CLOUDFLARED_PROTOCOL"] = orig_cf_p
+
+    def test_wait_quick_url_requires_registered_connection_and_status_api(self):
+        from unittest import mock
+
+        orig_url_file = gateway.QUICK_URL_FILE
+        orig_log_file = gateway.QUICK_LOG_FILE
+        orig_active_log = gateway._ACTIVE_QUICK_LOG
+        orig_proc = gateway._QUICK_PROC
+        orig_proto = gateway._ACTIVE_QUICK_PROTOCOL
+        url_file = _tmp_path("reg-url.txt")
+        log_file = _tmp_path("reg-tunnel.log")
+        gateway.QUICK_URL_FILE = url_file
+        gateway.QUICK_LOG_FILE = log_file
+        gateway._ACTIVE_QUICK_LOG = log_file
+        fake_proc = mock.MagicMock(pid=9876)
+        fake_proc.poll.return_value = None
+        gateway._QUICK_PROC = fake_proc
+        try:
+            if url_file.exists():
+                url_file.unlink()
+            # 1. 仅有 URL + TLS handshake with edge error: EOF，没有 Registered tunnel connection -> 不落盘且返回空
+            log_file.write_text(
+                "2026-12-18 INF | https://bad-only.trycloudflare.com |\n"
+                "2026-12-18 ERR Failed to dial to edge error=\"TLS handshake with edge error: EOF\"\n",
+                encoding="utf-8",
+            )
+            got = gateway._wait_quick_url(timeout=0.05, log_file=log_file)
+            self.assertEqual(got, "")
+            self.assertFalse(url_file.exists())
+
+            adm = self._admin_client()
+            st_fail = adm.get("/__gateway/quick-url").json()
+            self.assertTrue(st_fail["success"])
+            self.assertTrue(st_fail["running"])
+            self.assertFalse(st_fail["registered"])
+            self.assertEqual(st_fail["connections"], 0)
+            self.assertIn("TLS handshake with edge error: EOF", st_fail["last_error"])
+            self.assertIn(st_fail["configured_protocol"], ("auto", "quic", "http2"))
+
+            # 2. 日志出现 Registered tunnel connection 后才原子落盘，GET /__gateway/quick-url 返回已注册状态
+            log_file.write_text(
+                "2026-12-18 INF | https://good-ok.trycloudflare.com |\n"
+                "2026-12-18 INF Registered tunnel connection connIndex=0 protocol=quic\n"
+                "2026-12-18 INF Registered tunnel connection connIndex=1 protocol=quic\n",
+                encoding="utf-8",
+            )
+            got_ok = gateway._wait_quick_url(timeout=0.5, log_file=log_file)
+            self.assertEqual(got_ok, "https://good-ok.trycloudflare.com")
+            self.assertEqual(url_file.read_text(encoding="utf-8").strip(), "https://good-ok.trycloudflare.com")
+
+            st_ok = adm.get("/__gateway/quick-url").json()
+            self.assertTrue(st_ok["running"])
+            self.assertTrue(st_ok["registered"])
+            self.assertEqual(st_ok["connections"], 2)
+            self.assertEqual(st_ok["protocol"], "quic")
+            self.assertEqual(st_ok["url"], "https://good-ok.trycloudflare.com")
+            self.assertIn('id="quick-proto"', gateway.admin_ui.ADMIN_HTML)
+            self.assertIn('id="quick-reg-badge"', gateway.admin_ui.ADMIN_HTML)
+            self.assertIn('id="btn-quick-stop"', gateway.admin_ui.ADMIN_HTML)
+
+            # 3. POST /__gateway/quick-url/stop 清理运行态与日志文件，后续查询 registered 必须为 False
+            def _fake_stop(*, keep_pids=None):
+                gateway._QUICK_PROC = None
+
+            with mock.patch.object(gateway, "_stop_quick_tunnels", side_effect=_fake_stop):
+                st_stop_resp = adm.post("/__gateway/quick-url/stop")
+            self.assertEqual(st_stop_resp.status_code, 200)
+            self.assertTrue(st_stop_resp.json()["success"])
+            st_after_stop = adm.get("/__gateway/quick-url").json()
+            self.assertFalse(st_after_stop["running"])
+            self.assertFalse(st_after_stop["registered"])
+            self.assertEqual(st_after_stop["connections"], 0)
+            self.assertEqual(st_after_stop["url"], "")
+        finally:
+            gateway.QUICK_URL_FILE = orig_url_file
+            gateway.QUICK_LOG_FILE = orig_log_file
+            gateway._ACTIVE_QUICK_LOG = orig_active_log
+            gateway._QUICK_PROC = orig_proc
+            gateway._ACTIVE_QUICK_PROTOCOL = orig_proto
 
 
 if __name__ == "__main__":

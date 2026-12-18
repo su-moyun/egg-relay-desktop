@@ -56,6 +56,7 @@ services:
       - GATEWAY_SLUG_FILE=/app/gateway/cache/current-slug.txt
       - GATEWAY_QUICK_URL_FILE=/app/cloudflared/current-url.txt
       - GATEWAY_QUICK_LOG_FILE=/app/cloudflared/quick-gw.log
+      - GATEWAY_CLOUDFLARED_PROTOCOL=${GATEWAY_CLOUDFLARED_PROTOCOL:-${CLOUDFLARED_PROTOCOL:-auto}}
       - GATEWAY_DOMAIN_SUFFIX=${GATEWAY_DOMAIN_SUFFIX:-${RELAY_DOMAIN:-.example.com}}
       - GATEWAY_ADMIN_SLUG=${GATEWAY_ADMIN_SLUG:-admin}
       - GATEWAY_GRACE=${GATEWAY_GRACE:-10}

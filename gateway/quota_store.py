@@ -119,6 +119,19 @@ def _persist() -> None:
         pass
 
 
+def _resolve_effective(
+    item: dict[str, Any] | None, base_model: str, cfg: dict[str, Any]
+) -> tuple[int, str]:
+    """统一配额优先级解析：(有效配额, 来源)。"""
+    if isinstance(item, dict) and base_model in (item.get("models") or {}):
+        return int(item["models"][base_model]), "personal"
+    if base_model in (cfg.get("model_defaults") or {}):
+        return int(cfg["model_defaults"][base_model]), "model_default"
+    if isinstance(item, dict) and item.get("default") is not None:
+        return int(item["default"]), "fallback"
+    return int(cfg["fallback_default"]), "fallback"
+
+
 def load() -> int:
     global _LOADED
     with _LOCK:
@@ -147,8 +160,9 @@ def load() -> int:
                     }
                 continue
             if isinstance(item, dict):
+                raw_default = item.get("default", None)
                 _DATA[str(k)] = {
-                    "default": int(item.get("default", default_quota())),
+                    "default": (None if raw_default is None else int(raw_default)),
                     "models": dict(item.get("models") or {}),
                     "used": dict(item.get("used") or {}),
                     "preview": item.get("preview") or "",
@@ -161,7 +175,7 @@ def _slot(kid: str, preview: str | None = None) -> dict[str, Any]:
     item = _DATA.get(kid)
     if item is None or not isinstance(item, dict) or kid == _CONFIG_KEY:
         item = {
-            "default": default_quota(),
+            "default": None,
             "models": {},
             "used": {},
             "preview": preview or "",
@@ -221,13 +235,30 @@ def get(api_key: str) -> dict[str, Any]:
     kid = key_id(api_key)
     with _LOCK:
         item = _slot(kid, key_preview(api_key))
+        cfg = _config()
+        eff_default = (
+            int(item["default"])
+            if item.get("default") is not None
+            else int(cfg["fallback_default"])
+        )
         return {
             "key_id": kid,
             "preview": item.get("preview") or "",
-            "default": item["default"],
+            "default": eff_default,
             "models": dict(item["models"]),
             "used": dict(item["used"]),
         }
+
+
+def set_default(api_key: str, n: int | None) -> dict[str, Any]:
+    """设置单个密钥的默认上限；n=None 表示恢复跟随全局兜底。"""
+    kid = key_id(api_key)
+    with _LOCK:
+        item = _slot(kid, key_preview(api_key))
+        item["default"] = None if n is None else int(n)
+        item["updated_at"] = time.time()
+        _persist()
+    return get(api_key)
 
 
 def set_model(api_key: str, model: str, n: int) -> dict[str, Any]:
@@ -258,14 +289,8 @@ def effective_quota(api_key: str, model: str) -> tuple[int, str]:
     kid = key_id(api_key)
     with _LOCK:
         item = _DATA.get(kid)
-        if isinstance(item, dict) and base in item.get("models", {}):
-            return int(item["models"][base]), "personal"
         cfg = _config()
-        if base in cfg["model_defaults"]:
-            return int(cfg["model_defaults"][base]), "model_default"
-        if isinstance(item, dict):
-            return int(item.get("default", cfg["fallback_default"])), "fallback"
-        return int(cfg["fallback_default"]), "fallback"
+        return _resolve_effective(item if isinstance(item, dict) else None, base, cfg)
 
 
 def quota_for(api_key: str, model: str) -> int:
@@ -316,27 +341,39 @@ def reset(api_key: str, model: str | None = None) -> dict[str, Any]:
 
 def summary(api_key: str, known_models: list[str] | None = None) -> dict[str, Any]:
     """给管理界面用：每个模型一行（有效配额 + 来源 + 已用 + 剩余）。"""
-    data = get(api_key)
+    kid = key_id(api_key)
+    with _LOCK:
+        item = _slot(kid, key_preview(api_key))
+        cfg = _config()
+        item_snap = {
+            "default": item.get("default"),
+            "models": dict(item["models"]),
+            "used": dict(item["used"]),
+            "preview": item.get("preview") or "",
+        }
+        cfg_snap = {
+            "model_defaults": dict(cfg["model_defaults"]),
+            "fallback_default": int(cfg["fallback_default"]),
+        }
+
     models: set[str] = set()
-    for m in list(data["models"].keys()) + list(data["used"].keys()):
+    for m in list(item_snap["models"].keys()) + list(item_snap["used"].keys()):
         models.add(_base_model(m))
     if known_models:
         for m in known_models:
             models.add(_base_model(m))
-    with _LOCK:
-        cfg = _config()
-        model_defaults = dict(cfg["model_defaults"])
-        fallback = int(cfg["fallback_default"])
+
+    fallback = cfg_snap["fallback_default"]
+    eff_default = (
+        int(item_snap["default"])
+        if item_snap.get("default") is not None
+        else fallback
+    )
 
     rows = []
     for m in sorted(models):
-        if m in data["models"]:
-            q, src = int(data["models"][m]), "personal"
-        elif m in model_defaults:
-            q, src = int(model_defaults[m]), "model_default"
-        else:
-            q, src = fallback, "fallback"
-        u = int(data["used"].get(m, 0))
+        q, src = _resolve_effective(item_snap, m, cfg_snap)
+        u = int(item_snap["used"].get(m, 0))
         rows.append(
             {
                 "model": m,
@@ -348,27 +385,34 @@ def summary(api_key: str, known_models: list[str] | None = None) -> dict[str, An
             }
         )
     return {
-        "key_id": data["key_id"],
-        "preview": data.get("preview") or "",
-        "default": data["default"],
-        "model_defaults": model_defaults,
+        "key_id": kid,
+        "preview": item_snap["preview"],
+        "default": eff_default,
+        "model_defaults": cfg_snap["model_defaults"],
         "fallback_default": fallback,
         "rows": rows,
-        "total_used": sum(int(v) for v in data["used"].values()),
+        "total_used": sum(int(v) for v in item_snap["used"].values()),
     }
 
 
 def list_all_keys() -> list[dict[str, Any]]:
     with _LOCK:
+        cfg = _config()
+        fallback = int(cfg["fallback_default"])
         out = []
         for kid, item in _DATA.items():
             if kid == _CONFIG_KEY or not isinstance(item, dict):
                 continue
+            eff_default = (
+                int(item["default"])
+                if item.get("default") is not None
+                else fallback
+            )
             out.append(
                 {
                     "key_id": kid,
                     "preview": item.get("preview") or "",
-                    "default": item.get("default", default_quota()),
+                    "default": eff_default,
                     "custom_models": len(item.get("models") or {}),
                     "total_used": sum(int(v) for v in (item.get("used") or {}).values()),
                     "updated_at": item.get("updated_at") or 0,

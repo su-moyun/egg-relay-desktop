@@ -33,3 +33,19 @@ build/
 *.log
 *.out
 *.err
+
+# Web password files & request dumps
+.web_password
+*/.web_password
+dumps/
+
+# Binaries & archives (never commit build outputs)
+*.exe
+*.zip
+*.msi
+*.7z
+
+# Local tool/venv/cache state
+.mcp-trash/
+.venv*/
+

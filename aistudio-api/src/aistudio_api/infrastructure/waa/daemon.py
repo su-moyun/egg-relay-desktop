@@ -116,7 +116,11 @@ class LocalSignerProcess:
             or os.getenv("https_proxy")
             or ""
         ).strip()
-        if proxy:
+        if proxy.lower() in {"direct", "none", "off"}:
+            # 桌面端显式直连模式：传空 -proxy 覆盖 waa-signer 的本地端口自动探测，
+            # 避免把 "direct" 当成代理 URL 或误走本机 7890/10808。
+            cmd.extend(["-proxy", ""])
+        elif proxy:
             cmd.extend(["-proxy", proxy])
         timezone = os.getenv("AISTUDIO_TIMEZONE", "").strip()
         if timezone:

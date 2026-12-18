@@ -128,7 +128,7 @@ ADMIN_HTML = r"""<!doctype html>
         </div>
         <div class="row">
           <span style="font-size:13px;color:var(--muted)">默认每模型上限</span>
-          <input id="q-def" type="number" min="0" style="width:90px" />
+          <input id="q-def" type="number" min="-1" style="width:90px" />
           <button class="btn primary" id="btn-q-def">保存默认</button>
           <button class="btn danger" id="btn-q-reset-all">全部清零</button>
         </div>
@@ -143,7 +143,7 @@ ADMIN_HTML = r"""<!doctype html>
         </div>
         <div class="row">
           <span style="font-size:13px;color:var(--muted)">兜底默认上限</span>
-          <input id="qd-fb" type="number" min="0" style="width:90px" />
+          <input id="qd-fb" type="number" min="-1" style="width:90px" />
           <button class="btn primary" id="btn-qd-fb">保存兜底</button>
         </div>
       </div>
@@ -460,12 +460,13 @@ async function loadModelDefaults() {
   const d = await api('/__gateway/quota/model-defaults');
   $('qd-fb').value = d.fallback_default ?? 0;
   const rows = d.rows || [];
+  const fbLabel = d.fallback_default === -1 ? '不限' : esc(d.fallback_default ?? 0);
   $('qd-models-box').innerHTML = `<table><thead><tr><th>模型</th><th>新密钥默认上限（留空用兜底）</th><th>当前生效</th><th>操作</th></tr></thead><tbody>` +
     (rows.map((r, i) => `
       <tr>
         <td class="mono">${esc(r.model)}</td>
-        <td><input type="number" min="0" class="js-qd-val" data-idx="${i}" value="${r.custom !== null && r.custom !== undefined ? esc(r.custom) : ''}" placeholder="兜底(${esc(d.fallback_default ?? 0)})" style="width:120px" /></td>
-        <td><b>${esc(r.effective ?? 0)}</b></td>
+        <td><input type="number" min="-1" class="js-qd-val" data-idx="${i}" value="${r.custom !== null && r.custom !== undefined ? esc(r.custom) : ''}" placeholder="兜底(${fbLabel})" style="width:120px" /></td>
+        <td><b>${r.effective === -1 ? '不限' : esc(r.effective ?? 0)}</b></td>
         <td class="row">
           <button class="btn primary js-qd-save" data-idx="${i}">保存</button>
           <button class="btn js-qd-clear" data-idx="${i}">用兜底</button>
@@ -493,7 +494,10 @@ async function loadModelDefaults() {
 }
 
 $('btn-qd-fb').addEventListener('click', run(async () => {
-  await api('/__gateway/quota/model-defaults', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({fallback_default: Number($('qd-fb').value || 0)})});
+  const raw = $('qd-fb').value.trim();
+  const n = raw === '' ? 0 : Number(raw);
+  if (!Number.isInteger(n)) throw new Error('兜底默认上限必须是整数（-1 表示不限）');
+  await api('/__gateway/quota/model-defaults', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({fallback_default: n})});
   await loadModelDefaults();
   await loadQuotaDetail();
 }));
@@ -520,20 +524,24 @@ async function loadQuotaDetail() {
   }
   const s = await api('/__gateway/quota?key=' + encodeURIComponent(key));
   $('q-def').value = s.default ?? 0;
-  const models = s.models || [];
+  const models = s.rows || [];
   $('q-models-box').innerHTML = `<table><thead><tr><th>模型</th><th>已用</th><th>上限（留空用默认）</th><th>剩余</th><th>操作</th></tr></thead><tbody>` +
-    (models.map((m, i) => `
+    (models.map((m, i) => {
+      const qLabel = m.quota === -1 ? '不限' : esc(m.quota ?? 0);
+      const rLabel = m.remaining === -1 ? '不限' : esc(m.remaining ?? 0);
+      return `
       <tr>
         <td class="mono">${esc(m.model)}</td>
         <td>${esc(m.used ?? 0)}</td>
-        <td><input type="number" min="0" class="js-qm-val" data-idx="${i}" value="${m.custom !== null && m.custom !== undefined ? esc(m.custom) : ''}" placeholder="默认(${esc(m.limit)})" style="width:110px" /></td>
-        <td><b>${esc(m.remaining ?? 0)}</b></td>
+        <td><input type="number" min="-1" class="js-qm-val" data-idx="${i}" value="${m.personal ? esc(m.quota) : ''}" placeholder="默认(${qLabel})" style="width:110px" /></td>
+        <td><b>${rLabel}</b></td>
         <td class="row">
           <button class="btn primary js-qm-save" data-idx="${i}">保存</button>
           <button class="btn js-qm-reset" data-idx="${i}">清零</button>
           <button class="btn js-qm-def" data-idx="${i}">恢复默认</button>
         </td>
-      </tr>`).join('') || '<tr><td colspan="5">暂无已知模型（发起一次请求或拉取模型后出现）</td></tr>') +
+      </tr>`;
+    }).join('') || '<tr><td colspan="5">暂无已知模型（发起一次请求或拉取模型后出现）</td></tr>') +
     `</tbody></table>`;
   $('q-models-box').querySelectorAll('.js-qm-save').forEach(btn => {
     const m = models[Number(btn.dataset.idx)];
@@ -563,7 +571,10 @@ async function loadQuotaDetail() {
 $('q-key').addEventListener('change', run(() => { _selectedQuotaKey = $('q-key').value; return loadQuotaDetail(); }));
 $('btn-q-def').addEventListener('click', run(async () => {
   if (!_selectedQuotaKey) return;
-  await api('/__gateway/quota/default', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({key: _selectedQuotaKey, n: Number($('q-def').value || 0)})});
+  const raw = $('q-def').value.trim();
+  const n = raw === '' ? 0 : Number(raw);
+  if (!Number.isInteger(n)) throw new Error('默认每模型上限必须是整数（-1 表示不限）');
+  await api('/__gateway/quota/default', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({key: _selectedQuotaKey, n})});
   await loadQuotaDetail();
 }));
 $('btn-q-reset-all').addEventListener('click', run(async () => {
@@ -708,18 +719,34 @@ async function loadFriend() {
         ? `${s.slug}${s.domain_suffix || ''}（需配置真实域名后缀 GATEWAY_DOMAIN_SUFFIX）`
         : '未限制（如需启用随机前缀，点击下方按钮或设置 GATEWAY_DOMAIN_SUFFIX）');
   const quickText = q.api_url || q.url || '未运行';
+  const curProto = q.configured_protocol || 'auto';
+  const regBadge = q.registered
+    ? `<span class="tag ok" id="quick-reg-badge" style="margin-left:8px">已注册连接 (${esc(q.protocol || curProto)}${q.connections ? ' ×' + esc(q.connections) : ''})</span>`
+    : ((q.running || q.url)
+        ? '<span class="tag warn" id="quick-reg-badge" style="margin-left:8px">未注册</span>'
+        : '<span class="tag" id="quick-reg-badge" style="margin-left:8px;background:#f3f4f6;color:var(--muted)">未运行</span>');
+  const errHint = q.last_error
+    ? `<div id="quick-last-err" style="font-size:12px;color:var(--err);margin-top:4px">最近隧道错误：${esc(q.last_error)}</div>`
+    : '';
   $('friend-box').innerHTML = `
     <div style="margin-bottom:10px"><strong>朋友 API 分发入口</strong></div>
     <p><b>固定域名当前入口：</b><span class="mono">${esc(fixedText)}</span></p>
-    <p><b>临时隧道当前地址：</b><span class="mono" id="quick-url-val">${esc(quickText)}</span></p>
+    <p><b>临时隧道当前地址：</b><span class="mono" id="quick-url-val">${esc(quickText)}</span>${regBadge}${errHint}</p>
     <div class="row" style="margin-top:12px">
+      <select id="quick-proto" title="cloudflared 传输协议">
+        <option value="auto" ${curProto === 'auto' ? 'selected' : ''}>协议：自动 (auto)</option>
+        <option value="quic" ${curProto === 'quic' ? 'selected' : ''}>协议：QUIC</option>
+        <option value="http2" ${curProto === 'http2' ? 'selected' : ''}>协议：HTTP/2</option>
+      </select>
       <button class="btn primary" id="btn-slug-rotate">随机换一个固定前缀</button>
       <button class="btn primary" id="btn-quick-rotate">生成 / 换一个临时域名</button>
       <button class="btn" id="btn-quick-copy">复制临时地址</button>
+      <button class="btn danger" id="btn-quick-stop">停止临时隧道</button>
     </div>
     <div id="friend-msg" style="margin-top:10px;font-size:13px;color:var(--muted)"></div>`;
   $('btn-slug-rotate').addEventListener('click', run(rotateSlug));
   $('btn-quick-rotate').addEventListener('click', run(rotateQuickUrl));
+  $('btn-quick-stop').addEventListener('click', run(stopQuickTunnel));
   $('btn-quick-copy').addEventListener('click', () => {
     const val = ($('quick-url-val').textContent || '').trim();
     const msg = $('friend-msg');
@@ -743,8 +770,14 @@ async function rotateQuickUrl() {
   btn.textContent = '正在申请临时隧道...';
   msg.style.color = 'var(--muted)';
   msg.textContent = '正在连接 Cloudflare 申请 *.trycloudflare.com 临时地址（最长约 20 秒）...';
+  const protoSel = $('quick-proto');
+  const proto = protoSel ? protoSel.value : '';
   try {
-    const d = await api('/__gateway/quick-url/rotate', {method: 'POST'});
+    const d = await api('/__gateway/quick-url/rotate', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify(proto ? {protocol: proto} : {}),
+    });
     if (location.hostname.endsWith('.trycloudflare.com') && d.portal_url) {
       $('friend-msg').style.color = 'var(--ok)';
       $('friend-msg').innerHTML = `新临时地址已就绪！朋友 API：<span class="mono">${esc(d.api_url || '')}</span><br>即将跳转新私密管理入口（若未自动跳转请点击）：<a href="${esc(d.portal_url)}" style="font-weight:700">${esc(d.portal_url)}</a>`;
@@ -754,12 +787,32 @@ async function rotateQuickUrl() {
     await loadFriend();
     if (d.api_url) {
       $('friend-msg').style.color = 'var(--ok)';
-      $('friend-msg').textContent = '新临时地址已就绪: ' + d.api_url + (d.portal_url ? ' （私密入口已同步更新）' : '');
+      $('friend-msg').textContent = '新临时地址已就绪: ' + d.api_url + (d.protocol ? ` (${d.protocol})` : '') + (d.portal_url ? ' （私密入口已同步更新）' : '');
     }
   } finally {
     if ($('btn-quick-rotate')) {
       $('btn-quick-rotate').disabled = false;
       $('btn-quick-rotate').textContent = old;
+    }
+  }
+}
+
+async function stopQuickTunnel() {
+  const btn = $('btn-quick-stop');
+  const old = btn ? btn.textContent : '';
+  if (btn) { btn.disabled = true; btn.textContent = '正在停止临时隧道...'; }
+  try {
+    await api('/__gateway/quick-url/stop', {method: 'POST'});
+    await loadFriend();
+    const msg = $('friend-msg');
+    if (msg) {
+      msg.style.color = 'var(--ok)';
+      msg.textContent = '临时隧道已停止，旧地址立即失效';
+    }
+  } finally {
+    if ($('btn-quick-stop')) {
+      $('btn-quick-stop').disabled = false;
+      $('btn-quick-stop').textContent = old || '停止临时隧道';
     }
   }
 }

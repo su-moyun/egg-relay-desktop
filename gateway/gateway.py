@@ -1577,6 +1577,64 @@ def _resolve_cloudflared_exe() -> str | None:
 
 
 _ACTIVE_QUICK_LOG: Path | None = None
+_ACTIVE_QUICK_PROTOCOL: str = ""
+_VALID_CLOUDFLARED_PROTOCOLS = ("auto", "quic", "http2")
+_QUICK_REG_RE = re.compile(r"Registered tunnel connection\b")
+_QUICK_REG_PROTO_RE = re.compile(
+    r"Registered tunnel connection\b[^\r\n]*?\bprotocol=(quic|http2)\b",
+    re.IGNORECASE,
+)
+_QUICK_ERR_MARKERS = (
+    "TLS handshake with edge error",
+    "Unable to establish connection",
+    "429",
+    "Serve tunnel error",
+    "ERR ",
+)
+
+
+def _cloudflared_protocol() -> str:
+    """读取 cloudflared 传输协议配置：auto / quic / http2，默认 auto。"""
+    raw = (
+        os.getenv("GATEWAY_CLOUDFLARED_PROTOCOL")
+        or os.getenv("CLOUDFLARED_PROTOCOL")
+        or ""
+    ).strip().lower()
+    if not raw:
+        return "auto"
+    if raw in _VALID_CLOUDFLARED_PROTOCOLS:
+        return raw
+    print(
+        f"[gateway] warning: invalid cloudflared protocol {raw!r}, falling back to 'auto'",
+        flush=True,
+    )
+    return "auto"
+
+
+def _inspect_quick_log(log_file: Path | None = None) -> dict[str, Any]:
+    """解析 quick tunnel 日志中的临时域名、真实注册连接数、协议与最近错误。"""
+    src_log = log_file or _ACTIVE_QUICK_LOG or QUICK_LOG_FILE
+    try:
+        text = src_log.read_text(encoding="utf-8", errors="ignore")
+    except Exception:
+        text = ""
+    match = _QUICK_URL_RE.search(text)
+    url = match.group(0).rstrip("/") if match else ""
+    connections = len(_QUICK_REG_RE.findall(text))
+    proto_matches = _QUICK_REG_PROTO_RE.findall(text)
+    protocol = proto_matches[-1].lower() if proto_matches else (_ACTIVE_QUICK_PROTOCOL or "")
+    last_error = ""
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if line and any(marker in line for marker in _QUICK_ERR_MARKERS):
+            last_error = line
+    return {
+        "url": url,
+        "registered": connections > 0,
+        "connections": connections,
+        "protocol": protocol,
+        "last_error": last_error,
+    }
 
 
 def _terminate_proc(proc: subprocess.Popen[bytes] | None) -> None:
@@ -1617,6 +1675,7 @@ def _stop_quick_tunnels(*, keep_pids: set[int] | None = None) -> None:
                 ["powershell", "-NoProfile", "-NonInteractive", "-Command", script],
                 capture_output=True,
                 timeout=15,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             )
         except Exception:
             pass
@@ -1663,9 +1722,12 @@ def _next_quick_log_file() -> Path:
     return QUICK_LOG_FILE
 
 
-def _start_quick_tunnel(log_file: Path | None = None) -> tuple[bool, str, Path]:
+def _start_quick_tunnel(
+    log_file: Path | None = None,
+    protocol: str | None = None,
+) -> tuple[bool, str, Path]:
     """清空代理变量后后台拉起 quick tunnel，日志写进目标 log_file。"""
-    global _QUICK_PROC, _ACTIVE_QUICK_LOG
+    global _QUICK_PROC, _ACTIVE_QUICK_LOG, _ACTIVE_QUICK_PROTOCOL
     target_log = log_file or QUICK_LOG_FILE
     exe = _resolve_cloudflared_exe()
     if not exe:
@@ -1674,6 +1736,12 @@ def _start_quick_tunnel(log_file: Path | None = None) -> tuple[bool, str, Path]:
             "未检测到 cloudflared 可执行文件，请先安装 cloudflared（或设置环境变量 GATEWAY_CLOUDFLARED_EXE）。",
             target_log,
         )
+
+    proto_raw = (protocol or "").strip().lower()
+    if proto_raw and proto_raw in _VALID_CLOUDFLARED_PROTOCOLS:
+        proto = proto_raw
+    else:
+        proto = _cloudflared_protocol()
 
     env = os.environ.copy()
     for key in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY",
@@ -1707,13 +1775,14 @@ def _start_quick_tunnel(log_file: Path | None = None) -> tuple[bool, str, Path]:
                 "tunnel",
                 "--no-autoupdate",
                 "--edge-ip-version", "4",
-                "--protocol", "http2",
+                "--protocol", proto,
                 "--logfile", str(target_log),
                 "--url", QUICK_TUNNEL_TARGET,
             ],
             **popen_kwargs,
         )
         _ACTIVE_QUICK_LOG = target_log
+        _ACTIVE_QUICK_PROTOCOL = proto
     except OSError as exc:
         _QUICK_PROC = None
         return False, f"启动 cloudflared 失败: {exc}", target_log
@@ -1721,19 +1790,17 @@ def _start_quick_tunnel(log_file: Path | None = None) -> tuple[bool, str, Path]:
 
 
 def _wait_quick_url(timeout: float = 20.0, log_file: Path | None = None) -> str:
-    """从 quick tunnel 日志里等出 https://xxx.trycloudflare.com 并原子落盘。"""
+    """从 quick tunnel 日志里等出临时地址并确认 Registered tunnel connection 后原子落盘。"""
     src_log = log_file or _ACTIVE_QUICK_LOG or QUICK_LOG_FILE
-    deadline = time.time() + timeout
-    while time.time() < deadline:
+    deadline = time.time() + max(0.0, timeout)
+    while True:
         if _QUICK_PROC is not None and _QUICK_PROC.poll() is not None:
             break
-        try:
-            text = src_log.read_text(encoding="utf-8", errors="ignore")
-        except Exception:
-            text = ""
-        match = _QUICK_URL_RE.search(text)
-        if match:
-            url = match.group(0).rstrip("/")
+        info = _inspect_quick_log(src_log)
+        if info["url"] and info["registered"]:
+            if _QUICK_PROC is not None and _QUICK_PROC.poll() is not None:
+                break
+            url = info["url"]
             try:
                 QUICK_URL_FILE.parent.mkdir(parents=True, exist_ok=True)
                 tmp = QUICK_URL_FILE.with_suffix(QUICK_URL_FILE.suffix + ".tmp")
@@ -1742,7 +1809,9 @@ def _wait_quick_url(timeout: float = 20.0, log_file: Path | None = None) -> str:
             except Exception:
                 pass
             return url
-        time.sleep(0.5)
+        if time.time() >= deadline:
+            break
+        time.sleep(min(0.5, max(0.01, deadline - time.time())))
     return ""
 
 
@@ -1752,28 +1821,86 @@ def _finish_quick_cleanup(old_proc: subprocess.Popen[bytes] | None, keep_pids: s
     _stop_quick_tunnels(keep_pids=keep_pids)
 
 
-def _rotate_quick_tunnel(delay_stop: float = 0.0) -> tuple[str, str]:
-    global _QUICK_PROC, _ACTIVE_QUICK_LOG
+def _auto_fallback_protocol(last_error: str) -> str | None:
+    low = (last_error or "").lower()
+    if not low:
+        return None
+    if any(k in low for k in ("quic", "udp", "no recent network activity")):
+        return "http2"
+    if any(
+        k in low
+        for k in (
+            "tls handshake with edge error",
+            "eof",
+            "unable to establish connection",
+            "serve tunnel error",
+            "connection reset",
+        )
+    ):
+        return "quic"
+    return None
+
+
+def _rotate_quick_tunnel(
+    delay_stop: float = 0.0,
+    protocol: str | None = None,
+) -> tuple[str, str]:
+    global _QUICK_PROC, _ACTIVE_QUICK_LOG, _ACTIVE_QUICK_PROTOCOL
     old_proc = _QUICK_PROC
     old_log = _ACTIVE_QUICK_LOG
+    old_proto = _ACTIVE_QUICK_PROTOCOL
     new_log = _next_quick_log_file() if delay_stop > 0 else QUICK_LOG_FILE
     if delay_stop <= 0:
         _stop_quick_tunnels()
-    ok, err, used_log = _start_quick_tunnel(new_log)
+
+    explicit_proto = (protocol or "").strip().lower()
+    if explicit_proto and explicit_proto not in _VALID_CLOUDFLARED_PROTOCOLS:
+        explicit_proto = ""
+
+    if explicit_proto:
+        ok, err, used_log = _start_quick_tunnel(new_log, protocol=explicit_proto)
+    else:
+        ok, err, used_log = _start_quick_tunnel(new_log)
     if not ok:
         if delay_stop > 0:
             _QUICK_PROC = old_proc
             _ACTIVE_QUICK_LOG = old_log
+            _ACTIVE_QUICK_PROTOCOL = old_proto
         return "", err
+
     new_proc = _QUICK_PROC
     url = _wait_quick_url(20.0, log_file=used_log)
+    info = _inspect_quick_log(used_log)
+
+    # 配置为 auto 且未显式强制协议时，遇到连接/TLS EOF 或 QUIC/UDP 失败自动切换协议重试一次
+    if not url and not explicit_proto and _cloudflared_protocol() == "auto":
+        fallback_proto = _auto_fallback_protocol(info.get("last_error") or "")
+        if fallback_proto:
+            if new_proc is not None and new_proc is not old_proc:
+                _terminate_proc(new_proc)
+            ok2, _err2, used_log2 = _start_quick_tunnel(new_log, protocol=fallback_proto)
+            if ok2:
+                new_proc = _QUICK_PROC
+                used_log = used_log2
+                url = _wait_quick_url(20.0, log_file=used_log)
+                info = _inspect_quick_log(used_log)
+
     if not url:
         if new_proc is not None and new_proc is not old_proc:
             _terminate_proc(new_proc)
         if delay_stop > 0:
             _QUICK_PROC = old_proc
             _ACTIVE_QUICK_LOG = old_log
-        return "", f"20 秒内没拿到新临时地址，请查看日志：{used_log}"
+            _ACTIVE_QUICK_PROTOCOL = old_proto
+        last_err = info.get("last_error") or ""
+        if info.get("url"):
+            msg = f"20 秒内未完成临时隧道连接注册（已分配 {info['url']} 但未收到 Registered tunnel connection）"
+        else:
+            msg = "20 秒内没拿到新临时地址"
+        if last_err:
+            msg += f"；最近错误：{last_err}；可尝试切换协议（quic / http2）"
+        return "", f"{msg}，请查看日志：{used_log}"
+
     keep = {new_proc.pid} if new_proc is not None else set()
     if delay_stop > 0:
         t = threading.Timer(delay_stop, _finish_quick_cleanup, args=(old_proc, keep))
@@ -1790,9 +1917,42 @@ async def quick_url_get(request: Request) -> Response:
     if deny is not None:
         return deny
     url = _read_quick_url()
+    info = _inspect_quick_log()
+    running = bool(_QUICK_PROC is not None and _QUICK_PROC.poll() is None)
+    active = running or bool(url)
     return JSONResponse(
-        {"success": True, "url": url, "api_url": f"{url}/v1" if url else ""}
+        {
+            "success": True,
+            "url": url,
+            "api_url": f"{url}/v1" if url else "",
+            "running": running,
+            "registered": bool(active and info["registered"]),
+            "connections": int(info["connections"]) if active else 0,
+            "protocol": info["protocol"] if active else "",
+            "configured_protocol": _cloudflared_protocol(),
+            "last_error": info["last_error"],
+        }
     )
+
+
+@app.post("/__gateway/quick-url/stop")
+async def quick_url_stop(request: Request) -> Response:
+    global _ACTIVE_QUICK_PROTOCOL
+    deny = _require_admin_api(request)
+    if deny is not None:
+        return deny
+    await asyncio.to_thread(_stop_quick_tunnels)
+    _ACTIVE_QUICK_PROTOCOL = ""
+    for path in (QUICK_URL_FILE, QUICK_LOG_FILE, _ACTIVE_QUICK_LOG):
+        if path is None:
+            continue
+        try:
+            path.unlink()
+        except FileNotFoundError:
+            pass
+        except OSError:
+            pass
+    return JSONResponse({"success": True})
 
 
 @app.post("/__gateway/quick-url/rotate")
@@ -1800,12 +1960,33 @@ async def quick_url_rotate(request: Request) -> Response:
     deny = _require_admin_api(request)
     if deny is not None:
         return deny
+    req_proto: str | None = None
+    try:
+        raw_body = await request.body()
+        if raw_body:
+            body = json.loads(raw_body)
+            if isinstance(body, dict) and body.get("protocol") is not None:
+                p = str(body.get("protocol") or "").strip().lower()
+                if p:
+                    if p not in _VALID_CLOUDFLARED_PROTOCOLS:
+                        return JSONResponse(
+                            {"success": False, "message": "协议仅支持 auto、quic 或 http2"},
+                            status_code=400,
+                        )
+                    req_proto = p
+    except Exception:
+        pass
     from_quick = _host_of(request).endswith(".trycloudflare.com")
-    url, err = await asyncio.to_thread(_rotate_quick_tunnel, 5.0 if from_quick else 0.0)
+    delay = 5.0 if from_quick else 0.0
+    if req_proto is not None:
+        url, err = await asyncio.to_thread(_rotate_quick_tunnel, delay, req_proto)
+    else:
+        url, err = await asyncio.to_thread(_rotate_quick_tunnel, delay)
     if not url:
         status = 503 if "未检测到 cloudflared" in err or "启动 cloudflared 失败" in err else 504
         return JSONResponse({"success": False, "message": err}, status_code=status)
     portal_url = f"{url}/portal-{_admin_portal_token()}"
+    info = _inspect_quick_log()
     return JSONResponse(
         {
             "success": True,
@@ -1813,6 +1994,9 @@ async def quick_url_rotate(request: Request) -> Response:
             "api_url": f"{url}/v1",
             "portal_url": portal_url,
             "rotated_from_quick": from_quick,
+            "registered": bool(info["registered"]),
+            "protocol": info["protocol"] or req_proto or _ACTIVE_QUICK_PROTOCOL or _cloudflared_protocol(),
+            "connections": int(info["connections"]),
         }
     )
 
@@ -2013,18 +2197,46 @@ async def quota_model_defaults_set(request: Request) -> Response:
 
     # 设置兜底默认值
     if "fallback_default" in body:
+        raw_fb = body["fallback_default"]
+        if isinstance(raw_fb, bool):
+            return JSONResponse({"success": False, "message": "必须是整数"}, status_code=400)
         try:
-            n = int(body["fallback_default"])
+            n = int(raw_fb)
         except Exception:
             return JSONResponse({"success": False, "message": "必须是整数"}, status_code=400)
         quota_store.set_fallback_default(n)
 
+    # 批量设置模型默认配额（admin_ui.py 提交格式：{"models": {model: val_or_null, ...}}）
+    if "models" in body and body["models"] is not None:
+        models_map = body["models"]
+        if not isinstance(models_map, dict):
+            return JSONResponse({"success": False, "message": "models 必须是对象"}, status_code=400)
+        parsed_models: list[tuple[str, int | None]] = []
+        for raw_m, raw_v in models_map.items():
+            m_name = str(raw_m or "").strip()
+            if not m_name:
+                continue
+            if raw_v is None or (isinstance(raw_v, str) and raw_v.strip() == ""):
+                parsed_models.append((m_name, None))
+            else:
+                if isinstance(raw_v, bool):
+                    return JSONResponse({"success": False, "message": "必须是整数"}, status_code=400)
+                try:
+                    n = int(raw_v)
+                except Exception:
+                    return JSONResponse({"success": False, "message": "必须是整数"}, status_code=400)
+                parsed_models.append((m_name, n))
+        for m_name, val in parsed_models:
+            quota_store.set_model_default(m_name, val)
+
     model = str(body.get("model") or "").strip()
     if model:
         raw = body.get("n", None)
-        if raw is None or str(raw).strip() == "":
+        if raw is None or (isinstance(raw, str) and raw.strip() == ""):
             quota_store.set_model_default(model, None)
         else:
+            if isinstance(raw, bool):
+                return JSONResponse({"success": False, "message": "必须是整数"}, status_code=400)
             try:
                 n = int(raw)
             except Exception:
@@ -2105,12 +2317,18 @@ async def quota_set_default(request: Request) -> Response:
     key = str(body.get("key") or "").strip()
     if not key:
         return JSONResponse({"success": False, "message": "缺少 key"}, status_code=400)
-    try:
-        n = int(body.get("n"))
-    except Exception:
-        return JSONResponse({"success": False, "message": "次数必须是整数"}, status_code=400)
-    quota_store.set_default(key, n)
-    known = _known_models()
+    raw_n = body.get("n", None)
+    if raw_n is None or (isinstance(raw_n, str) and raw_n.strip() == ""):
+        quota_store.set_default(key, None)
+    else:
+        if isinstance(raw_n, bool):
+            return JSONResponse({"success": False, "message": "次数必须是整数"}, status_code=400)
+        try:
+            n = int(raw_n)
+        except Exception:
+            return JSONResponse({"success": False, "message": "次数必须是整数"}, status_code=400)
+        quota_store.set_default(key, n)
+    known = await _fetch_known_models()
     return JSONResponse({"success": True, **quota_store.summary(key, known)})
 
 
@@ -2128,12 +2346,14 @@ async def quota_set_model(request: Request) -> Response:
     if not key or not model:
         return JSONResponse({"success": False, "message": "缺少 key 或 model"}, status_code=400)
 
-    known = _known_models()
+    known = await _fetch_known_models()
     # n 为空 / null 表示「取消该模型的个性化，回落到默认」
     raw = body.get("n", None)
-    if raw is None or str(raw).strip() == "":
+    if raw is None or (isinstance(raw, str) and raw.strip() == ""):
         quota_store.remove_model(key, model)
     else:
+        if isinstance(raw, bool):
+            return JSONResponse({"success": False, "message": "次数必须是整数"}, status_code=400)
         try:
             n = int(raw)
         except Exception:
@@ -2156,7 +2376,7 @@ async def quota_reset(request: Request) -> Response:
         return JSONResponse({"success": False, "message": "缺少 key"}, status_code=400)
     model = body.get("model")
     quota_store.reset(key, str(model) if model else None)
-    known = _known_models()
+    known = await _fetch_known_models()
     return JSONResponse({"success": True, **quota_store.summary(key, known)})
 
 
@@ -3268,7 +3488,7 @@ $('f').addEventListener('submit', async (e) => {
     const d = await r.json();
     if (!r.ok || !d.success) throw new Error(d.message || '查询失败');
     const st = d.stats || {};
-    const rows = d.models || [];
+    const rows = d.rows || [];
     $('res').innerHTML = `
       <div class="row" style="justify-content:space-between;margin-bottom:10px">
         <div><b>${esc(d.name)}</b> <span class="tag ${d.allow_web_search ? 'ok' : 'warn'}">${d.allow_web_search ? '允许联网搜索' : '禁止联网搜索'}</span></div>
@@ -3277,13 +3497,18 @@ $('f').addEventListener('submit', async (e) => {
       <table>
         <thead><tr><th>模型</th><th>已用</th><th>上限</th><th>剩余</th><th>状态</th></tr></thead>
         <tbody>
-          ${rows.map(m => `<tr>
+          ${rows.map(m => {
+            const qText = m.quota === -1 ? '不限' : esc(m.quota ?? 0);
+            const rText = m.remaining === -1 ? '不限' : esc(m.remaining ?? 0);
+            const avail = m.remaining === -1 || (m.remaining ?? 0) > 0;
+            return `<tr>
             <td class="mono">${esc(m.model)}</td>
-            <td>${esc(m.used)}</td>
-            <td>${esc(m.limit)}</td>
-            <td><b>${esc(m.remaining)}</b></td>
-            <td>${m.cooldown_remaining > 0 ? `<span class="tag warn">冷却中 ${esc(m.cooldown_remaining)}s</span>` : (m.remaining > 0 ? '<span class="tag ok">可用</span>' : '<span class="tag err">已耗尽</span>')}</td>
-          </tr>`).join('') || '<tr><td colspan="5">暂无模型数据</td></tr>'}
+            <td>${esc(m.used ?? 0)}</td>
+            <td>${qText}</td>
+            <td><b>${rText}</b></td>
+            <td>${m.cooldown_remaining > 0 ? `<span class="tag warn">冷却中 ${esc(m.cooldown_remaining)}s</span>` : (avail ? '<span class="tag ok">可用</span>' : '<span class="tag err">已耗尽</span>')}</td>
+          </tr>`;
+          }).join('') || '<tr><td colspan="5">暂无模型数据</td></tr>'}
         </tbody>
       </table>`;
     $('res').classList.remove('hidden');
@@ -3333,7 +3558,7 @@ async def my_quota_api(request: Request) -> Response:
         return JSONResponse({"success": False, "message": "密钥无效或已被禁用"}, status_code=401)
     known = await _fetch_known_models()
     summary = quota_store.summary(key, known)
-    for m in summary.get("models") or []:
+    for m in summary.get("rows") or []:
         m["cooldown_remaining"] = _model_cooldown_remaining(str(m.get("model") or ""))
     kid = quota_store.key_id(key)
     st = log_store.stats(kid)
@@ -3359,21 +3584,33 @@ async def _serve_quota_query_model(
     st = log_store.stats(kid)
     name = (tok or {}).get("name") or quota_store.key_preview(api_key)
     search_flag = "允许" if (tok or {}).get("allow_web_search", True) else "禁止"
+    def_q = summary.get("default", 0)
+    def_text = "不限" if def_q == quota_store.UNLIMITED else f"{def_q} 次"
     lines = [
         f"**密钥：{name}**",
         f"- 联网搜索权限：{search_flag}",
-        f"- 默认每模型上限：{summary.get('default', 0)} 次",
+        f"- 默认每模型上限：{def_text}",
         f"- 累计调用：{st.get('total', 0)} 次（成功 {st.get('ok', 0)} 次，总 Token {st.get('total_tokens', 0)}）",
         "",
         "| 模型 | 已用 | 上限 | 剩余 | 状态 |",
         "|---|---:|---:|---:|---|",
     ]
-    for m in summary.get("models") or []:
+    rows = summary.get("rows") or []
+    for m in rows:
         mname = str(m.get("model") or "")
         cd = _model_cooldown_remaining(mname)
-        status = f"冷却中 {cd}s" if cd > 0 else ("可用" if (m.get("remaining") or 0) > 0 else "已耗尽")
-        lines.append(f"| {mname} | {m.get('used', 0)} | {m.get('limit', 0)} | {m.get('remaining', 0)} | {status} |")
-    if not (summary.get("models") or []):
+        q_val = m.get("quota", 0)
+        rem_val = m.get("remaining", 0)
+        q_text = "不限" if q_val == quota_store.UNLIMITED else str(q_val)
+        rem_text = "不限" if rem_val == quota_store.UNLIMITED else str(rem_val)
+        if cd > 0:
+            status = f"冷却中 {cd}s"
+        elif rem_val == quota_store.UNLIMITED or (rem_val or 0) > 0:
+            status = "可用"
+        else:
+            status = "已耗尽"
+        lines.append(f"| {mname} | {m.get('used', 0)} | {q_text} | {rem_text} | {status} |")
+    if not rows:
         lines.append("| 暂无模型记录 | - | - | - | - |")
     text = "\n".join(lines)
     entry = {"text": text, "finish_reason": "stop", "usage": None}

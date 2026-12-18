@@ -6,6 +6,16 @@
 
 ## 快速开始
 
+### 方式零：桌面客户端（开箱即用，推荐普通用户）
+
+> 桌面客户端已迁移至独立仓库 **[sumoyunran/egg-relay-desktop](https://github.com/sumoyunran/egg-relay-desktop)**，本仓库仅保留本地反代 / 网关 / Docker 部署部分。
+
+无需安装 Python / Docker，直接下载 Windows 安装包或绿色便携版：
+
+1. 打开 [egg-relay-desktop Releases](https://github.com/sumoyunran/egg-relay-desktop/releases)，下载 `EggRelay-Setup-win-x64.exe`（安装版，默认装到当前用户目录、无需管理员）或 `EggRelay-win-x64-portable.zip`（绿色便携版，解压即用）。
+2. 双击运行 `EggRelay.exe`，按首次向导选择网络代理、添加 Google 账号（支持内嵌 WebView2 登录 / Edge 一键自动导入）、创建朋友 API 密钥，按需开启临时公网隧道（可在界面选择 `auto` / `QUIC（推荐 TUN 代理）` / `HTTP/2` 协议并查看真实注册连接状态）。
+3. 详细使用说明（首次向导、代理配置、内嵌登录与 Edge 抓取、公网隧道 404 隔离、数据目录 `%LOCALAPPDATA%\EggRelay`、便携模式 `portable.flag`、开发者本地打包）见 **[egg-relay-desktop 仓库 README](https://github.com/sumoyunran/egg-relay-desktop#readme)**。
+
 ### 方式一：Docker Compose 一键全栈部署（推荐）
 
 同时拉起 `aistudio-api`（`:8080`）与 `gateway`（`:3001`）：
@@ -34,6 +44,7 @@ docker compose up -d --build
 1. **私密临时公网入口（最省事，无需额外工具）**：在沙盒内执行 `bash scripts/linux/start.sh` 后，若未检测到 `cloudflared/config.yml`，脚本会自动以 `0.0.0.0:3001` 启动网关并拉起 Cloudflare Quick Tunnel，终端会直接打印管理员私密地址与初始密码文件路径：
    - 管理员私密入口：`https://xxx.trycloudflare.com/portal-<随机令牌>`（登录后自动写入管理 Cookie，即可直接进入完整 `/admin` 与内嵌 `aistudio-api` 面板）
    - 朋友 API 地址：`https://xxx.trycloudflare.com/v1`（未登录的朋友访问 `/login`、`/admin`、`/upstream` 一律返回 `404`，管理台不会暴露给朋友）
+   - **Quick Tunnel 协议与 Clash TUN 排障**：`cloudflared` 支持 `--protocol auto|quic|http2`。`scripts/linux/start.sh` / Docker Compose 可通过 `GATEWAY_CLOUDFLARED_PROTOCOL`（兼容旧变量 `CLOUDFLARED_PROTOCOL`）指定，默认 `auto`（优先 QUIC，失败回落 HTTP/2）。启动脚本会在日志中出现 `Registered tunnel connection` 后才提示隧道就绪；若日志出现 TLS/连接失败（常见于开启 **Clash Verge TUN** 等虚拟网卡代理的环境，如 `TLS handshake timeout` / `EOF`），请改为 `quic` 并确认 UDP 443 出站未被拦截。
 2. **Tailscale 内网直连（长期固定推荐）**：开启 Tailscale 后，`start.sh` 会同步输出 `http://<Tailscale IP>:3001/admin`，任意设备连接同一个 Tailscale 网络即可直接打开（**无需额外暴露 `8080` 端口**）。
 3. **InstaBox 端口预览域名 / 本机直连**：
    - 若 InstaBox 提供了 `3001` 端口预览地址（如 `https://3001-xxx.instabox.sh`），在未设置自定义 `RELAY_DOMAIN` 时可直接访问预览地址的 `/login` 登录；

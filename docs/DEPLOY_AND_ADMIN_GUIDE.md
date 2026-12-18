@@ -119,6 +119,7 @@ docker compose up -d --build gateway
 | `GATEWAY_DOMAIN_SUFFIX` | 朋友子域名后缀（如 `.example.com`） | `.example.com`（此默认值下额外放行 InstaBox 等平台预览域名登录页） |
 | `GATEWAY_HOST` / `GATEWAY_BIND_HOST` / `GATEWAY_PORT` | 监听地址、Compose 宿主机绑定与端口 | 直接运行 `gateway.py` 默认 `127.0.0.1` / `3001`；`start.sh` 无 `config.yml` 时默认 `0.0.0.0` |
 | `AUTO_QUICK_TUNNEL` | `start.sh` 未检测到 `cloudflared/config.yml` 时是否自动拉起 Quick Tunnel | `1`（开启） |
+| `GATEWAY_CLOUDFLARED_PROTOCOL` | Quick Tunnel 连接协议（`auto` / `quic` / `http2`，兼容旧变量 `CLOUDFLARED_PROTOCOL`；`auto` 优先 QUIC 并自动回落 HTTP/2） | `auto`（Clash Verge TUN 等环境出现 HTTP/2 TLS handshake timeout / EOF 时建议设为 `quic`） |
 | `GATEWAY_MODEL_ERR_THRESHOLD` | 连续报错触发冷却的次数阈值 | `3` |
 | `GATEWAY_MODEL_ERR_WINDOW` | 连续报错统计窗口（秒） | `120` |
 | `GATEWAY_MODEL_COOLDOWN_SEC` | 触发熔断后的冷却禁用时长（秒） | `300` |
@@ -164,6 +165,7 @@ InstaBox 支持两种部署方式：
 #### 方式一：放进 InstaBox / 不用 Cloudflare 域名进入统一管理面板（推荐）
 - **私密临时公网入口（InstaBox 自动就绪）**：无 `cloudflared/config.yml` 时，`bash scripts/linux/start.sh` 会默认监听 `0.0.0.0:3001` 并自动拉起 Cloudflare Quick Tunnel，结束时在终端打印：
   - **私密公网管理入口**：`https://xxx.trycloudflare.com/portal-<令牌>`（由 `GATEWAY_ADMIN_PORTAL_TOKEN` 或自动生成的 `gateway/cache/.admin_portal_token` 控制；仅知晓该私密路径的管理员可登录并获取管理 Cookie，朋友直接访问 `/login`、`/admin` 或 `/upstream` 仍返回 `404`；如需关闭自动拉起临时隧道可设 `AUTO_QUICK_TUNNEL=0`）。
+  - **Quick Tunnel 协议切换与排障（Clash Verge TUN 等）**：`cloudflared` 原生支持 `--protocol auto|quic|http2`。可在 `.env` 设置 `GATEWAY_CLOUDFLARED_PROTOCOL=auto|quic|http2`（兼容旧变量 `CLOUDFLARED_PROTOCOL`；`scripts/linux/start.sh` 与 Docker Compose 均已透传），默认 `auto`（先尝试 QUIC，失败回落 HTTP/2）。`start.sh` 仅在日志同时出现 `trycloudflare.com` 地址与 `Registered tunnel connection` 后才提示隧道就绪；若出现 TLS/连接失败（尤其是开启 **Clash Verge TUN** / 虚拟网卡代理后常见的 HTTP/2 `TLS handshake timeout`、`EOF`、`failed to connect`），请改用 `CLOUDFLARED_PROTOCOL=quic`（或 `GATEWAY_CLOUDFLARED_PROTOCOL=quic`）并确认网络允许 UDP 443 出站。桌面端可在“快捷助手 → 临时公网隧道协议”下拉框直接切换 `auto` / `QUIC（推荐 TUN 代理）` / `HTTP/2`，并查看“已注册连接 / 未连接/未注册”状态与 `last_error` 诊断。
   - **密码提示**：首次运行会在 `gateway/cache/.admin_password` 生成随机密码，终端会打印文件路径。
 - **Tailscale / 局域网 / VPS IP 直连**：启用 Tailscale 或使用服务器 IP 时，直接通过 `http://<Tailscale IP 或 服务器 IP>:3001/admin` 登录（控制台「入口与朋友地址」页会自动列出本机检测到的全部直连地址及当前私密公网入口；Docker 部署如需开放外网 IP，在 `.env` 设 `GATEWAY_BIND_HOST=0.0.0.0`）。
 - **InstaBox 端口预览域名 / 本机**：本机或 SSH 端口转发直接访问 `http://127.0.0.1:3001/login`；若沙盒平台为 `3001` 端口分配了非 `.example.com` 预览域名且尚未配置自定义 `RELAY_DOMAIN`，网关也会直接放行 `/login` 登录页。即使配置了自定义 `RELAY_DOMAIN` 或 `/login` 被同反代 IP 误触 5 次锁死，仍可随时通过私密路径 `/portal-<令牌>` 单独验证并登录（不与 `/login` 共享防爆破锁定）。
