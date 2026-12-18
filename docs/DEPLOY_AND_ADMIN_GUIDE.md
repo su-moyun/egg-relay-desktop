@@ -2,6 +2,8 @@
 
 本手册面向自建与维护整套中转系统的管理员，涵盖 **本地反代（`aistudio-api`）+ 云端中转网关（`gateway`）+ 内网穿透（Tailscale）+ 公网入口（Cloudflare Tunnel）** 的完整搭建与日常管理流程。
 
+> 💡 **普通 Windows 用户提示**：如果不想手动配置 Python、Docker 或命令行，可以直接使用独立开源的 Windows 桌面客户端仓库 **[sumoyunran/egg-relay-desktop](https://github.com/sumoyunran/egg-relay-desktop)**（[Releases 下载安装包或绿色便携版](https://github.com/sumoyunran/egg-relay-desktop/releases)），内置图形向导、内嵌 WebView2/Edge 自动抓 Cookie、`waa-signer.exe` 与 `cloudflared.exe` 一键临时公网隧道。
+
 ---
 
 ## 一、整体架构
@@ -34,7 +36,11 @@ Egg Relay 独立网关 (gateway/gateway.py)
 
 ## 二、环境准备与部署
 
-### 1. 获取源码
+### 0. 方式零：Windows 桌面版（普通用户免配置推荐）
+
+前往 **[sumoyunran/egg-relay-desktop](https://github.com/sumoyunran/egg-relay-desktop/releases)** 下载 `EggRelay-Setup-win-x64.exe`（安装版，无需管理员权限）或 `EggRelay-win-x64-portable.zip`（绿色便携版），双击 `EggRelay.exe` 按「Egg Relay 快捷助手」向导完成代理设置、WebView2/Edge 一键登录导 Cookie 与密钥创建即可使用；如需切换临时公网隧道协议（`auto` / `QUIC（推荐 TUN 代理）` / `HTTP/2`），直接在快捷助手下拉框调整即可。桌面端详细说明见桌面仓库 `desktop/README.md`。
+
+### 1. 获取源码（服务器 / Docker / 原生高级部署）
 ```bash
 git clone https://github.com/sumoyunran/egg-relay.git
 cd egg-relay
@@ -44,10 +50,10 @@ cd egg-relay
 1. 进入 `aistudio-api/`，配置环境变量（复制 `.env.example` 为 `.env`）：
    - `AISTUDIO_PORT=8080`
    - `AISTUDIO_WEB_PASSWORD=<你的后台管理密码>`（若留空，非测试环境下首次启动会自动生成高熵随机密码并写入 `aistudio-api/data/.web_password`，且默认只绑定 `127.0.0.1`）
-   - `AISTUDIO_PROXY=<你的本地 HTTP/SOCKS5 代理，如 http://127.0.0.1:7890>`
+   - `AISTUDIO_PROXY=<你的本地 HTTP/SOCKS5 代理，如 http://127.0.0.1:7890>`（若服务器直连访问且需忽略系统环境变量中的残留代理，可显式设为 `direct`、`none` 或 `off`）
 2. 一键初始化依赖、编译 `waa-signer` 签名器并启动服务（推荐）：
    - **Windows**：运行 `.\start.bat`（或双击 `start-gui.bat`）
-   - **Linux / macOS / Termux**：运行 `bash start.sh`
+   - **Linux / macOS / Termux**：运行 `bash start.sh`（若使用本仓库根级一体化脚本 `bash scripts/linux/start.sh`，脚本会自动导出 `AISTUDIO_DATA_DIR` / `AISTUDIO_CONFIG_FILE` 并将 `.gateway_api_key` 同步写入 `aistudio-api/data/config.yaml`，避免读写到根目录空配置导致内部鉴权 `401`）
    > 说明：`aistudio-api` 运行 AI Studio 请求需要本地编译的 `waa-signer` 签名器。上述一键脚本会自动安装 Python/`uv`/Go/Zig 并完成编译；如需手工安装，请先执行 `pip install -e .` 后再运行 `waa-signer\build.ps1`（Windows）或 `bash waa-signer/build.sh`（Linux/macOS）。
 3. 打开 `http://127.0.0.1:8080`，使用上面设置的密码登录控制台：
    - **账号管理（Cookie 获取与导入）**：支持 **Edge 扩展自动同步（推荐）** 与 **手动导入** 两种方式，详见下方「Cookie 获取与账号导入详解」。
@@ -165,7 +171,7 @@ InstaBox 支持两种部署方式：
 #### 方式一：放进 InstaBox / 不用 Cloudflare 域名进入统一管理面板（推荐）
 - **私密临时公网入口（InstaBox 自动就绪）**：无 `cloudflared/config.yml` 时，`bash scripts/linux/start.sh` 会默认监听 `0.0.0.0:3001` 并自动拉起 Cloudflare Quick Tunnel，结束时在终端打印：
   - **私密公网管理入口**：`https://xxx.trycloudflare.com/portal-<令牌>`（由 `GATEWAY_ADMIN_PORTAL_TOKEN` 或自动生成的 `gateway/cache/.admin_portal_token` 控制；仅知晓该私密路径的管理员可登录并获取管理 Cookie，朋友直接访问 `/login`、`/admin` 或 `/upstream` 仍返回 `404`；如需关闭自动拉起临时隧道可设 `AUTO_QUICK_TUNNEL=0`）。
-  - **Quick Tunnel 协议切换与排障（Clash Verge TUN 等）**：`cloudflared` 原生支持 `--protocol auto|quic|http2`。可在 `.env` 设置 `GATEWAY_CLOUDFLARED_PROTOCOL=auto|quic|http2`（兼容旧变量 `CLOUDFLARED_PROTOCOL`；`scripts/linux/start.sh` 与 Docker Compose 均已透传），默认 `auto`（先尝试 QUIC，失败回落 HTTP/2）。`start.sh` 仅在日志同时出现 `trycloudflare.com` 地址与 `Registered tunnel connection` 后才提示隧道就绪；若出现 TLS/连接失败（尤其是开启 **Clash Verge TUN** / 虚拟网卡代理后常见的 HTTP/2 `TLS handshake timeout`、`EOF`、`failed to connect`），请改用 `CLOUDFLARED_PROTOCOL=quic`（或 `GATEWAY_CLOUDFLARED_PROTOCOL=quic`）并确认网络允许 UDP 443 出站。桌面端可在“快捷助手 → 临时公网隧道协议”下拉框直接切换 `auto` / `QUIC（推荐 TUN 代理）` / `HTTP/2`，并查看“已注册连接 / 未连接/未注册”状态与 `last_error` 诊断。
+  - **Quick Tunnel 协议切换与排障（Clash Verge TUN 等）**：`cloudflared` 原生支持 `--protocol auto|quic|http2`。可在 `.env` 设置 `GATEWAY_CLOUDFLARED_PROTOCOL=auto|quic|http2`（兼容旧变量 `CLOUDFLARED_PROTOCOL`；`scripts/linux/start.sh` 与 Docker Compose 均已透传），默认 `auto`（先尝试 QUIC，失败回落 HTTP/2）。`start.sh` 与网关均会在日志同时出现 `trycloudflare.com` 地址与 `Registered tunnel connection` 后才认定隧道就绪；若出现 TLS/连接失败（尤其是开启 **Clash Verge TUN** / 虚拟网卡代理后常见的 HTTP/2 `TLS handshake timeout`、`EOF`、`failed to connect`），请改用 `CLOUDFLARED_PROTOCOL=quic`（或 `GATEWAY_CLOUDFLARED_PROTOCOL=quic`）并确认网络允许 UDP 443 出站。管理员也可在 `/admin` 的「入口与朋友地址」中切换隧道协议、查看连接注册状态与错误诊断或一键停止临时隧道；桌面端可在“快捷助手 → 临时公网隧道协议”下拉框直接切换 `auto` / `QUIC（推荐 TUN 代理）` / `HTTP/2`，并查看“已注册连接 / 未连接/未注册”状态与 `last_error` 诊断。
   - **密码提示**：首次运行会在 `gateway/cache/.admin_password` 生成随机密码，终端会打印文件路径。
 - **Tailscale / 局域网 / VPS IP 直连**：启用 Tailscale 或使用服务器 IP 时，直接通过 `http://<Tailscale IP 或 服务器 IP>:3001/admin` 登录（控制台「入口与朋友地址」页会自动列出本机检测到的全部直连地址及当前私密公网入口；Docker 部署如需开放外网 IP，在 `.env` 设 `GATEWAY_BIND_HOST=0.0.0.0`）。
 - **InstaBox 端口预览域名 / 本机**：本机或 SSH 端口转发直接访问 `http://127.0.0.1:3001/login`；若沙盒平台为 `3001` 端口分配了非 `.example.com` 预览域名且尚未配置自定义 `RELAY_DOMAIN`，网关也会直接放行 `/login` 登录页。即使配置了自定义 `RELAY_DOMAIN` 或 `/login` 被同反代 IP 误触 5 次锁死，仍可随时通过私密路径 `/portal-<令牌>` 单独验证并登录（不与 `/login` 共享防爆破锁定）。
@@ -187,8 +193,20 @@ InstaBox 支持两种部署方式：
 2. **密钥与配额**：
    - **新建 / 复制 / 禁用 / 删除** 分发给朋友的 `sk-...` 密钥。
    - **允许搜索 / 禁止搜索**：按每个密钥独立控制是否允许触发 Google 联网搜索（默认开启）。
-   - **配额**：点击任意密钥行的「配额」按钮，可单独设置该密钥的「默认每模型上限」及每个模型的调用次数上限、清零已用次数；下方「全局新密钥默认配额」可设置新建密钥的兜底上限与各模型默认上限。
+   - **配额**：点击任意密钥行的「配额」按钮，可单独设置该密钥的「默认每模型上限」（支持设为 `-1` 表示「不限」，留空则跟随全局默认）及每个模型的调用次数上限、清零已用次数；下方「全局新密钥默认配额」可设置新建密钥的兜底上限与各模型默认上限（支持批量保存）。
 3. **调用日志**：按密钥、模型、周期（北京时间 16:00 分界，保留最近 7 天）和失败状态筛选查看 Token 消耗与错误详情。
-4. **入口与朋友地址**：一键复制无域名直连后台地址与私密公网入口；查看当前固定域名入口与临时隧道地址，支持一键切换随机前缀或生成 `*.trycloudflare.com` 临时地址（在临时隧道页面内触发切换时会保留几秒宽限并自动弹出/跳转新私密入口，避免把自己踢出）。
+4. **入口与朋友地址**：一键复制无域名直连后台地址与私密公网入口；查看当前固定域名入口与临时隧道地址，支持切换临时隧道协议（`auto`/`quic`/`http2`）、查看 `Registered tunnel connection` 注册状态与 `last_error`、一键停止临时隧道、切换随机前缀或生成 `*.trycloudflare.com` 临时地址（在临时隧道页面内触发切换时会保留几秒宽限并自动弹出/跳转新私密入口，避免把自己踢出）。
 5. **响应缓存**：查看每个 `(密钥, 模型)` 自动保存的最新一次成功回复，支持单条删除或清空全部缓存。
 6. **本地反代 (`aistudio-api`)**：直接在左侧菜单切换 **上游控制面板 / 账号池与 Cookie / 上游额度总量 / 模型与系统配置 / 独立上游 / 上游请求明细**，由网关 `/upstream/*` 安全反代并自动注入上游凭据，无需开放或记忆两套管理端口；独立打开 `:8080` 时侧栏底部也提供一键跳转回 `:3001/admin` 的链接。
+
+---
+
+## 四、安全隔离与请求链路说明（防止 Cookie 泄露）
+
+1. **上游与下游完全隔离**：
+   - **下游朋友**：仅持有管理员在 Egg Relay 分发的 `sk-...` 密钥，只能调用允许的 `/v1/*` 接口与 `/my` 自助查额度页；**全程无法接触或读取 Google Cookie、账号信息、WAA 签名器、`AISTUDIO_WEB_PASSWORD` 或内部推理密钥 `GATEWAY_UPSTREAM_API_KEY`**。
+   - **上游请求**：由本地反代 `aistudio-api`（`:8080`）独立使用本机代理与 Cookie 池向 Google AI Studio 发起请求，收到响应后再交由中转网关 `gateway`（`:3001`）执行配额扣减、流式保活、缓存写入与分发。
+2. **公网临时入口 404 隔离**：
+   - 通过 `*.trycloudflare.com` 临时隧道访问 `/login`、`/admin`、`/upstream/*` 一律返回 `404`；只有知晓私密 `/portal-<令牌>` 路径的管理员（或通过本机回环 / Tailscale 内网直连）才能验证登录后台。
+3. **本机与扩展安全建议**：
+   - Edge 同步扩展 `extension/edge-cookie-sync` 仅在本地读取 Cookie 后推送到本机 `127.0.0.1:8080`（或你在扩展设置中手动指定的 Tailscale 上游），桌面端内置 WebView2 / 独立 Edge 登录也使用隔离 profile 且凭据不落命令行或日志；切勿在未配置强密码或反向代理隔离的情况下直接将 `:8080` 端口暴露在公网。

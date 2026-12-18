@@ -11,7 +11,7 @@
    │ HTTPS
    ▼
 [Cloudflare Edge] (免费版 100s 无字节超时限制)
-   │ cloudflared (protocol: http2, edge-ip-version: 4)
+   │ cloudflared (GATEWAY_CLOUDFLARED_PROTOCOL=auto|quic|http2，默认 auto；支持 QUIC/HTTP2 切换与 Registered tunnel connection 校验)
    ▼
 [Cloud Node: InstaBox / VPS Linux /data/relay]
    ├─ gateway (`gateway/gateway.py`)  0.0.0.0:3001 / 127.0.0.1:3001  (CF 心跳保活 / 独立鉴权与配额 / 隔离缓存 / 7周期日志 / /admin + /upstream/* 统一控制台 / /portal-<令牌> 私密公网入口)
@@ -185,8 +185,8 @@ ingress:
     service: http://127.0.0.1:3001
   - service: http_status:404
 ```
-> 若无 `/data/relay/cloudflared/config.yml`（且未设 `AUTO_QUICK_TUNNEL=0`），`start.sh` 会自动拉起 `cloudflared tunnel --url http://127.0.0.1:3001 --protocol http2 --edge-ip-version 4 --no-autoupdate`，将 `https://<slug>.trycloudflare.com` 写入 `cloudflared/current-url.txt`，并打印管理员私密入口 `https://<slug>.trycloudflare.com/portal-<token>`（未持有效私密口令或管理 Cookie 访问 Quick Tunnel 的 `/login`、`/admin`、`/upstream/*` 一律返回 `404`）。
-> 若本机 Windows 有代理软件（Clash）且也在跑 `cloudflared`，启动前必须清空 `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY` 并设 `NO_PROXY=*`，并将 `*.argotunnel.com` 与 `cloudflared.exe` 设为 `DIRECT` + 加入 `fake-ip-filter`。
+> 若无 `/data/relay/cloudflared/config.yml`（且未设 `AUTO_QUICK_TUNNEL=0`），`start.sh` 与 `gateway.py` 会读取 `GATEWAY_CLOUDFLARED_PROTOCOL`（兼容 `CLOUDFLARED_PROTOCOL`，支持 `auto` / `quic` / `http2`，默认 `auto` 优先 QUIC 并在失败时自动回落 HTTP/2），拉起 `cloudflared tunnel --url http://127.0.0.1:3001 --protocol <resolved> --edge-ip-version 4 --no-autoupdate`，**并在日志出现 `Registered tunnel connection` 后才认定就绪**并将 `https://<slug>.trycloudflare.com` 写入 `cloudflared/current-url.txt`，同时打印管理员私密入口 `https://<slug>.trycloudflare.com/portal-<token>`（未持有效私密口令或管理 Cookie 访问 Quick Tunnel 的 `/login`、`/admin`、`/upstream/*` 一律返回 `404`）。
+> 若使用 Linux 原生一体化脚本 `scripts/linux/start.sh`，脚本会自动导出 `AISTUDIO_DATA_DIR` 与 `AISTUDIO_CONFIG_FILE` 并把 `.gateway_api_key` 写入 `aistudio-api/data/config.yaml`；若客户端代理启用了 **Clash Verge TUN** 且 HTTP/2 报 `TLS handshake timeout`/`EOF`，建议将 `GATEWAY_CLOUDFLARED_PROTOCOL` 设为 `quic`；如本机 Windows 同时运行 `cloudflared`，启动前可清空 `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY` 并设 `NO_PROXY=*`，将 `*.argotunnel.com` 与 `cloudflared.exe` 设为 `DIRECT`。
 
 ### 4.4 云端一键启动脚本（`/data/relay/start.sh`，仓库源 `scripts/linux/start.sh`）
 每次 InstaBox 实例恢复运行后幂等检查并拉起各组件：`tailscaled` → `aistudio-api`（如本地一体部署）→ `gateway/gateway.py`（无 `config.yml` 时默认监听 `0.0.0.0` 并对齐 `GATEWAY_QUICK_URL_FILE`/`GATEWAY_QUICK_LOG_FILE`）→ 固定 `cloudflared tunnel run <tunnel>` 或自动拉起 Quick Tunnel，并在末尾输出 Tailscale 管理面板、私密 `/portal-<token>` 入口、朋友 `/v1` 地址与 `.admin_password` 路径。
