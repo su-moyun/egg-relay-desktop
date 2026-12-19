@@ -1279,6 +1279,44 @@ class HubServer:
             "message": "临时公网隧道已停止",
         }
 
+    @staticmethod
+    def _normalize_allowed_models(raw: Any) -> list[str]:
+        if raw is None:
+            return []
+        if isinstance(raw, str):
+            parts = re.split(r"[\s,，;；]+", raw.strip())
+        elif isinstance(raw, (list, tuple, set)):
+            parts = [str(item or "").strip() for item in raw]
+        else:
+            raise ValueError("allowed_models 必须是模型名称列表或逗号分隔字符串")
+        seen: set[str] = set()
+        out: list[str] = []
+        for item in parts:
+            clean = str(item or "").strip()
+            if not clean or clean in seen:
+                continue
+            seen.add(clean)
+            out.append(clean)
+        return out
+
+    @staticmethod
+    def _normalize_model_mode(raw: Any) -> str:
+        mode = str(raw or "").strip().lower()
+        if mode not in ("all", "whitelist"):
+            raise ValueError("model_mode 必须是 all 或 whitelist")
+        return mode
+
+    def list_known_models(self, *, refresh: bool = False) -> dict[str, Any]:
+        lister = getattr(self.supervisor, "list_known_models", None)
+        if not callable(lister):
+            return {"ok": True, "models": []}
+        try:
+            items = lister(refresh=bool(refresh))
+        except TypeError:
+            items = lister()
+        cleaned = self._normalize_allowed_models(items) if items else []
+        return {"ok": True, "models": cleaned}
+
     def create_key(self, body: Mapping[str, Any]) -> dict[str, Any]:
         name = str(body.get("name") or "").strip()
         if not name:
@@ -1286,7 +1324,14 @@ class HubServer:
         creator = getattr(self.supervisor, "create_api_key", None)
         if not callable(creator):
             raise RuntimeError("网关服务尚未就绪")
-        item = creator(name)
+        kwargs: dict[str, Any] = {}
+        if "model_mode" in body:
+            kwargs["model_mode"] = self._normalize_model_mode(body.get("model_mode"))
+        if "allowed_models" in body:
+            kwargs["allowed_models"] = self._normalize_allowed_models(
+                body.get("allowed_models")
+            )
+        item = creator(name, **kwargs) if kwargs else creator(name)
         return {"ok": True, "key": item, "message": f"已创建密钥 {name}"}
 
     @staticmethod
@@ -1334,6 +1379,12 @@ class HubServer:
             ):
                 raise ValueError("status 必须是 1（启用）或 2（停用）")
             payload["status"] = raw_status
+        if "model_mode" in body:
+            payload["model_mode"] = self._normalize_model_mode(body.get("model_mode"))
+        if "allowed_models" in body:
+            payload["allowed_models"] = self._normalize_allowed_models(
+                body.get("allowed_models")
+            )
         if not payload:
             raise ValueError("没有可更新的密钥字段")
         updater = getattr(self.supervisor, "update_api_key", None)
@@ -1790,6 +1841,17 @@ class HubServer:
                     str(exc), status_code=500, error="tunnel_error"
                 )
 
+        @app.get("/api/desktop/keys/known-models")
+        async def _keys_known_models(refresh: bool = False) -> Any:
+            try:
+                return await run_in_threadpool(
+                    self.list_known_models, refresh=bool(refresh)
+                )
+            except Exception as exc:  # noqa: BLE001
+                return self._json_error(
+                    str(exc), status_code=500, error="key_error"
+                )
+
         @app.post("/api/desktop/keys/create")
         async def _key_create(request: Request) -> Any:
             try:
@@ -2180,7 +2242,12 @@ h1 { font-size: 22px; margin: 0; letter-spacing: .3px; }
 .key-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
 .key-edit-form { display: flex; flex-direction: column; gap: 8px; }
 .key-edit-form label.small { margin-top: 0; }
-.key-edit-form input[type="text"] { margin-top: 0; padding: 7px 10px; }
+.key-edit-form input[type="text"], .key-edit-form select { margin-top: 0; padding: 7px 10px; }
+.key-models-box {
+  padding: 8px 10px; border: 1px dashed var(--border); border-radius: 9px;
+  background: var(--soft); display: flex; flex-direction: column; gap: 6px;
+}
+.key-models-grid { display: flex; flex-wrap: wrap; gap: 8px 12px; max-height: 120px; overflow: auto; }
 .chk-row { display: inline-flex; align-items: center; gap: 6px; font-size: 12.5px; color: var(--muted); cursor: pointer; }
 .chk-row input { width: auto; margin: 0; }
 .list-item .sub-line { display: block; color: var(--muted); font-size: 12px; margin-top: 2px; }
@@ -2219,7 +2286,7 @@ textarea { resize: vertical; font-family: ui-monospace, Consolas, monospace; }
 .toast {
   position: fixed; left: 50%; bottom: 24px; transform: translate(-50%, 20px);
   background: #111827; color: #fff; padding: 10px 18px; border-radius: 14px; font-size: 13.5px;
-  opacity: 0; pointer-events: none; transition: all .2s ease; z-index: 99; max-width: min(680px, 92vw);
+  opacity: 0; pointer-events: none; transition: opacity .2s ease, transform .2s ease; z-index: 99; max-width: min(680px, 92vw);
   box-shadow: 0 12px 28px rgba(15, 23, 42, .28); word-break: break-word; line-height: 1.45;
 }
 .toast.show { opacity: 1; transform: translate(-50%, 0); pointer-events: auto; }
@@ -2383,7 +2450,7 @@ footer { text-align: center; color: var(--muted); font-size: 12px; margin-top: 2
 <div id="toast" class="toast"></div>
 <script>
 const HUB_TOKEN = "__HUB_TOKEN__";
-const pageState = { data: null, login: null, loginTimer: null, loginWasRunning: false, lastSuccessShown: false, editingKeyId: null, confirmDeleteKeyId: null, updateTimer: null, forceShowUpdate: false };
+const pageState = { data: null, login: null, loginTimer: null, loginWasRunning: false, lastSuccessShown: false, editingKeyId: null, confirmDeleteKeyId: null, updateTimer: null, forceShowUpdate: false, knownModels: null };
 
 function $(id) { return document.getElementById(id); }
 function esc(value) {
@@ -2906,6 +2973,67 @@ function formatApiKey(raw) {
   if (!value) { return ""; }
   return value.startsWith("sk-") ? value : ("sk-" + value);
 }
+function parseModelListText(raw) {
+  const seen = {};
+  const out = [];
+  String(raw || "").split(/[\\s,，;；]+/).forEach(function (part) {
+    const clean = part.trim();
+    if (clean && !seen[clean]) { seen[clean] = true; out.push(clean); }
+  });
+  return out;
+}
+function renderEditKnownModels(kid, selectedList) {
+  const listEl = $("edit-key-known-list-" + kid);
+  if (!listEl) { return; }
+  const known = Array.isArray(pageState.knownModels) ? pageState.knownModels : [];
+  if (!known.length) {
+    listEl.innerHTML = '<span class="small">暂未拉取到上游模型列表，可在下方输入框手动填写（逗号分隔）。</span>';
+    return;
+  }
+  const selectedSet = {};
+  (Array.isArray(selectedList) ? selectedList : []).forEach(function (m) {
+    selectedSet[String(m)] = true;
+  });
+  listEl.innerHTML = known.map(function (m) {
+    const chk = selectedSet[m] ? " checked" : "";
+    return '<label class="chk-row"><input type="checkbox" name="edit-key-model-' + kid + '" value="' + esc(m) + '"' + chk + '><span>' + esc(m) + '</span></label>';
+  }).join("");
+}
+async function ensureKnownModelsLoaded(kid, refresh, selectedList) {
+  if (!refresh && Array.isArray(pageState.knownModels)) {
+    renderEditKnownModels(kid, selectedList);
+    return;
+  }
+  try {
+    const result = await api("/api/desktop/keys/known-models" + (refresh ? "?refresh=true" : ""));
+    pageState.knownModels = Array.isArray(result.models) ? result.models : [];
+  } catch (err) {
+    if (!Array.isArray(pageState.knownModels)) { pageState.knownModels = []; }
+  }
+  if (pageState.editingKeyId === kid) {
+    const customEl = $("edit-key-custom-models-" + kid);
+    const knownSet = {};
+    pageState.knownModels.forEach(function (m) { knownSet[m] = true; });
+    const current = Array.isArray(selectedList) ? selectedList : [];
+    renderEditKnownModels(kid, current);
+    if (customEl) {
+      const extra = current.filter(function (m) { return !knownSet[m]; });
+      customEl.value = extra.join(", ");
+    }
+  }
+}
+function onEditKeyModelModeChange(id) {
+  const kid = Number(id);
+  const sel = $("edit-key-model-mode-" + kid);
+  const wrap = $("edit-key-models-wrap-" + kid);
+  const isWl = sel && sel.value === "whitelist";
+  if (wrap) { wrap.classList.toggle("hidden", !isWl); }
+  if (isWl) {
+    const keys = (pageState.data && pageState.data.api_keys) || [];
+    const target = keys.find(function (k) { return Number(k.id) === kid; }) || {};
+    ensureKnownModelsLoaded(kid, false, Array.isArray(target.allowed_models) ? target.allowed_models : []);
+  }
+}
 function renderKeys(keys, force) {
   const list = Array.isArray(keys) ? keys : [];
   if (pageState.editingKeyId !== null && !list.some(function (k) { return Number(k.id) === pageState.editingKeyId; })) {
@@ -2919,13 +3047,32 @@ function renderKeys(keys, force) {
     ? list.map(function (key, index) {
         const disabled = Number(key.status) === 2;
         const allowSearch = key.allow_web_search !== false;
+        const modelMode = key.model_mode === "whitelist" ? "whitelist" : "all";
+        const allowedModels = Array.isArray(key.allowed_models) ? key.allowed_models : [];
         const kid = Number(key.id);
         if (pageState.editingKeyId === kid) {
+          const known = Array.isArray(pageState.knownModels) ? pageState.knownModels : [];
+          const knownSet = {};
+          known.forEach(function (m) { knownSet[m] = true; });
+          const customModels = known.length ? allowedModels.filter(function (m) { return !knownSet[m]; }) : allowedModels;
           return '<div class="list-item key-item">' +
             '<div class="key-edit-form">' +
             '<label class="small" for="edit-key-name-' + kid + '">备注名称</label>' +
             '<input id="edit-key-name-' + kid + '" type="text" value="' + esc(key.name || "") + '" placeholder="备注名称" onkeydown="onEditKeyKeydown(event, ' + kid + ')">' +
             '<label class="chk-row"><input id="edit-key-search-' + kid + '" type="checkbox"' + (allowSearch ? " checked" : "") + '><span>允许联网搜索</span></label>' +
+            '<label class="small" for="edit-key-model-mode-' + kid + '">可用模型范围（与配额 0 解耦）</label>' +
+            '<select id="edit-key-model-mode-' + kid + '" onchange="onEditKeyModelModeChange(' + kid + ')">' +
+            '<option value="all"' + (modelMode === "all" ? " selected" : "") + '>全放开（全部模型可用）</option>' +
+            '<option value="whitelist"' + (modelMode === "whitelist" ? " selected" : "") + '>仅限勾选 / 填写模型</option>' +
+            '</select>' +
+            '<div id="edit-key-models-wrap-' + kid + '" class="key-models-box' + (modelMode === "whitelist" ? "" : " hidden") + '">' +
+            '<div style="display:flex;justify-content:space-between;align-items:center;gap:6px">' +
+            '<span class="small">勾选允许的基础模型（自动涵盖抗截断/缓存变体，查询额度始终可用）</span>' +
+            '<button type="button" class="btn sm ghost" onclick="refreshEditKnownModels(' + kid + ')">刷新模型</button>' +
+            '</div>' +
+            '<div id="edit-key-known-list-' + kid + '" class="key-models-grid"></div>' +
+            '<input id="edit-key-custom-models-' + kid + '" type="text" value="' + esc(customModels.join(", ")) + '" placeholder="手输补充模型名（逗号分隔），例如：gemini-3.8-flash">' +
+            '</div>' +
             '<div class="key-actions">' +
             '<button class="btn sm primary" onclick="saveEditKey(' + kid + ')">保存</button>' +
             '<button class="btn sm ghost" onclick="cancelEditKey()">取消</button>' +
@@ -2939,14 +3086,28 @@ function renderKeys(keys, force) {
             '<button class="btn sm" onclick="startEditKey(' + kid + ')">编辑</button>' +
             '<button class="btn sm" onclick="toggleKey(' + kid + ')">' + (disabled ? "启用" : "停用") + '</button>' +
             '<button class="btn sm danger" onclick="askDeleteKey(' + kid + ')">删除</button>';
+        const modelTag = modelMode === "whitelist"
+          ? '<span class="tag warn">仅限 ' + esc(allowedModels.length) + ' 个模型</span>'
+          : '<span class="tag">全模型</span>';
+        const whitelistHint = modelMode === "whitelist"
+          ? '<span class="sub-line">允许模型：' + esc(allowedModels.length ? allowedModels.join(", ") : "未勾选（仅查询额度）") + '</span>'
+          : '';
         return '<div class="list-item key-item">' +
           '<div><div class="key-meta"><b>' + esc(key.name || "API Key") + '</b>' +
           '<span class="tag ' + (disabled ? "warn" : "ok") + '">' + (disabled ? "已停用" : "已启用") + '</span>' +
-          '<span class="tag ' + (allowSearch ? "" : "warn") + '">' + (allowSearch ? "可联网" : "禁联网") + '</span></div>' +
-          '<span class="sub-line key-value">' + esc(formatApiKey(key.key)) + '</span></div>' +
+          '<span class="tag ' + (allowSearch ? "" : "warn") + '">' + (allowSearch ? "可联网" : "禁联网") + '</span>' +
+          modelTag + '</div>' +
+          '<span class="sub-line key-value">' + esc(formatApiKey(key.key)) + '</span>' + whitelistHint + '</div>' +
           '<div class="key-actions">' + actionsHtml + '</div></div>';
       }).join("")
     : '<div class="empty">还没有分发密钥，输入名称后点击“创建密钥”。</div>';
+}
+function refreshEditKnownModels(id) {
+  const kid = Number(id);
+  const checked = Array.from(document.querySelectorAll('input[name="edit-key-model-' + kid + '"]:checked')).map(function (el) { return el.value; });
+  const customEl = $("edit-key-custom-models-" + kid);
+  const merged = parseModelListText(checked.join(",") + "," + (customEl ? customEl.value : ""));
+  ensureKnownModelsLoaded(kid, true, merged);
 }
 async function createKey() {
   const input = $("key-name");
@@ -2963,10 +3124,15 @@ async function createKey() {
 }
 function startEditKey(id) {
   pageState.confirmDeleteKeyId = null;
-  pageState.editingKeyId = Number(id);
+  const kid = Number(id);
+  pageState.editingKeyId = kid;
   const keys = (pageState.data && pageState.data.api_keys) || [];
   renderKeys(keys, true);
-  const input = $("edit-key-name-" + Number(id));
+  const target = keys.find(function (k) { return Number(k.id) === kid; }) || {};
+  const allowed = Array.isArray(target.allowed_models) ? target.allowed_models : [];
+  renderEditKnownModels(kid, allowed);
+  if (target.model_mode === "whitelist") { ensureKnownModelsLoaded(kid, false, allowed); }
+  const input = $("edit-key-name-" + kid);
   if (input) { input.focus(); input.select(); }
 }
 function cancelEditKey() {
@@ -2987,10 +3153,18 @@ async function saveEditKey(id) {
   const kid = Number(id);
   const nameInput = $("edit-key-name-" + kid);
   const searchInput = $("edit-key-search-" + kid);
+  const modeSel = $("edit-key-model-mode-" + kid);
+  const customInput = $("edit-key-custom-models-" + kid);
   const name = nameInput ? nameInput.value.trim() : "";
   if (!name) { toast("请填写密钥名称", "err", { category: "gateway" }); return; }
   const payload = { id: kid, name: name };
   if (searchInput) { payload.allow_web_search = Boolean(searchInput.checked); }
+  if (modeSel) {
+    payload.model_mode = modeSel.value === "whitelist" ? "whitelist" : "all";
+    const checked = Array.from(document.querySelectorAll('input[name="edit-key-model-' + kid + '"]:checked')).map(function (el) { return el.value; });
+    const extras = parseModelListText(customInput ? customInput.value : "");
+    payload.allowed_models = parseModelListText(checked.concat(extras).join(","));
+  }
   try {
     const result = await api("/api/desktop/keys/update", payload);
     pageState.editingKeyId = null;

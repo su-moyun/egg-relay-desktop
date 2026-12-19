@@ -431,10 +431,18 @@ def test_supervisor_lifecycle_real_workers(tmp_path, monkeypatch):
         toggled = supervisor.toggle_api_key(int(created["id"]))
         assert toggled.get("status") == 2
         updated = supervisor.update_api_key(
-            int(created["id"]), name="friend-renamed", allow_web_search=False
+            int(created["id"]),
+            name="friend-renamed",
+            allow_web_search=False,
+            model_mode="whitelist",
+            allowed_models=["gemini-3.8-flash"],
         )
         assert updated.get("name") == "friend-renamed"
         assert updated.get("allow_web_search") is False
+        assert updated.get("model_mode") == "whitelist"
+        assert updated.get("allowed_models") == ["gemini-3.8-flash"]
+        known_models = supervisor.list_known_models()
+        assert isinstance(known_models, list)
         assert supervisor.delete_api_key(int(created["id"])) is True
         assert supervisor.list_api_keys() == []
         assert (app_paths.gateway_dir / "tokens.json").is_file()

@@ -1038,6 +1038,15 @@ class RelaySupervisor:
             return []
         return [item for item in data if isinstance(item, dict)]
 
+    def list_known_models(self, *, refresh: bool = False) -> list[str]:
+        """Return known model IDs discovered by the gateway."""
+        params = {"refresh": "true"} if refresh else None
+        data = self._gateway_json("GET", "/__gateway/known-models", params=params)
+        raw = data.get("models")
+        if not isinstance(raw, list):
+            return []
+        return [str(m).strip() for m in raw if str(m).strip()]
+
     def list_api_keys(self) -> list[dict[str, Any]]:
         """Return public API keys managed by the gateway."""
         data = self._gateway_json("GET", "/api/token/")
@@ -1047,9 +1056,20 @@ class RelaySupervisor:
             return []
         return [item for item in items if isinstance(item, dict)]
 
-    def create_api_key(self, name: str) -> dict[str, Any]:
+    def create_api_key(
+        self,
+        name: str,
+        *,
+        model_mode: str = "all",
+        allowed_models: list[str] | None = None,
+    ) -> dict[str, Any]:
         """Create a new gateway API key and return its record."""
-        data = self._gateway_json("POST", "/api/token/", json_body={"name": name})
+        body: dict[str, Any] = {"name": name}
+        if model_mode and model_mode != "all":
+            body["model_mode"] = model_mode
+        if allowed_models is not None:
+            body["allowed_models"] = list(allowed_models)
+        data = self._gateway_json("POST", "/api/token/", json_body=body)
         item = data.get("data")
         return item if isinstance(item, dict) else {}
 
@@ -1066,6 +1086,8 @@ class RelaySupervisor:
         name: str | None = None,
         allow_web_search: bool | None = None,
         status: int | None = None,
+        model_mode: str | None = None,
+        allowed_models: list[str] | None = None,
     ) -> dict[str, Any]:
         """Update editable fields on an existing gateway API key."""
         payload: dict[str, Any] = {}
@@ -1075,6 +1097,12 @@ class RelaySupervisor:
             payload["allow_web_search"] = bool(allow_web_search)
         if status is not None:
             payload["status"] = int(status)
+        if model_mode is not None:
+            payload["model_mode"] = str(model_mode).strip().lower() or "all"
+        if allowed_models is not None:
+            payload["allowed_models"] = [
+                str(m).strip() for m in allowed_models if str(m).strip()
+            ]
         if not payload:
             raise ValueError("没有需要更新的密钥字段")
         data = self._gateway_json(

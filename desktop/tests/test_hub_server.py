@@ -140,6 +140,10 @@ class FakeSupervisor:
                 return dict(item)
         raise RuntimeError("密钥不存在")
 
+    def list_known_models(self, *, refresh: bool = False):
+        self.calls.append(("list_known_models", bool(refresh)))
+        return ["gemini-3.8-flash", "gemini-4-helium"]
+
     def delete_api_key(self, token_id: int) -> bool:
         for idx, item in enumerate(self.keys):
             if int(item["id"]) == int(token_id):
@@ -439,16 +443,38 @@ def test_hub_keys_tunnel_wizard_and_tool_actions(hub_env, monkeypatch):
     r = client.post(
         "/api/desktop/keys/update",
         headers=_AUTH,
-        json={"id": created["id"], "name": "小红", "allow_web_search": False},
+        json={
+            "id": created["id"],
+            "name": "小红",
+            "allow_web_search": False,
+            "model_mode": "whitelist",
+            "allowed_models": ["gemini-3.8-flash"],
+        },
     )
     assert r.status_code == 200
     assert r.json()["key"]["name"] == "小红"
     assert r.json()["key"]["allow_web_search"] is False
+    assert r.json()["key"]["model_mode"] == "whitelist"
+    assert r.json()["key"]["allowed_models"] == ["gemini-3.8-flash"]
     assert (
         "update_api_key",
         int(created["id"]),
-        {"name": "小红", "allow_web_search": False},
+        {
+            "name": "小红",
+            "allow_web_search": False,
+            "model_mode": "whitelist",
+            "allowed_models": ["gemini-3.8-flash"],
+        },
     ) in fake.calls
+    assert client.post(
+        "/api/desktop/keys/update",
+        headers=_AUTH,
+        json={"id": created["id"], "model_mode": "invalid"},
+    ).status_code == 400
+    r_km = client.get("/api/desktop/keys/known-models?refresh=true", headers=_AUTH)
+    assert r_km.status_code == 200
+    assert r_km.json()["models"] == ["gemini-3.8-flash", "gemini-4-helium"]
+    assert ("list_known_models", True) in fake.calls
     assert client.post(
         "/api/desktop/keys/update", headers=_AUTH, json={"id": created["id"], "name": "  "}
     ).status_code == 400
@@ -487,6 +513,8 @@ def test_hub_keys_tunnel_wizard_and_tool_actions(hub_env, monkeypatch):
     assert "startEditKey(" in html
     assert "askDeleteKey(" in html
     assert "confirmDeleteKey(" in html
+    assert "/api/desktop/keys/known-models" in html
+    assert "onEditKeyModelModeChange(" in html
     assert "🥚" not in html
     assert 'src="/icon.png"' in html
     icon_resp = client.get("/icon.png")
