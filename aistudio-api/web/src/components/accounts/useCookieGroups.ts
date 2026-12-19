@@ -9,10 +9,9 @@ export interface CookieGroup {
   totalRequests: number
   totalSuccess: number
   totalRateLimited: number
-  hasActive: boolean
 }
 
-export function useCookieGroups(accounts: Ref<AccountWithStats[]>, activeId: Ref<string>) {
+export function useCookieGroups(accounts: Ref<AccountWithStats[]>) {
   const cookieGroups = computed<CookieGroup[]>(() => {
     const rawAccounts = accounts.value
     if (!rawAccounts || rawAccounts.length === 0) return []
@@ -32,7 +31,6 @@ export function useCookieGroups(accounts: Ref<AccountWithStats[]>, activeId: Ref
       map[cid].push(acc)
     }
 
-    const currentActiveId = activeId.value
     const result: CookieGroup[] = []
 
     for (let i = 0; i < groupOrder.length; i++) {
@@ -42,15 +40,11 @@ export function useCookieGroups(accounts: Ref<AccountWithStats[]>, activeId: Ref
       let totalRequests = 0
       let totalSuccess = 0
       let totalRateLimited = 0
-      let hasActive = false
       for (let j = 0; j < accList.length; j++) {
         const a = accList[j]
         totalRequests += a.requests || 0
         totalSuccess += a.success || 0
         totalRateLimited += a.rate_limited || 0
-        if (a.id === currentActiveId) {
-          hasActive = true
-        }
       }
 
       accList.sort((a, b) => {
@@ -70,7 +64,6 @@ export function useCookieGroups(accounts: Ref<AccountWithStats[]>, activeId: Ref
         totalRequests,
         totalSuccess,
         totalRateLimited,
-        hasActive,
       })
     }
 

@@ -23,10 +23,7 @@ const emit = defineEmits<{
   <div class="transition-colors">
     <!-- Level 1: Cookie Credential Parent Node -->
     <div
-      class="px-5 py-3.5 flex items-center justify-between gap-3 cursor-pointer select-none transition-colors"
-      :class="[
-        group.hasActive ? 'bg-brand-50/30 hover:bg-brand-50/50' : 'bg-white hover:bg-gray-50/80',
-      ]"
+      class="px-5 py-3.5 flex items-center justify-between gap-3 cursor-pointer select-none transition-colors bg-white hover:bg-gray-50/80"
       @click="emit('toggle')"
     >
       <div class="flex items-center gap-3 min-w-0">
@@ -48,7 +45,7 @@ const emit = defineEmits<{
         <!-- Cookie Icon -->
         <div
           class="w-7 h-7 rounded-lg flex items-center justify-center shrink-0 shadow-2xs"
-          :class="group.hasActive ? 'bg-brand-500 text-white' : 'bg-gray-100 text-gray-600'"
+          :class="group.accounts.some((a) => a.enabled !== false && !a.session_expired) ? 'bg-brand-50 text-brand-600 border border-brand-200/60' : 'bg-gray-100 text-gray-500'"
         >
           <Cookie class="w-4 h-4" />
         </div>
@@ -61,12 +58,6 @@ const emit = defineEmits<{
             </span>
             <span class="text-[11px] font-mono text-gray-400">
               ({{ group.accounts.length }} 个子账号)
-            </span>
-            <span
-              v-if="group.hasActive"
-              class="px-2 py-0.5 text-[10px] font-semibold rounded-full bg-emerald-100 text-emerald-800"
-            >
-              当前激活
             </span>
           </div>
           <div class="text-[11px] text-gray-400 font-mono flex items-center gap-2 mt-0.5">

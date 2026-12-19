@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import json
 import os
-from dataclasses import dataclass
+import re
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Mapping
@@ -35,6 +36,10 @@ _VALID_CLOUDFLARED_PROTOCOLS = frozenset(CLOUDFLARED_PROTOCOLS)
 CLOUDFLARED_PROXY_MODES = ("direct", "follow")
 _VALID_CLOUDFLARED_PROXY_MODES = frozenset(CLOUDFLARED_PROXY_MODES)
 
+_HEX_COLOR_RE = re.compile(r"^#[0-9a-fA-F]{3}(?:[0-9a-fA-F]{3})?$")
+_VALID_APPEARANCE_MODES = frozenset({"light", "dark"})
+_VALID_BG_MODES = frozenset({"default", "solid", "gradient", "image"})
+
 _NO_PROXY_VALUE = "127.0.0.1,localhost,::1"
 
 
@@ -56,6 +61,80 @@ def normalize_cloudflared_proxy_mode(value: Any) -> str:
     return "direct"
 
 
+def _sanitize_hex_color(value: Any) -> str:
+    text = str(value or "").strip()
+    return text if _HEX_COLOR_RE.fullmatch(text) else ""
+
+
+def _sanitize_bg_image(value: Any) -> str:
+    text = str(value or "").strip()
+    if not text or len(text) > 2_000_000:
+        return ""
+    if any(ch in text for ch in ("<", ">", '"', "'", "\r", "\n")):
+        return ""
+    lower = text.lower()
+    if lower.startswith(("https://", "http://", "data:image/")):
+        return text
+    return ""
+
+
+def normalize_appearance(value: Any) -> dict[str, Any]:
+    """Sanitize theme/appearance config shared between Hub and gateway ``/admin``."""
+    data: Any = value
+    if isinstance(data, str):
+        raw = data.strip()
+        if not raw:
+            return {}
+        try:
+            data = json.loads(raw)
+        except (ValueError, json.JSONDecodeError):
+            return {}
+    if not isinstance(data, Mapping) or not data:
+        return {}
+
+    cleaned: dict[str, Any] = {}
+    mode = str(data.get("mode") or "").strip().lower()
+    if mode in _VALID_APPEARANCE_MODES:
+        cleaned["mode"] = mode
+    brand = _sanitize_hex_color(data.get("brandColor"))
+    if brand:
+        cleaned["brandColor"] = brand
+    bg_mode = str(data.get("bgMode") or "").strip().lower()
+    if bg_mode in _VALID_BG_MODES:
+        cleaned["bgMode"] = bg_mode
+    for color_key in ("bgColor", "bgGradientEnd", "textColor"):
+        color_val = _sanitize_hex_color(data.get(color_key))
+        if color_val:
+            cleaned[color_key] = color_val
+    if "bgGradientAngle" in data and data.get("bgGradientAngle") is not None:
+        try:
+            cleaned["bgGradientAngle"] = max(0, min(360, int(float(data["bgGradientAngle"]))))
+        except (TypeError, ValueError):
+            pass
+    if "bgImage" in data:
+        img = _sanitize_bg_image(data.get("bgImage"))
+        if img:
+            cleaned["bgImage"] = img
+    if "bgOverlay" in data and data.get("bgOverlay") is not None:
+        try:
+            cleaned["bgOverlay"] = round(max(0.0, min(0.85, float(data["bgOverlay"]))), 3)
+        except (TypeError, ValueError):
+            pass
+    if "cardOpacity" in data and data.get("cardOpacity") is not None:
+        try:
+            cleaned["cardOpacity"] = round(max(0.4, min(1.0, float(data["cardOpacity"]))), 3)
+        except (TypeError, ValueError):
+            pass
+    if "cardBlur" in data and data.get("cardBlur") is not None:
+        try:
+            cleaned["cardBlur"] = max(0, min(24, int(round(float(data["cardBlur"])))))
+        except (TypeError, ValueError):
+            pass
+    if data.get("pending_admin_sync"):
+        cleaned["pending_admin_sync"] = True
+    return cleaned
+
+
 @dataclass
 class DesktopSettings:
     """Persisted user settings for ``<user_data>/desktop_settings.json``."""
@@ -68,6 +147,7 @@ class DesktopSettings:
     cloudflared_protocol: str = "auto"
     cloudflared_proxy_mode: str = "direct"
     skipped_update_version: str = ""
+    appearance: dict[str, Any] = field(default_factory=dict)
 
     def normalized(self) -> DesktopSettings:
         """Return a copy with out-of-range enum values reset to defaults."""
@@ -84,12 +164,13 @@ class DesktopSettings:
             cloudflared_protocol=protocol,
             cloudflared_proxy_mode=cf_proxy_mode,
             skipped_update_version=str(self.skipped_update_version or "").strip(),
+            appearance=normalize_appearance(self.appearance),
         )
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize to a JSON-friendly mapping."""
         normalized = self.normalized()
-        return {
+        payload: dict[str, Any] = {
             "proxy_mode": normalized.proxy_mode,
             "proxy_url": normalized.proxy_url,
             "wizard_completed": normalized.wizard_completed,
@@ -99,6 +180,9 @@ class DesktopSettings:
             "cloudflared_proxy_mode": normalized.cloudflared_proxy_mode,
             "skipped_update_version": normalized.skipped_update_version,
         }
+        if normalized.appearance:
+            payload["appearance"] = dict(normalized.appearance)
+        return payload
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any] | None) -> DesktopSettings:
@@ -126,6 +210,7 @@ class DesktopSettings:
                 data.get("skipped_update_version", defaults.skipped_update_version)
                 or ""
             ).strip(),
+            appearance=normalize_appearance(data.get("appearance")),
         ).normalized()
 
 
@@ -378,6 +463,7 @@ def build_gateway_env(
             "GATEWAY_SLUG_FILE": str(paths.gateway_dir / "current-slug.txt"),
             "GATEWAY_QUICK_URL_FILE": str(paths.cloudflared_dir / "current-url.txt"),
             "GATEWAY_QUICK_LOG_FILE": str(paths.cloudflared_dir / "quick-gw.log"),
+            "GATEWAY_NAMED_LOG_FILE": str(paths.cloudflared_dir / "named-gw.log"),
             "GATEWAY_NEWAPI_DB": str(paths.gateway_dir / "new-api.db"),
             "GATEWAY_CLOUDFLARED_EXE": cloudflared,
             "GATEWAY_CLOUDFLARED_PROTOCOL": normalize_cloudflared_protocol(

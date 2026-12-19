@@ -2,7 +2,6 @@
 import { ref, computed, watch } from 'vue'
 import type { AccountWithStats } from '@/types/accounts.ts'
 import Badge from '@/components/ui/Badge.vue'
-import Button from '@/components/ui/Button.vue'
 import ModelQuotaGrid from './ModelQuotaGrid.vue'
 import {
   CheckCircle2,
@@ -21,13 +20,10 @@ import { useAccountsStore } from '@/stores/accounts.ts'
 
 const props = defineProps<{
   account: AccountWithStats
-  active: boolean
-  activating?: boolean
   forceExpanded?: boolean
 }>()
 
 const emit = defineEmits<{
-  activate: []
   delete: []
   editName: []
   clearCooldown: []
@@ -116,9 +112,7 @@ async function handleDetectTier() {
         ? 'border-gray-200 bg-gray-50/60 opacity-60'
         : account.session_expired
           ? 'border-rose-300 bg-rose-50/20'
-          : active
-            ? 'border-brand-300 bg-brand-50/20 ring-1 ring-brand-400/20'
-            : 'border-gray-200/80 hover:border-gray-300',
+          : 'border-gray-200/80 hover:border-gray-300',
     ]"
   >
     <!-- Sub-Account Header Bar -->
@@ -149,9 +143,7 @@ async function handleDetectTier() {
               ? 'bg-gray-200 text-gray-500'
               : account.session_expired
                 ? 'bg-rose-100 text-rose-800 border border-rose-200'
-                : active
-                  ? 'bg-brand-500 text-white'
-                  : 'bg-blue-50 text-blue-700 border border-blue-200/60',
+                : 'bg-blue-50 text-blue-700 border border-blue-200/60',
           ]"
         >
           u/{{ account.auth_user }}
@@ -278,13 +270,6 @@ async function handleDetectTier() {
           <span>登录态失效</span>
         </div>
         <div
-          v-else-if="active"
-          class="inline-flex items-center gap-1 text-[11px] font-semibold text-emerald-700 bg-emerald-50 px-2 py-0.5 rounded-full border border-emerald-200"
-        >
-          <CheckCircle2 class="w-3 h-3" />
-          <span>当前激活</span>
-        </div>
-        <div
           v-else-if="account.is_available === false"
           class="inline-flex items-center gap-1 text-[11px] font-semibold text-amber-700 bg-amber-50 px-2 py-0.5 rounded-full border border-amber-200"
         >
@@ -293,9 +278,10 @@ async function handleDetectTier() {
         </div>
         <div
           v-else
-          class="text-[11px] text-gray-400 font-medium"
+          class="inline-flex items-center gap-1 text-[11px] font-semibold text-emerald-700 bg-emerald-50 px-2 py-0.5 rounded-full border border-emerald-200"
         >
-          就绪
+          <CheckCircle2 class="w-3 h-3" />
+          <span>就绪</span>
         </div>
 
         <!-- Action Buttons -->
@@ -311,16 +297,6 @@ async function handleDetectTier() {
             <RefreshCw class="w-3 h-3" />
             <span>恢复</span>
           </button>
-
-          <Button
-            v-if="!active && !account.session_expired && isEnabled"
-            variant="secondary"
-            size="sm"
-            :loading="activating"
-            @click="emit('activate')"
-          >
-            <span>激活</span>
-          </Button>
 
           <button
             type="button"

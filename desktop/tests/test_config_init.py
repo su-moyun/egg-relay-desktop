@@ -319,6 +319,9 @@ def test_build_gateway_env_paths_and_cleared_proxy(tmp_path):
         "GATEWAY_QUICK_LOG_FILE": str(
             app_paths.cloudflared_dir / "quick-gw.log"
         ),
+        "GATEWAY_NAMED_LOG_FILE": str(
+            app_paths.cloudflared_dir / "named-gw.log"
+        ),
         "GATEWAY_CLOUDFLARED_PROTOCOL": "auto",
         "NO_PROXY": "127.0.0.1,localhost,::1",
         "PYTHONUTF8": "1",
@@ -359,6 +362,7 @@ def test_build_gateway_env_paths_and_cleared_proxy(tmp_path):
         "GATEWAY_SLUG_FILE",
         "GATEWAY_QUICK_URL_FILE",
         "GATEWAY_QUICK_LOG_FILE",
+        "GATEWAY_NAMED_LOG_FILE",
         "GATEWAY_NEWAPI_DB",
     ):
         assert Path(env[key]).is_relative_to(app_paths.user_data_dir)
@@ -376,3 +380,34 @@ def test_build_worker_base_env_strips_inherited_app_vars(monkeypatch):
     assert "GATEWAY_PORT" not in env
     assert "EGG_RELAY_DATA_DIR" not in env
     assert "HTTP_PROXY" not in env
+
+
+def test_desktop_settings_appearance_sanitizes_and_roundtrips(tmp_path):
+    app_paths = resolve_app_paths(tmp_path / "theme-root")
+    settings = DesktopSettings(
+        appearance={
+            "mode": "DARK",
+            "brandColor": "#7c3aed",
+            "bgMode": "gradient",
+            "bgColor": "#0f172a",
+            "bgGradientEnd": "#1e1b4b",
+            "bgGradientAngle": 180,
+            "bgImage": "javascript:alert(1)",
+            "bgOverlay": 2.5,
+            "cardOpacity": 0.2,
+            "cardBlur": 99,
+            "textColor": "not-a-hex",
+        }
+    ).normalized()
+    assert settings.appearance["mode"] == "dark"
+    assert settings.appearance["brandColor"] == "#7c3aed"
+    assert settings.appearance["bgMode"] == "gradient"
+    assert settings.appearance["bgOverlay"] == 0.85
+    assert settings.appearance["cardOpacity"] == 0.4
+    assert settings.appearance["cardBlur"] == 24
+    assert "bgImage" not in settings.appearance
+    assert "textColor" not in settings.appearance
+
+    config_init.save_desktop_settings(app_paths, settings)
+    loaded = config_init.load_desktop_settings(app_paths)
+    assert loaded.appearance == settings.appearance

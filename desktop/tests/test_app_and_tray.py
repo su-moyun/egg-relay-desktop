@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import sys
 from typing import Any
@@ -108,7 +109,17 @@ class _FakeWindow:
         self.events = events if events is not None else []
         self.hidden = False
         self.destroyed = False
+        self.shown = False
+        self.loaded_urls: list[str] = []
         self.scripts: list[str] = []
+
+    def show(self) -> None:
+        self.shown = True
+        self.events.append("window.show")
+
+    def load_url(self, url: str) -> None:
+        self.loaded_urls.append(url)
+        self.events.append(f"window.load_url:{url}")
 
     def hide(self) -> None:
         self.hidden = True
@@ -428,3 +439,124 @@ def test_app_concurrent_request_exit_and_shutdown_only_stops_once(tmp_path):
     assert events.count("supervisor.stop_all") == 1
     assert events.count("hub.stop") == 1
     assert events.count("tray.stop") == 1
+
+
+def test_app_build_menu_exposes_top_level_quick_switch_actions(tmp_path, monkeypatch):
+    import types
+
+    app, supervisor, hub, tray, events = _make_app(tmp_path)
+    window = _FakeWindow(events)
+    app._window = window
+
+    class _StubMenu:
+        def __init__(self, title: str, items: list[Any]) -> None:
+            self.title = title
+            self.items = items
+
+    class _StubMenuAction:
+        def __init__(self, title: str, function: Any) -> None:
+            self.title = title
+            self.function = function
+
+    class _StubMenuSeparator:
+        pass
+
+    fake_webview = types.SimpleNamespace(
+        menu=types.SimpleNamespace(
+            Menu=_StubMenu,
+            MenuAction=_StubMenuAction,
+            MenuSeparator=_StubMenuSeparator,
+        )
+    )
+    monkeypatch.setattr(sys, "platform", "win32")
+    menus = app.build_menu(fake_webview)
+
+    assert len(menus) == 3
+    assert isinstance(menus[0], _StubMenu)
+    assert isinstance(menus[1], _StubMenuAction)
+    assert isinstance(menus[2], _StubMenuAction)
+    assert menus[1].title == "← 快捷助手"
+    assert menus[2].title == "Web 控制台"
+
+    menus[2].function()
+    menus[1].function()
+    assert window.loaded_urls == [
+        "http://127.0.0.1:3001/admin",
+        f"{hub.base_url}/",
+    ]
+
+
+def test_app_inject_admin_back_button_targets_gateway_admin_only(tmp_path):
+    app, supervisor, hub, tray, events = _make_app(tmp_path)
+    window = _FakeWindow(events)
+    app._window = window
+
+    assert app._inject_admin_back_button(f"{hub.base_url}/", window) is False
+    assert app._inject_admin_back_button("http://127.0.0.1:3001/login", window) is False
+    assert app._inject_admin_back_button("https://evil.example/admin", window) is False
+    assert window.scripts == []
+
+    assert app._inject_admin_back_button("http://127.0.0.1:3001/admin", window) is True
+    assert len(window.scripts) == 1
+    script = window.scripts[0]
+    assert "egg-desktop-back-hub-btn" in script
+    assert f"{hub.base_url}/" in script
+    assert "window.location.assign" in script
+
+
+def test_app_syncs_appearance_both_ways_with_admin(tmp_path):
+    app, supervisor, hub, tray, events = _make_app(tmp_path)
+    saved_calls: list[tuple[Any, str]] = []
+
+    def fake_save_appearance(raw, *, source="hub"):
+        saved_calls.append((raw, source))
+        supervisor.settings.appearance = (
+            json.loads(raw) if isinstance(raw, str) else dict(raw)
+        )
+        return {"ok": True, "appearance": supervisor.settings.appearance}
+
+    hub._current_settings = lambda: supervisor.settings  # type: ignore[attr-defined]
+    hub.save_appearance = fake_save_appearance  # type: ignore[attr-defined]
+
+    class _SyncWindow(_FakeWindow):
+        def __init__(self, current_url: str, eval_result: Any = "") -> None:
+            super().__init__(events)
+            self.current_url = current_url
+            self.eval_result = eval_result
+
+        def get_current_url(self) -> str:
+            return self.current_url
+
+        def evaluate_js(self, script: str):
+            self.scripts.append(script)
+            return self.eval_result
+
+    # 1. Leaving /admin via open_hub reads localStorage and persists to Hub.
+    win_admin = _SyncWindow(
+        "http://127.0.0.1:3001/admin",
+        '{"mode":"dark","brandColor":"#2563eb"}',
+    )
+    app._window = win_admin
+    app.open_hub()
+    assert any("egg_admin_appearance_v1" in s for s in win_admin.scripts)
+    assert supervisor.settings.appearance["mode"] == "dark"
+    assert win_admin.loaded_urls[-1] == f"{hub.base_url}/"
+
+    # 2. Switching to /admin when Hub changed theme pushes pending_admin_sync.
+    supervisor.settings.appearance = {"mode": "light", "pending_admin_sync": True}
+    win_sync = _SyncWindow(
+        "http://127.0.0.1:3001/admin",
+        'applied:{"mode":"light"}',
+    )
+    app._window = win_sync
+    assert app._sync_admin_appearance("http://127.0.0.1:3001/admin", win_sync) is True
+    assert "var pending=true;" in win_sync.scripts[-1]
+    assert saved_calls[-1] == ('{"mode":"light"}', "admin")
+
+    # 3. js_api.open_hub persists admin JSON and navigates without re-reading window.
+    bridge = app._build_js_api()
+    win_admin.scripts.clear()
+    bridge.open_hub('{"mode":"dark","bgMode":"solid","bgColor":"#0f172a"}')
+    assert supervisor.settings.appearance["mode"] == "dark"
+    assert win_admin.scripts == []
+    assert win_admin.loaded_urls[-1] == f"{hub.base_url}/"

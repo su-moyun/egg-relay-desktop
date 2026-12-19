@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref, computed, toRef, onMounted } from 'vue'
+import { ref, computed, onMounted } from 'vue'
 import type { AccountWithStats } from '@/types/accounts.ts'
 import { useAccountsStore } from '@/stores/accounts.ts'
 import { useSystemStore } from '@/stores/system.ts'
@@ -19,7 +19,6 @@ import {
 
 const props = defineProps<{
   accounts: AccountWithStats[]
-  activeId: string
 }>()
 
 const emit = defineEmits<{
@@ -57,7 +56,7 @@ const filteredAccounts = computed<AccountWithStats[]>(() => {
   })
 })
 
-const { cookieGroups } = useCookieGroups(filteredAccounts, toRef(props, 'activeId'))
+const { cookieGroups } = useCookieGroups(filteredAccounts)
 
 // 折叠状态持久化
 const STORAGE_COLLAPSED_KEY = 'aistudio_collapsed_cookie_ids'
@@ -315,10 +314,7 @@ async function handleClearModelCooldown(accountId: string, model: string) {
           v-for="acc in group.accounts"
           :key="acc.id"
           :account="acc"
-          :active="acc.id === activeId"
-          :activating="accountsStore.activatingId === acc.id"
           :force-expanded="forceExpandAllModels"
-          @activate="accountsStore.activateAccount(acc.id)"
           @delete="handleDeleteAccount(acc)"
           @edit-name="emit('editName', acc)"
           @clear-cooldown="acc.session_expired ? handleReverifyAccount(acc) : handleClearAccountCooldown(acc.id)"

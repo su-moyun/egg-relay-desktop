@@ -41,6 +41,7 @@ from .config_init import (
     CLOUDFLARED_PROXY_MODES,
     DesktopSettings,
     load_desktop_settings,
+    normalize_appearance,
     normalize_cloudflared_protocol,
     normalize_cloudflared_proxy_mode,
     save_desktop_settings,
@@ -89,8 +90,54 @@ _HTML_CONTENT_SECURITY_POLICY = (
     "style-src 'self' 'unsafe-inline'; "
     "script-src 'self' 'unsafe-inline'; "
     "connect-src 'self'; "
-    "img-src 'self' data:"
+    "img-src 'self' https: data:"
 )
+
+
+def _public_appearance(raw: Any) -> dict[str, Any]:
+    cleaned = normalize_appearance(raw)
+    cleaned.pop("pending_admin_sync", None)
+    return cleaned
+
+
+_VALID_EXPIRE_ACTIONS = frozenset({"delete", "rotate_key", "renew_quota"})
+
+
+def normalize_purpose(raw: Any) -> str:
+    """Normalize optional API key purpose/note text (max 120 chars)."""
+    if raw is None or isinstance(raw, bool):
+        return ""
+    return str(raw).strip()[:120]
+
+
+def _parse_optional_positive_int(raw: Any, field_name: str) -> int | None:
+    if raw is None or raw == "":
+        return None
+    if isinstance(raw, bool):
+        raise ValueError(f"{field_name} 必须是整数")
+    try:
+        val = int(raw)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{field_name} 必须是整数") from exc
+    if val <= 0:
+        return None
+    return val
+
+
+def _parse_optional_key_limit(raw: Any, field_name: str) -> int | None:
+    if raw is None or raw == "":
+        return None
+    if isinstance(raw, bool):
+        raise ValueError(f"{field_name} 必须是整数")
+    try:
+        val = int(raw)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{field_name} 必须是整数") from exc
+    if val == -1:
+        return -1
+    if val <= 0:
+        return None
+    return val
 
 
 def _host_name(host_header: str) -> str:
@@ -174,6 +221,7 @@ def build_desktop_log_paths(paths: AppPaths) -> dict[str, str]:
         "aistudio_log": str(paths.logs_dir / "aistudio-api.log"),
         "cloudflared_dir": str(paths.cloudflared_dir),
         "quick_gw_log": str(paths.cloudflared_dir / "quick-gw.log"),
+        "named_gw_log": str(paths.cloudflared_dir / "named-gw.log"),
         "data_dir": str(paths.data_dir),
     }
 
@@ -193,6 +241,11 @@ def resolve_error_log_path(
     code = str(error_code or "").lower()
     cat = str(category or "").lower()
     log_map = build_desktop_log_paths(paths)
+    if any(
+        kw in text
+        for kw in ("named-gw", "cf_tunnel", "fixed-domain", "固定域名")
+    ):
+        return log_map["named_gw_log"]
     if (
         cat == "tunnel"
         or code == "tunnel_error"
@@ -243,6 +296,12 @@ _SECRET_COOKIE_PAIR_RE = re.compile(
 _SECRET_QUERY_RE = re.compile(
     r"(?i)([?&](?:key|token|secret|password|auth)=)([^&\s\"'\r\n]+)"
 )
+_SECRET_TUNNEL_TOKEN_JSON_RE = re.compile(
+    r"""(?i)(["']tunnel_token["']\s*:\s*["'])([^"'\r\n]+)(["'])"""
+)
+_SECRET_TUNNEL_TOKEN_KV_RE = re.compile(
+    r"""(?i)(\b(?:tunnel_token|token)\s*=\s*["']?)([^\s"'&;,\r\n]+)"""
+)
 
 
 def sanitize_diagnostic_text(text: str, *, secrets_obj: Any = None) -> str:
@@ -268,6 +327,10 @@ def sanitize_diagnostic_text(text: str, *, secrets_obj: Any = None) -> str:
     cleaned = _SECRET_HEADER_RE.sub(rf"\g<1>{_DIAGNOSTIC_REDACTED}", cleaned)
     cleaned = _SECRET_COOKIE_PAIR_RE.sub(rf"\g<1>{_DIAGNOSTIC_REDACTED}", cleaned)
     cleaned = _SECRET_QUERY_RE.sub(rf"\g<1>{_DIAGNOSTIC_REDACTED}", cleaned)
+    cleaned = _SECRET_TUNNEL_TOKEN_JSON_RE.sub(
+        rf"\g<1>{_DIAGNOSTIC_REDACTED}\g<3>", cleaned
+    )
+    cleaned = _SECRET_TUNNEL_TOKEN_KV_RE.sub(rf"\g<1>{_DIAGNOSTIC_REDACTED}", cleaned)
     return cleaned
 
 
@@ -357,6 +420,30 @@ def build_diagnostic_report(
     qt = status.get("quick_tunnel")
     if not isinstance(qt, Mapping):
         qt = {}
+    fd = status.get("fixed_domain")
+    if not isinstance(fd, Mapping) or not fd:
+        fd_getter = getattr(supervisor, "get_fixed_domain_status", None)
+        if callable(fd_getter):
+            try:
+                raw_fd = fd_getter()
+                fd = raw_fd if isinstance(raw_fd, Mapping) else {}
+            except Exception:  # noqa: BLE001
+                fd = {}
+        else:
+            fd = {}
+    fd_url = str(fd.get("url") or "").strip() or "未配置"
+    fd_mode = str(fd.get("mode") or "external").strip() or "external"
+    fd_has_token = bool(
+        fd.get("has_tunnel_token")
+        if "has_tunnel_token" in fd
+        else fd.get("has_token")
+    )
+    fd_last_check = fd.get("last_check")
+    fd_last_ok = (
+        fd_last_check.get("ok")
+        if isinstance(fd_last_check, Mapping) and fd_last_check
+        else None
+    )
     local_qt = inspect_quick_tunnel_log(paths.cloudflared_dir)
     qt_last_error = str(qt.get("last_error") or local_qt.get("last_error") or "").strip()
     qt_suggested = str(qt.get("suggested_protocol") or local_qt.get("suggested_protocol") or "").strip()
@@ -395,6 +482,7 @@ def build_diagnostic_report(
             f"隧道代理模式: {getattr(cfg, 'cloudflared_proxy_mode', 'direct')}",
             f"Quick Tunnel: running={bool(qt.get('running'))}, registered={bool(qt.get('registered'))}, connections={qt.get('connections', 0)}, protocol={qt.get('protocol', '')}",
             f"Quick Tunnel 最近错误: {qt_last_error or '无'}",
+            f"固定域名连接: url={fd_url}, mode={fd_mode}, has_token={fd_has_token}, last_check.ok={fd_last_ok}",
             f"已导入账号数: {account_count}" + (f" [{', '.join(account_summaries)}]" if account_summaries else ""),
             f"已配置分发密钥数: {key_count}",
         ]
@@ -430,6 +518,7 @@ def build_diagnostic_report(
 
     default_logs = [
         ("cloudflared/quick-gw.log", paths.cloudflared_dir / "quick-gw.log", 180),
+        ("cloudflared/named-gw.log", paths.cloudflared_dir / "named-gw.log", 120),
         ("logs/gateway.log", paths.logs_dir / "gateway.log", 120),
         ("logs/aistudio-api.log", paths.logs_dir / "aistudio-api.log", 120),
         ("logs/supervisor.log", paths.logs_dir / "supervisor.log", 120),
@@ -828,6 +917,21 @@ class HubServer:
             for key, value in status_errors.items():
                 errors.setdefault(str(key), str(value))
         extension_dir = self.paths.extension_dir
+        raw_fixed_domain = status.get("fixed_domain")
+        if not isinstance(raw_fixed_domain, Mapping) or not raw_fixed_domain:
+            fd_getter = getattr(self.supervisor, "get_fixed_domain_status", None)
+            if callable(fd_getter):
+                try:
+                    fetched_fd = fd_getter()
+                    raw_fixed_domain = (
+                        fetched_fd if isinstance(fetched_fd, Mapping) else {}
+                    )
+                except Exception:  # noqa: BLE001
+                    raw_fixed_domain = {}
+            else:
+                raw_fixed_domain = {}
+        fixed_domain = dict(raw_fixed_domain)
+        fixed_domain.pop("tunnel_token", None)
 
         return {
             "ok": True,
@@ -844,6 +948,7 @@ class HubServer:
                 "gateway_healthy": bool(status.get("gateway_healthy")),
                 "ai_base_url": ai_base,
                 "gateway_base_url": gateway_base,
+                "fixed_domain": fixed_domain,
             },
             "local_api_url": api_base_url,
             "admin_url": admin_url,
@@ -867,6 +972,7 @@ class HubServer:
             "start_page": settings.start_page,
             "extension_dir": str(extension_dir) if extension_dir else "",
             "paths": build_desktop_log_paths(self.paths),
+            "appearance": _public_appearance(getattr(settings, "appearance", None)),
             "update": self._updater.snapshot(),
             "login": self.login_status(),
             "errors": errors,
@@ -939,6 +1045,55 @@ class HubServer:
             "test": connectivity,
             "effective_proxy": effective,
             "message": "代理已保存并生效" if saved else "代理测通完成",
+        }
+
+    def save_appearance(
+        self, body: Mapping[str, Any] | str, *, source: str = "hub"
+    ) -> dict[str, Any]:
+        """Persist shared light/dark/custom appearance settings for Hub and /admin."""
+        raw_obj: Any = body
+        if isinstance(raw_obj, str):
+            text = raw_obj.strip()
+            raw_obj = json.loads(text) if text else {}
+        if not isinstance(raw_obj, Mapping):
+            raise ValueError("外观配置必须是 JSON 对象")
+
+        eff_source = str(raw_obj.get("source") or source).strip().lower()
+        settings = self._current_settings()
+        if raw_obj.get("reset"):
+            next_cfg: dict[str, Any] = {}
+        else:
+            payload = (
+                raw_obj.get("appearance")
+                if isinstance(raw_obj.get("appearance"), Mapping)
+                else raw_obj
+            )
+            incoming = normalize_appearance(payload)
+            incoming.pop("pending_admin_sync", None)
+            if eff_source == "admin":
+                next_cfg = incoming
+            else:
+                merged = dict(
+                    normalize_appearance(getattr(settings, "appearance", None))
+                )
+                merged.pop("pending_admin_sync", None)
+                merged.update(incoming)
+                if merged.get("mode") in ("light", "dark") or incoming:
+                    merged["pending_admin_sync"] = True
+                next_cfg = normalize_appearance(merged)
+
+        settings.appearance = next_cfg
+        self._settings.appearance = dict(next_cfg)
+        sup_settings = getattr(self.supervisor, "settings", None)
+        if isinstance(sup_settings, DesktopSettings) and sup_settings is not settings:
+            sup_settings.appearance = dict(next_cfg)
+        save_desktop_settings(self.paths, settings)
+        public = _public_appearance(next_cfg)
+        mode_label = "暗夜模式" if public.get("mode") == "dark" else "白天模式"
+        return {
+            "ok": True,
+            "appearance": public,
+            "message": f"已切换为{mode_label}" if public.get("mode") else "已保存外观设置",
         }
 
     # ------------------------------------------------------------------ login
@@ -1325,6 +1480,39 @@ class HubServer:
         if not callable(creator):
             raise RuntimeError("网关服务尚未就绪")
         kwargs: dict[str, Any] = {}
+        if "purpose" in body:
+            raw_purpose = body.get("purpose")
+            if isinstance(raw_purpose, bool):
+                raise ValueError("purpose 必须是字符串")
+            clean_purpose = normalize_purpose(raw_purpose)
+            if clean_purpose:
+                kwargs["purpose"] = clean_purpose
+        if "ttl_seconds" in body:
+            ttl = _parse_optional_positive_int(body.get("ttl_seconds"), "ttl_seconds")
+            if ttl is not None:
+                kwargs["ttl_seconds"] = ttl
+        if "expire_action" in body and body.get("expire_action"):
+            act = str(body.get("expire_action") or "").strip().lower()
+            if act not in _VALID_EXPIRE_ACTIONS:
+                raise ValueError("expire_action 必须是 delete / rotate_key / renew_quota")
+            kwargs["expire_action"] = act
+        if "allow_web_search" in body:
+            raw_search = body.get("allow_web_search")
+            if not isinstance(raw_search, bool):
+                raise ValueError("allow_web_search 必须是布尔值")
+            kwargs["allow_web_search"] = raw_search
+        if "max_concurrency" in body:
+            mc = _parse_optional_key_limit(body.get("max_concurrency"), "max_concurrency")
+            if mc is not None:
+                kwargs["max_concurrency"] = mc
+        if "rate_limit_count" in body:
+            rc = _parse_optional_key_limit(body.get("rate_limit_count"), "rate_limit_count")
+            if rc is not None:
+                kwargs["rate_limit_count"] = rc
+        if "rate_limit_window" in body:
+            rw = _parse_optional_positive_int(body.get("rate_limit_window"), "rate_limit_window")
+            if rw is not None:
+                kwargs["rate_limit_window"] = rw
         if "model_mode" in body:
             kwargs["model_mode"] = self._normalize_model_mode(body.get("model_mode"))
         if "allowed_models" in body:
@@ -1365,6 +1553,11 @@ class HubServer:
             if not name:
                 raise ValueError("密钥名称不能为空")
             payload["name"] = name
+        if "purpose" in body:
+            raw_purpose = body.get("purpose")
+            if isinstance(raw_purpose, bool):
+                raise ValueError("purpose 必须是字符串")
+            payload["purpose"] = normalize_purpose(raw_purpose)
         if "allow_web_search" in body:
             raw_search = body.get("allow_web_search")
             if not isinstance(raw_search, bool):
@@ -1379,6 +1572,31 @@ class HubServer:
             ):
                 raise ValueError("status 必须是 1（启用）或 2（停用）")
             payload["status"] = raw_status
+        if "ttl_seconds" in body:
+            payload["ttl_seconds"] = _parse_optional_positive_int(
+                body.get("ttl_seconds"), "ttl_seconds"
+            )
+        if "expire_action" in body:
+            act = str(body.get("expire_action") or "").strip().lower()
+            if act not in _VALID_EXPIRE_ACTIONS:
+                raise ValueError("expire_action 必须是 delete / rotate_key / renew_quota")
+            payload["expire_action"] = act
+        if "reset_timer" in body:
+            if not isinstance(body.get("reset_timer"), bool):
+                raise ValueError("reset_timer 必须是布尔值")
+            payload["reset_timer"] = body.get("reset_timer")
+        if "max_concurrency" in body:
+            payload["max_concurrency"] = _parse_optional_key_limit(
+                body.get("max_concurrency"), "max_concurrency"
+            )
+        if "rate_limit_count" in body:
+            payload["rate_limit_count"] = _parse_optional_key_limit(
+                body.get("rate_limit_count"), "rate_limit_count"
+            )
+        if "rate_limit_window" in body:
+            payload["rate_limit_window"] = _parse_optional_positive_int(
+                body.get("rate_limit_window"), "rate_limit_window"
+            )
         if "model_mode" in body:
             payload["model_mode"] = self._normalize_model_mode(body.get("model_mode"))
         if "allowed_models" in body:
@@ -1392,6 +1610,82 @@ class HubServer:
             raise RuntimeError("网关服务尚未就绪")
         item = updater(token_id, **payload)
         return {"ok": True, "key": item, "message": "密钥已更新"}
+
+    def rotate_key(self, body: Mapping[str, Any]) -> dict[str, Any]:
+        token_id = self._parse_key_id(body)
+        rotator = getattr(self.supervisor, "rotate_api_key", None)
+        if not callable(rotator):
+            raise RuntimeError("网关服务尚未就绪")
+        item = rotator(token_id)
+        return {"ok": True, "key": item, "message": "已生成新 sk- 密钥"}
+
+    def get_key_copy_info(self, raw_key: str) -> dict[str, Any]:
+        key_text = str(raw_key or "").strip()
+        if not key_text:
+            raise ValueError("缺少 API 密钥")
+        if not key_text.startswith("sk-"):
+            key_text = f"sk-{key_text}"
+
+        urls: list[dict[str, str]] = []
+        seen: set[str] = set()
+
+        fixed_domain_url = ""
+        slug_url = ""
+        slug_urls_getter = getattr(self.supervisor, "get_slug_urls", None)
+        if callable(slug_urls_getter):
+            raw_slug_urls = slug_urls_getter()
+            if isinstance(raw_slug_urls, Mapping):
+                fixed_domain_url = str(
+                    raw_slug_urls.get("fixed_domain_url") or ""
+                ).strip()
+                slug_url = str(
+                    raw_slug_urls.get("slug_url") or raw_slug_urls.get("url") or ""
+                ).strip()
+        else:
+            slug_getter = getattr(self.supervisor, "get_fixed_slug_url", None)
+            fixed_domain_url = str(
+                slug_getter() if callable(slug_getter) else "" or ""
+            ).strip()
+
+        if fixed_domain_url and fixed_domain_url not in seen:
+            urls.append(
+                {
+                    "label": f"固定域名地址: {fixed_domain_url}",
+                    "value": fixed_domain_url,
+                }
+            )
+            seen.add(fixed_domain_url)
+
+        quick_getter = getattr(self.supervisor, "get_quick_tunnel_url", None)
+        quick_url = str(quick_getter() if callable(quick_getter) else "" or "").strip()
+        if quick_url:
+            q_api = quick_url.rstrip("/") + "/v1"
+            if q_api not in seen:
+                urls.append({"label": f"临时隧道地址: {q_api}", "value": q_api})
+                seen.add(q_api)
+
+        if slug_url and slug_url not in seen:
+            urls.append({"label": f"前缀域名地址: {slug_url}", "value": slug_url})
+            seen.add(slug_url)
+
+        gateway = self._gateway_base_url().rstrip("/")
+        if gateway:
+            local_api = f"{gateway}/v1"
+            if local_api not in seen:
+                urls.append({"label": f"本机地址: {local_api}", "value": local_api})
+                seen.add(local_api)
+
+        quota_summary: dict[str, Any] = {}
+        quota_getter = getattr(self.supervisor, "get_key_quota", None)
+        if callable(quota_getter):
+            try:
+                raw_quota = quota_getter(key_text)
+                if isinstance(raw_quota, Mapping):
+                    quota_summary = dict(raw_quota)
+            except Exception:  # noqa: BLE001
+                quota_summary = {}
+
+        return {"ok": True, "urls": urls, "quota": quota_summary}
 
     def delete_key(self, body: Mapping[str, Any]) -> dict[str, Any]:
         token_id = self._parse_key_id(body)
@@ -1675,8 +1969,16 @@ class HubServer:
         @app.get("/")
         async def _index() -> HTMLResponse:
             token = self.ensure_token()
-            html = _HUB_HTML.replace("__HUB_TOKEN__", token).replace(
-                "__APP_VERSION__", APP_VERSION
+            appearance_json = json.dumps(
+                _public_appearance(
+                    getattr(self._current_settings(), "appearance", None)
+                ),
+                ensure_ascii=False,
+            ).replace("</", "<\\/")
+            html = (
+                _HUB_HTML.replace("__HUB_TOKEN__", token)
+                .replace("__APP_VERSION__", APP_VERSION)
+                .replace("/*__INITIAL_APPEARANCE__*/{}", appearance_json)
             )
             return HTMLResponse(
                 html,
@@ -1847,6 +2149,32 @@ class HubServer:
                 return await run_in_threadpool(
                     self.list_known_models, refresh=bool(refresh)
                 )
+            except Exception as exc:  # noqa: BLE001
+                return self._json_error(
+                    str(exc), status_code=500, error="key_error"
+                )
+
+        @app.get("/api/desktop/keys/copy-info")
+        async def _keys_copy_info(key: str = "") -> Any:
+            try:
+                return await run_in_threadpool(self.get_key_copy_info, key)
+            except ValueError as exc:
+                return self._json_error(str(exc))
+            except Exception as exc:  # noqa: BLE001
+                return self._json_error(
+                    str(exc), status_code=500, error="key_error"
+                )
+
+        @app.post("/api/desktop/keys/rotate")
+        async def _key_rotate(request: Request) -> Any:
+            try:
+                body = await self._read_json(request)
+            except ValueError as exc:
+                return self._json_error(str(exc))
+            try:
+                return await run_in_threadpool(self.rotate_key, body)
+            except ValueError as exc:
+                return self._json_error(str(exc))
             except Exception as exc:  # noqa: BLE001
                 return self._json_error(
                     str(exc), status_code=500, error="key_error"
@@ -2058,6 +2386,21 @@ class HubServer:
                     str(exc), status_code=500, error="update_open_error"
                 )
 
+        @app.post("/api/desktop/appearance")
+        async def _save_appearance(request: Request) -> Any:
+            try:
+                body = await self._read_json(request)
+            except ValueError as exc:
+                return self._json_error(str(exc))
+            try:
+                return await run_in_threadpool(self.save_appearance, body)
+            except ValueError as exc:
+                return self._json_error(str(exc))
+            except Exception as exc:  # noqa: BLE001
+                return self._json_error(
+                    str(exc), status_code=500, error="appearance_error"
+                )
+
         return app
 
     # ------------------------------------------------------------------ lifecycle
@@ -2163,6 +2506,9 @@ _HUB_HTML = """<!DOCTYPE html>
   color-scheme: light dark;
   --bg: #f2f5fb;
   --card: #ffffff;
+  --card-rgb: 255, 255, 255;
+  --card-alpha: 1;
+  --card-blur: 0px;
   --text: #1f2937;
   --muted: #6b7280;
   --border: #e5e7eb;
@@ -2174,11 +2520,31 @@ _HUB_HTML = """<!DOCTYPE html>
   --soft: #eef2ff;
   --shadow: 0 8px 30px rgba(15, 23, 42, .07);
   --radius: 16px;
+  --bg-layer: none;
+  --bg-size: auto;
+  --bg-overlay: transparent;
+}
+:root[data-theme="light"] {
+  color-scheme: light;
+}
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --bg: #0b1220;
+  --card: #111b2e;
+  --card-rgb: 17, 27, 46;
+  --text: #e5edf9;
+  --muted: #94a3b8;
+  --border: #24324a;
+  --primary: #60a5fa;
+  --primary-ink: #0b1220;
+  --soft: #17233a;
+  --shadow: 0 8px 30px rgba(0, 0, 0, .35);
 }
 @media (prefers-color-scheme: dark) {
-  :root {
+  :root:not([data-theme="light"]) {
     --bg: #0b1220;
     --card: #111b2e;
+    --card-rgb: 17, 27, 46;
     --text: #e5edf9;
     --muted: #94a3b8;
     --border: #24324a;
@@ -2195,6 +2561,21 @@ body {
   background: radial-gradient(circle at 0% 0%, var(--soft), transparent 45%), var(--bg);
   color: var(--text);
   min-height: 100vh;
+}
+html.has-custom-bg body { background: transparent; }
+html.has-custom-bg body::before {
+  content: ""; position: fixed; inset: 0; z-index: -2;
+  background: var(--bg-layer); background-size: var(--bg-size);
+  background-position: center; background-repeat: no-repeat; pointer-events: none;
+}
+html.has-custom-bg body::after {
+  content: ""; position: fixed; inset: 0; z-index: -1;
+  background: var(--bg-overlay); pointer-events: none;
+}
+html.has-custom-bg .card {
+  background: rgba(var(--card-rgb), var(--card-alpha));
+  backdrop-filter: blur(var(--card-blur));
+  -webkit-backdrop-filter: blur(var(--card-blur));
 }
 .wrap { max-width: 1080px; margin: 0 auto; padding: 28px 20px 48px; }
 .hero { display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; margin-bottom: 22px; }
@@ -2242,7 +2623,19 @@ h1 { font-size: 22px; margin: 0; letter-spacing: .3px; }
 .key-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
 .key-edit-form { display: flex; flex-direction: column; gap: 8px; }
 .key-edit-form label.small { margin-top: 0; }
-.key-edit-form input[type="text"], .key-edit-form select { margin-top: 0; padding: 7px 10px; }
+.key-edit-form input[type="text"], .key-edit-form input[type="number"], .key-edit-form select { margin-top: 0; padding: 7px 10px; }
+.key-form-row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+.key-form-row > * { flex: 1; min-width: 110px; }
+.modal-mask { position: fixed; inset: 0; background: rgba(15, 23, 42, .52); display: flex; align-items: center; justify-content: center; padding: 16px; z-index: 95; }
+.modal-box { width: min(580px, 100%); max-height: 90vh; overflow-y: auto; background: var(--card); color: var(--text); border: 1px solid var(--border); border-radius: 16px; padding: 18px 20px; box-shadow: 0 20px 44px rgba(0, 0, 0, .28); }
+.modal-hd { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding-bottom: 10px; border-bottom: 1px solid var(--border); margin-bottom: 12px; }
+.modal-ft { display: flex; flex-wrap: wrap; gap: 8px; justify-content: flex-end; padding-top: 12px; border-top: 1px solid var(--border); margin-top: 12px; }
+.chk-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 8px; margin-bottom: 10px; }
+.chk-item { display: flex; align-items: center; gap: 7px; font-size: 12.5px; padding: 7px 10px; border: 1px solid var(--border); border-radius: 9px; background: var(--soft); cursor: pointer; user-select: none; }
+.chk-item input { width: auto; margin: 0; padding: 0; }
+.copy-preview { width: 100%; font-family: ui-monospace, Consolas, monospace; font-size: 12px; line-height: 1.5; padding: 10px 12px; border: 1px solid var(--border); border-radius: 10px; background: var(--soft); color: var(--text); resize: vertical; }
+.tag.info { background: rgba(37, 99, 235, .14); color: var(--primary); }
+.tag.err { background: rgba(220, 38, 38, .14); color: var(--err); }
 .key-models-box {
   padding: 8px 10px; border: 1px dashed var(--border); border-radius: 9px;
   background: var(--soft); display: flex; flex-direction: column; gap: 6px;
@@ -2324,9 +2717,11 @@ textarea { resize: vertical; font-family: ui-monospace, Consolas, monospace; }
 }
 .err-mini-btn:hover { background: #fee2e2; }
 @media (prefers-color-scheme: dark) {
-  .err-mini-btn { background: rgba(15, 23, 42, .6); color: #fecaca; border-color: rgba(248, 113, 113, .4); }
-  .err-mini-btn:hover { background: rgba(153, 27, 27, .45); }
+  :root:not([data-theme="light"]) .err-mini-btn { background: rgba(15, 23, 42, .6); color: #fecaca; border-color: rgba(248, 113, 113, .4); }
+  :root:not([data-theme="light"]) .err-mini-btn:hover { background: rgba(153, 27, 27, .45); }
 }
+:root[data-theme="dark"] .err-mini-btn { background: rgba(15, 23, 42, .6); color: #fecaca; border-color: rgba(248, 113, 113, .4); }
+:root[data-theme="dark"] .err-mini-btn:hover { background: rgba(153, 27, 27, .45); }
 .update-banner {
   margin-bottom: 18px; padding: 14px 16px; border-radius: var(--radius);
   border: 1px solid rgba(37, 99, 235, .28); background: rgba(37, 99, 235, .08);
@@ -2339,6 +2734,48 @@ textarea { resize: vertical; font-family: ui-monospace, Consolas, monospace; }
 .update-bar > span { display: block; height: 100%; background: var(--primary); transition: width .2s ease; }
 footer { text-align: center; color: var(--muted); font-size: 12px; margin-top: 26px; }
 </style>
+<script>
+window.__INITIAL_APPEARANCE__ = /*__INITIAL_APPEARANCE__*/{};
+(function () {
+  try {
+    var cfg = window.__INITIAL_APPEARANCE__ || {};
+    var root = document.documentElement;
+    var mode = cfg.mode === "dark" || cfg.mode === "light" ? cfg.mode : "";
+    if (mode) { root.setAttribute("data-theme", mode); }
+    var isDark = mode ? mode === "dark" : (window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches);
+    if (cfg.brandColor && /^#[0-9a-fA-F]{3,6}$/.test(cfg.brandColor)) {
+      root.style.setProperty("--primary", cfg.brandColor);
+    }
+    var hasCustom = cfg.bgMode && cfg.bgMode !== "default";
+    if (hasCustom) {
+      var bgLayer = "none";
+      if (cfg.bgMode === "solid") {
+        bgLayer = cfg.bgColor || (isDark ? "#0b1220" : "#f2f5fb");
+      } else if (cfg.bgMode === "gradient") {
+        var c1 = cfg.bgColor || (isDark ? "#0b1220" : "#f2f5fb");
+        var c2 = cfg.bgGradientEnd || (isDark ? "#1e1b4b" : "#dbeafe");
+        var ang = Number(cfg.bgGradientAngle != null ? cfg.bgGradientAngle : 135);
+        bgLayer = "linear-gradient(" + ang + "deg, " + c1 + " 0%, " + c2 + " 100%)";
+      } else if (cfg.bgMode === "image" && cfg.bgImage) {
+        var safeUrl = String(cfg.bgImage).replace(/"/g, "%22").replace(/\\)/g, "%29");
+        bgLayer = 'url("' + safeUrl + '")';
+      }
+      if (bgLayer !== "none") {
+        root.classList.add("has-custom-bg");
+        root.style.setProperty("--bg-layer", bgLayer);
+        root.style.setProperty("--bg-size", cfg.bgMode === "image" ? "cover" : "auto");
+        var ov = cfg.bgMode === "image" ? Math.max(0, Math.min(0.85, Number(cfg.bgOverlay || 0))) : 0;
+        root.style.setProperty("--bg-overlay", "rgba(" + (isDark ? "7,11,20" : "255,255,255") + ", " + ov + ")");
+        root.style.setProperty("--card-alpha", String(Math.max(0.4, Math.min(1, Number(cfg.cardOpacity || 0.88)))));
+        root.style.setProperty("--card-blur", Math.max(0, Math.min(24, Number(cfg.cardBlur || 0))) + "px");
+      }
+    }
+    if (cfg.textColor && /^#[0-9a-fA-F]{3,6}$/.test(cfg.textColor)) {
+      root.style.setProperty("--text", cfg.textColor);
+    }
+  } catch (_) {}
+})();
+</script>
 </head>
 <body>
 <div class="wrap">
@@ -2350,6 +2787,7 @@ footer { text-align: center; color: var(--muted); font-size: 12px; margin-top: 2
     <div class="hero-actions">
       <span id="app-ver-pill" class="pill">v__APP_VERSION__</span>
       <span id="svc-pill" class="pill">正在读取状态...</span>
+      <button class="btn ghost" id="btn-hub-theme" type="button" onclick="toggleHubTheme()" title="切换暗夜 / 白天模式（与控制台同步）">🌙 暗夜</button>
       <button class="btn ghost" id="btn-check-update" onclick="checkUpdate(true)">检查更新</button>
       <button class="btn ghost" onclick="refreshState()">刷新状态</button>
     </div>
@@ -2376,7 +2814,7 @@ footer { text-align: center; color: var(--muted); font-size: 12px; margin-top: 2
           <option value="follow">跟随桌面网络代理（仅传递给支持的封装层）</option>
         </select>
         <div class="hint">注意：内置 cloudflared 原生不读取 HTTP_PROXY 环境变量，需依赖本机直连或 Clash TUN 路由。若卡在 Requesting new quick Tunnel，请开启 TUN 模式，并检查 Clash 分流规则<b>不要</b>包含 <code>PROCESS-NAME,cloudflared.exe,DIRECT</code>。</div>
-        <div class="hint" style="margin-top:6px">提示：临时隧道重启或换新后会更换域名（频繁建连触发 429/1015 会跳过自动重试）。如需 0 元固定入口（重启不改客户端 URL），请打开统一 Web 控制台查看 <code>/__gateway/guide/cf-worker</code>，或阅读 <a href="https://github.com/su-moyun/egg-relay-desktop/blob/main/docs/CF_WORKER_FIXED_URL_GUIDE.md" target="_blank" rel="noopener noreferrer" style="color:var(--primary);text-decoration:none;font-weight:600">docs/CF_WORKER_FIXED_URL_GUIDE.md ↗</a>。</div>
+        <div class="hint" style="margin-top:6px">提示：临时隧道重启或换新后会更换域名（频繁建连触发 429/1015 会跳过自动重试）。如需绑定自有固定域名或 Cloudflare Zero Trust Tunnel Token，可打开 Web 控制台「入口与朋友地址 → 自有固定域名连接口」；如需 0 元固定入口（重启不改客户端 URL），请打开统一 Web 控制台查看 <code>/__gateway/guide/cf-worker</code>，或阅读 <a href="https://github.com/su-moyun/egg-relay-desktop/blob/main/docs/CF_WORKER_FIXED_URL_GUIDE.md" target="_blank" rel="noopener noreferrer" style="color:var(--primary);text-decoration:none;font-weight:600">docs/CF_WORKER_FIXED_URL_GUIDE.md ↗</a>。</div>
       </div>
       <div class="row-actions">
         <button class="btn primary" onclick="openAdmin()">打开统一 Web 控制台</button>
@@ -2434,6 +2872,44 @@ footer { text-align: center; color: var(--muted); font-size: 12px; margin-top: 2
         <input id="key-name" placeholder="备注名称，例如：小明">
         <button class="btn primary" onclick="createKey()">创建密钥</button>
       </div>
+      <div class="inline-form" style="margin-top:8px">
+        <input id="key-purpose" placeholder="用途说明（可选），例如：朋友A酒馆 / Cherry Studio">
+      </div>
+      <details class="manual" id="create-key-advanced" style="margin-top:10px;padding-top:10px">
+        <summary>新建选项：有效期 / 并发限流 / 搜索权限（可选）</summary>
+        <div class="key-edit-form" style="margin-top:8px">
+          <div class="key-form-row">
+            <select id="create-key-ttl" onchange="onCreateKeyTtlChange()">
+              <option value="">有效期：永久有效</option>
+              <option value="3600">有效期：1 小时</option>
+              <option value="21600">有效期：6 小时</option>
+              <option value="86400">有效期：1 天</option>
+              <option value="259200">有效期：3 天</option>
+              <option value="604800">有效期：7 天</option>
+              <option value="2592000">有效期：30 天</option>
+              <option value="custom">有效期：自定义…</option>
+            </select>
+            <select id="create-key-expire-action">
+              <option value="delete">到期：直接删除</option>
+              <option value="rotate_key">到期：自动换新密钥</option>
+            </select>
+          </div>
+          <div id="create-key-ttl-custom" class="key-form-row hidden">
+            <input id="create-key-ttl-num" type="number" min="1" value="1" placeholder="时长">
+            <select id="create-key-ttl-unit">
+              <option value="60">分钟</option>
+              <option value="3600">小时</option>
+              <option value="86400" selected>天</option>
+            </select>
+          </div>
+          <div class="key-form-row">
+            <input id="create-key-max-conc" type="number" min="-1" placeholder="并发上限（空=全局，-1=不限）">
+            <input id="create-key-rate-cnt" type="number" min="-1" placeholder="时间窗次数（空=全局，-1=不限）">
+            <input id="create-key-rate-win" type="number" min="1" placeholder="窗口秒数(60)">
+          </div>
+          <label class="chk-row"><input id="create-key-search" type="checkbox" checked><span>允许联网搜索</span></label>
+        </div>
+      </details>
     </section>
 
     <section class="card span2">
@@ -2447,10 +2923,108 @@ footer { text-align: center; color: var(--muted); font-size: 12px; margin-top: 2
   </main>
   <footer>Egg Relay 桌面快捷助手 · 所有设置仅保存在本机</footer>
 </div>
+<div id="hub-copy-modal" class="modal-mask hidden" role="dialog" aria-modal="true">
+  <div class="modal-box">
+    <div class="modal-hd">
+      <strong>复制密钥与用法说明</strong>
+      <button type="button" class="btn sm ghost" onclick="closeHubCopyModal()">关闭</button>
+    </div>
+    <div class="chk-grid">
+      <label class="chk-item"><input type="checkbox" id="hchk-copy-key" checked onchange="onHubCopyOptionChange()"><span>API 密钥 (sk-...)</span></label>
+      <label class="chk-item"><input type="checkbox" id="hchk-copy-url" checked onchange="onHubCopyOptionChange()"><span>API 入口地址 (URL)</span></label>
+      <label class="chk-item"><input type="checkbox" id="hchk-copy-quota" checked onchange="onHubCopyOptionChange()"><span>配额与模型限制</span></label>
+      <label class="chk-item"><input type="checkbox" id="hchk-copy-meta" checked onchange="onHubCopyOptionChange()"><span>有效期与搜索权限</span></label>
+      <label class="chk-item"><input type="checkbox" id="hchk-copy-my" checked onchange="onHubCopyOptionChange()"><span>自助查额度 (/my) 与用法</span></label>
+    </div>
+    <div id="hub-copy-url-row" class="form-row">
+      <label for="hub-copy-url-select">要附带的 API 地址：</label>
+      <select id="hub-copy-url-select" onchange="onHubCopyOptionChange()"></select>
+    </div>
+    <div class="form-row">
+      <label for="hub-copy-preview">预览（可直接编辑）：</label>
+      <textarea id="hub-copy-preview" class="copy-preview" rows="8"></textarea>
+    </div>
+    <div class="modal-ft">
+      <button type="button" class="btn" onclick="copyHubOnlyKey()">仅复制密钥</button>
+      <button type="button" class="btn ghost" onclick="closeHubCopyModal()">取消</button>
+      <button type="button" class="btn primary" onclick="confirmHubCopyModal()">复制所选内容</button>
+    </div>
+  </div>
+</div>
 <div id="toast" class="toast"></div>
 <script>
 const HUB_TOKEN = "__HUB_TOKEN__";
-const pageState = { data: null, login: null, loginTimer: null, loginWasRunning: false, lastSuccessShown: false, editingKeyId: null, confirmDeleteKeyId: null, updateTimer: null, forceShowUpdate: false, knownModels: null };
+const pageState = { data: null, login: null, loginTimer: null, loginWasRunning: false, lastSuccessShown: false, editingKeyId: null, confirmDeleteKeyId: null, updateTimer: null, forceShowUpdate: false, knownModels: null, copyModalCtx: null, appearance: window.__INITIAL_APPEARANCE__ || {}, lastAppearanceSig: "" };
+
+function hubEffectiveDark(cfg) {
+  const c = cfg || {};
+  if (c.mode === "dark") { return true; }
+  if (c.mode === "light") { return false; }
+  return Boolean(window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches);
+}
+function applyHubAppearance(cfg) {
+  const next = cfg && typeof cfg === "object" ? cfg : {};
+  pageState.appearance = next;
+  const sig = JSON.stringify(next);
+  const root = document.documentElement;
+  const isDark = hubEffectiveDark(next);
+  if (sig !== pageState.lastAppearanceSig) {
+    pageState.lastAppearanceSig = sig;
+    if (next.mode === "dark" || next.mode === "light") {
+      root.setAttribute("data-theme", next.mode);
+    } else {
+      root.removeAttribute("data-theme");
+    }
+    if (next.brandColor && /^#[0-9a-fA-F]{3,6}$/.test(next.brandColor)) {
+      root.style.setProperty("--primary", next.brandColor);
+    } else {
+      root.style.removeProperty("--primary");
+    }
+    let bgLayer = "none";
+    if (next.bgMode === "solid") {
+      bgLayer = next.bgColor || (isDark ? "#0b1220" : "#f2f5fb");
+    } else if (next.bgMode === "gradient") {
+      const c1 = next.bgColor || (isDark ? "#0b1220" : "#f2f5fb");
+      const c2 = next.bgGradientEnd || (isDark ? "#1e1b4b" : "#dbeafe");
+      const ang = Number(next.bgGradientAngle != null ? next.bgGradientAngle : 135);
+      bgLayer = "linear-gradient(" + ang + "deg, " + c1 + " 0%, " + c2 + " 100%)";
+    } else if (next.bgMode === "image" && next.bgImage) {
+      const safeUrl = String(next.bgImage).replace(/"/g, "%22").replace(/\\)/g, "%29");
+      bgLayer = 'url("' + safeUrl + '")';
+    }
+    const hasCustom = Boolean(next.bgMode && next.bgMode !== "default" && bgLayer !== "none");
+    root.classList.toggle("has-custom-bg", hasCustom);
+    root.style.setProperty("--bg-layer", bgLayer);
+    root.style.setProperty("--bg-size", hasCustom && next.bgMode === "image" ? "cover" : "auto");
+    const ov = hasCustom && next.bgMode === "image" ? Math.max(0, Math.min(0.85, Number(next.bgOverlay || 0))) : 0;
+    root.style.setProperty("--bg-overlay", "rgba(" + (isDark ? "7,11,20" : "255,255,255") + ", " + ov + ")");
+    root.style.setProperty("--card-alpha", hasCustom ? String(Math.max(0.4, Math.min(1, Number(next.cardOpacity || 0.88)))) : "1");
+    root.style.setProperty("--card-blur", hasCustom ? Math.max(0, Math.min(24, Number(next.cardBlur || 0))) + "px" : "0px");
+    if (next.textColor && /^#[0-9a-fA-F]{3,6}$/.test(next.textColor)) {
+      root.style.setProperty("--text", next.textColor);
+    } else {
+      root.style.removeProperty("--text");
+    }
+  }
+  const btn = $("btn-hub-theme");
+  if (btn) {
+    btn.textContent = isDark ? "☀️ 白天" : "🌙 暗夜";
+  }
+}
+async function toggleHubTheme() {
+  const cur = pageState.appearance || {};
+  const nextMode = hubEffectiveDark(cur) ? "light" : "dark";
+  const next = Object.assign({}, cur, { mode: nextMode });
+  applyHubAppearance(next);
+  try {
+    const res = await api("/api/desktop/appearance", { mode: nextMode, source: "hub" });
+    if (res && res.appearance) {
+      applyHubAppearance(res.appearance);
+    }
+  } catch (err) {
+    showErrorToast(err, "desktop");
+  }
+}
 
 function $(id) { return document.getElementById(id); }
 function esc(value) {
@@ -2483,6 +3057,9 @@ function resolveErrorLogPath(message, explicitPath, category) {
   const paths = (pageState.data && pageState.data.paths) || {};
   const text = String(message || "").toLowerCase();
   const cat = String(category || "").toLowerCase();
+  if (/named-gw|cf_tunnel|fixed-domain|固定域名/.test(text)) {
+    return paths.named_gw_log || paths.logs_dir || "";
+  }
   if (cat === "tunnel" || /quick-url|quick_tunnel|quick-gw|cloudflared|trycloudflare|隧道/.test(text)) {
     return paths.quick_gw_log || paths.logs_dir || "";
   }
@@ -2717,6 +3294,7 @@ function renderState(data) {
   const appInfo = data.app || {};
   const verPill = $("app-ver-pill");
   if (verPill && appInfo.version) { verPill.textContent = "v" + String(appInfo.version); }
+  if (data.appearance) { applyHubAppearance(data.appearance); }
   if (data.update) { renderUpdateBanner(data.update); }
   const svc = data.services || {};
   const pill = $("svc-pill");
@@ -2734,6 +3312,21 @@ function renderState(data) {
   const tunnelStateLabel = qtUrl
     ? (qtRegistered ? "已注册连接" : "未连接/未注册")
     : "未开启";
+  const fd = (svc && svc.fixed_domain) || {};
+  const fdHasUrl = Boolean(fd && fd.url);
+  const fdDisplayUrl = fdHasUrl ? (fd.api_url || fd.url) : "";
+  const fdCheck = (fd && fd.last_check) || {};
+  let fdStatusText = "";
+  if (fdHasUrl) {
+    if (fdCheck.ok === true) {
+      const fdLatency = Number(fdCheck.latency_ms || 0);
+      fdStatusText = " · 已连通" + (fdLatency > 0 ? " (" + fdLatency + "ms)" : "");
+    } else if (fdCheck.ok === false) {
+      fdStatusText = " · 未连通";
+    } else {
+      fdStatusText = " · 待检测";
+    }
+  }
   $("status-body").innerHTML =
     '<div class="kv-row"><span>上游 AI 服务</span><b>' + (svc.ai_healthy ? "正常" : "未连接") +
       (svc.ai_port ? " · 端口 " + esc(svc.ai_port) : "") + '</b></div>' +
@@ -2741,6 +3334,8 @@ function renderState(data) {
       (svc.gateway_port ? " · 端口 " + esc(svc.gateway_port) : "") + '</b></div>' +
     '<div class="kv-row"><span>本机 API 地址</span><b class="mono">' +
       esc(data.local_api_url || "尚未就绪") + '</b></div>' +
+    (fdHasUrl ? '<div class="kv-row"><span>固定域名入口</span><b class="mono">' +
+      esc(fdDisplayUrl) + '<span class="small">' + esc(fdStatusText) + '</span></b></div>' : "") +
     '<div class="kv-row"><span>临时公网隧道</span><b>' +
       (qtUrl ? esc(qtUrl) : "未开启") + '</b></div>' +
     '<div class="kv-row"><span>隧道连接状态</span><b>' + esc(tunnelStateLabel) +
@@ -3034,6 +3629,72 @@ function onEditKeyModelModeChange(id) {
     ensureKnownModelsLoaded(kid, false, Array.isArray(target.allowed_models) ? target.allowed_models : []);
   }
 }
+function fmtKeyTime(ts) {
+  if (!ts) { return ""; }
+  try { return new Date(Number(ts) * 1000).toLocaleString(); } catch (e) { return String(ts); }
+}
+function fmtDurationSeconds(sec) {
+  const s = Number(sec || 0);
+  if (!s || s <= 0) { return ""; }
+  if (s % 86400 === 0) { return (s / 86400) + "天"; }
+  if (s % 3600 === 0) { return (s / 3600) + "小时"; }
+  if (s % 60 === 0) { return (s / 60) + "分钟"; }
+  return s + "秒";
+}
+function fmtHubIntervalSeconds(sec) {
+  const s = Math.max(60, Number(sec || 86400));
+  if (s % 86400 === 0) { return (s / 86400) + " 天"; }
+  if (s % 3600 === 0) { return (s / 3600) + " 小时"; }
+  return Math.max(1, Math.round(s / 60)) + " 分钟";
+}
+function fmtHubRefreshRuleText(rf) {
+  if (!rf) { return "每天 16:00 自动重置"; }
+  const em = rf.effective_mode || rf.mode || "daily";
+  if (em === "never") { return "不自动刷新（累计制）"; }
+  if (em === "interval") { return "每 " + fmtHubIntervalSeconds(rf.effective_interval_seconds || rf.interval_seconds || 86400) + " 自动重置"; }
+  return "每天 " + (rf.effective_daily_time || rf.daily_time || "16:00") + " 自动重置";
+}
+function fmtRemainUntil(expTs) {
+  const exp = Number(expTs || 0);
+  if (!exp) { return "永久有效"; }
+  const left = exp - Math.floor(Date.now() / 1000);
+  if (left <= 0) { return "即将到期处理"; }
+  const d = Math.floor(left / 86400);
+  const h = Math.floor((left % 86400) / 3600);
+  const m = Math.floor((left % 3600) / 60);
+  if (d >= 1) { return "剩余 " + d + "天" + h + "小时"; }
+  if (h >= 1) { return "剩余 " + h + "小时" + m + "分"; }
+  return "剩余 " + Math.max(1, m) + "分钟";
+}
+function expireActionLabel(act) {
+  if (act === "rotate_key") { return "到期自动换新密钥"; }
+  if (act === "renew_quota") { return "到期自动刷新周期配额"; }
+  return "到期直接删除";
+}
+function expireActionShortBadge(act) {
+  if (act === "rotate_key") { return "自动换新"; }
+  if (act === "renew_quota") { return "刷新配额"; }
+  return "到期删除";
+}
+function onCreateKeyTtlChange() {
+  const sel = $("create-key-ttl");
+  const custom = $("create-key-ttl-custom");
+  if (custom) { custom.classList.toggle("hidden", !sel || sel.value !== "custom"); }
+}
+function onEditKeyTtlChange(id) {
+  const kid = Number(id);
+  const sel = $("edit-key-ttl-" + kid);
+  const custom = $("edit-key-ttl-custom-" + kid);
+  if (custom) { custom.classList.toggle("hidden", !sel || sel.value !== "custom"); }
+}
+function parseHubOptLimit(rawVal) {
+  const raw = String(rawVal == null ? "" : rawVal).trim();
+  if (!raw) { return null; }
+  const n = Number(raw);
+  if (!Number.isInteger(n)) { return null; }
+  if (n === -1) { return -1; }
+  return n > 0 ? n : null;
+}
 function renderKeys(keys, force) {
   const list = Array.isArray(keys) ? keys : [];
   if (pageState.editingKeyId !== null && !list.some(function (k) { return Number(k.id) === pageState.editingKeyId; })) {
@@ -3050,15 +3711,59 @@ function renderKeys(keys, force) {
         const modelMode = key.model_mode === "whitelist" ? "whitelist" : "all";
         const allowedModels = Array.isArray(key.allowed_models) ? key.allowed_models : [];
         const kid = Number(key.id);
+        const eff = key.effective_limits || {};
         if (pageState.editingKeyId === kid) {
           const known = Array.isArray(pageState.knownModels) ? pageState.knownModels : [];
           const knownSet = {};
           known.forEach(function (m) { knownSet[m] = true; });
           const customModels = known.length ? allowedModels.filter(function (m) { return !knownSet[m]; }) : allowedModels;
+          const ttlKeepLabel = key.expires_at
+            ? ("保持当前到期：" + fmtKeyTime(key.expires_at) + "（周期 " + fmtDurationSeconds(key.ttl_seconds) + "）")
+            : "保持当前设置（当前永久有效）";
+          const expCurHint = key.expires_at
+            ? ("当前截止：" + fmtKeyTime(key.expires_at) + "（" + fmtRemainUntil(key.expires_at) + " · " + expireActionLabel(key.expire_action) + "）")
+            : "当前状态：永久有效";
+          const maxConcVal = key.max_concurrency != null ? String(key.max_concurrency) : "";
+          const rateCntVal = key.rate_limit_count != null ? String(key.rate_limit_count) : "";
+          const rateWinVal = key.rate_limit_window != null ? String(key.rate_limit_window) : "";
+          const expAct = key.expire_action || "delete";
           return '<div class="list-item key-item">' +
             '<div class="key-edit-form">' +
             '<label class="small" for="edit-key-name-' + kid + '">备注名称</label>' +
             '<input id="edit-key-name-' + kid + '" type="text" value="' + esc(key.name || "") + '" placeholder="备注名称" onkeydown="onEditKeyKeydown(event, ' + kid + ')">' +
+            '<label class="small" for="edit-key-purpose-' + kid + '">用途说明（可选）</label>' +
+            '<input id="edit-key-purpose-' + kid + '" type="text" value="' + esc(key.purpose || "") + '" placeholder="例如：朋友A酒馆 / Cherry Studio">' +
+            '<label class="small" for="edit-key-ttl-' + kid + '">有效期与到期处理</label>' +
+            '<div class="key-form-row">' +
+            '<select id="edit-key-ttl-' + kid + '" onchange="onEditKeyTtlChange(' + kid + ')">' +
+            '<option value="keep" selected>' + esc(ttlKeepLabel) + '</option>' +
+            '<option value="">永久有效</option>' +
+            '<option value="3600">1 小时</option>' +
+            '<option value="21600">6 小时</option>' +
+            '<option value="86400">1 天</option>' +
+            '<option value="259200">3 天</option>' +
+            '<option value="604800">7 天</option>' +
+            '<option value="2592000">30 天</option>' +
+            '<option value="custom">自定义时长…</option>' +
+            '</select>' +
+            '<select id="edit-key-expire-action-' + kid + '">' +
+            '<option value="delete"' + (expAct === "delete" ? " selected" : "") + '>到期：直接删除</option>' +
+            '<option value="rotate_key"' + (expAct === "rotate_key" ? " selected" : "") + '>到期：自动换新密钥</option>' +
+            (expAct === "renew_quota" ? '<option value="renew_quota" selected>兼容旧设置：到期顺延并重置配额（新配置请用配额刷新）</option>' : '') +
+            '</select>' +
+            '</div>' +
+            '<div id="edit-key-ttl-custom-' + kid + '" class="key-form-row hidden">' +
+            '<input id="edit-key-ttl-num-' + kid + '" type="number" min="1" value="7">' +
+            '<select id="edit-key-ttl-unit-' + kid + '"><option value="60">分钟</option><option value="3600">小时</option><option value="86400" selected>天</option></select>' +
+            '</div>' +
+            '<span class="small">' + esc(expCurHint) + '</span>' +
+            '<label class="chk-row"><input id="edit-key-reset-timer-' + kid + '" type="checkbox"><span>从现在起重新开始计时</span></label>' +
+            '<label class="small">单密钥并发与时间窗限流（留空=跟随全局默认，-1=明确不限）</label>' +
+            '<div class="key-form-row">' +
+            '<input id="edit-key-max-conc-' + kid + '" type="number" min="-1" value="' + esc(maxConcVal) + '" placeholder="并发上限">' +
+            '<input id="edit-key-rate-cnt-' + kid + '" type="number" min="-1" value="' + esc(rateCntVal) + '" placeholder="窗限次数">' +
+            '<input id="edit-key-rate-win-' + kid + '" type="number" min="1" value="' + esc(rateWinVal) + '" placeholder="秒(60)">' +
+            '</div>' +
             '<label class="chk-row"><input id="edit-key-search-' + kid + '" type="checkbox"' + (allowSearch ? " checked" : "") + '><span>允许联网搜索</span></label>' +
             '<label class="small" for="edit-key-model-mode-' + kid + '">可用模型范围（与配额 0 解耦）</label>' +
             '<select id="edit-key-model-mode-' + kid + '" onchange="onEditKeyModelModeChange(' + kid + ')">' +
@@ -3075,7 +3780,8 @@ function renderKeys(keys, force) {
             '</div>' +
             '<div class="key-actions">' +
             '<button class="btn sm primary" onclick="saveEditKey(' + kid + ')">保存</button>' +
-            '<button class="btn sm ghost" onclick="cancelEditKey()">取消</button>' +
+            '<button class="btn sm" onclick="cancelEditKey()">取消</button>' +
+            '<button class="btn sm danger" onclick="rotateKey(' + kid + ')">立即换新密钥</button>' +
             '</div></div></div>';
         }
         const actionsHtml = pageState.confirmDeleteKeyId === kid
@@ -3089,15 +3795,34 @@ function renderKeys(keys, force) {
         const modelTag = modelMode === "whitelist"
           ? '<span class="tag warn">仅限 ' + esc(allowedModels.length) + ' 个模型</span>'
           : '<span class="tag">全模型</span>';
+        const expTag = key.expires_at
+          ? '<span class="tag info">' + esc(fmtRemainUntil(key.expires_at)) + '</span><span class="tag">' + esc(expireActionShortBadge(key.expire_action)) + '</span>'
+          : '<span class="tag">永久有效</span>';
+        const concVal = Number(eff.max_concurrency || 0);
+        const concTag = concVal > 0
+          ? '<span class="tag info">并发 ' + esc(key.inflight || 0) + '/' + esc(concVal) + '</span>'
+          : '<span class="tag">并发不限</span>';
+        const rateCnt = Number(eff.rate_limit_count || 0);
+        const rateWin = Number(eff.rate_limit_window || 60);
+        const winTag = rateCnt > 0
+          ? '<span class="tag warn">' + esc(rateWin) + 's内限' + esc(rateCnt) + '次</span>'
+          : '';
+        const expLine = key.expires_at
+          ? '<span class="sub-line">有效期：周期 ' + esc(fmtDurationSeconds(key.ttl_seconds) || "-") + ' · 至 ' + esc(fmtKeyTime(key.expires_at)) + '</span>'
+          : '';
         const whitelistHint = modelMode === "whitelist"
           ? '<span class="sub-line">允许模型：' + esc(allowedModels.length ? allowedModels.join(", ") : "未勾选（仅查询额度）") + '</span>'
           : '';
+        const purposeTag = key.purpose
+          ? '<span class="tag info" title="用途说明">' + esc(key.purpose) + '</span>'
+          : '';
         return '<div class="list-item key-item">' +
           '<div><div class="key-meta"><b>' + esc(key.name || "API Key") + '</b>' +
+          purposeTag +
           '<span class="tag ' + (disabled ? "warn" : "ok") + '">' + (disabled ? "已停用" : "已启用") + '</span>' +
           '<span class="tag ' + (allowSearch ? "" : "warn") + '">' + (allowSearch ? "可联网" : "禁联网") + '</span>' +
-          modelTag + '</div>' +
-          '<span class="sub-line key-value">' + esc(formatApiKey(key.key)) + '</span>' + whitelistHint + '</div>' +
+          modelTag + expTag + concTag + winTag + '</div>' +
+          '<span class="sub-line key-value">' + esc(formatApiKey(key.key)) + '</span>' + expLine + whitelistHint + '</div>' +
           '<div class="key-actions">' + actionsHtml + '</div></div>';
       }).join("")
     : '<div class="empty">还没有分发密钥，输入名称后点击“创建密钥”。</div>';
@@ -3111,11 +3836,44 @@ function refreshEditKnownModels(id) {
 }
 async function createKey() {
   const input = $("key-name");
+  const purposeInput = $("key-purpose");
   const name = input.value.trim();
   if (!name) { toast("请填写密钥名称", "err", { category: "gateway" }); return; }
+  const payload = { name: name };
+  const purpose = purposeInput ? purposeInput.value.trim() : "";
+  if (purpose) { payload.purpose = purpose; }
+  const ttlSel = $("create-key-ttl");
+  if (ttlSel && ttlSel.value) {
+    let sec = 0;
+    if (ttlSel.value === "custom") {
+      const n = Number(($("create-key-ttl-num") || {}).value || 0);
+      const u = Number(($("create-key-ttl-unit") || {}).value || 86400);
+      sec = Math.round(n * u);
+    } else {
+      sec = Number(ttlSel.value);
+    }
+    if (!Number.isFinite(sec) || sec <= 0) { toast("请填写有效的有效期时长", "err", { category: "gateway" }); return; }
+    payload.ttl_seconds = sec;
+    const actEl = $("create-key-expire-action");
+    if (actEl && actEl.value) { payload.expire_action = actEl.value; }
+  }
+  const mc = parseHubOptLimit(($("create-key-max-conc") || {}).value);
+  const rc = parseHubOptLimit(($("create-key-rate-cnt") || {}).value);
+  const rwRaw = Number(($("create-key-rate-win") || {}).value || 0);
+  if (mc !== null) { payload.max_concurrency = mc; }
+  if (rc !== null) { payload.rate_limit_count = rc; }
+  if (rwRaw > 0 && Number.isInteger(rwRaw)) { payload.rate_limit_window = rwRaw; }
+  const searchChk = $("create-key-search");
+  if (searchChk && searchChk.checked === false) { payload.allow_web_search = false; }
   try {
-    const result = await api("/api/desktop/keys/create", { name: name });
+    const result = await api("/api/desktop/keys/create", payload);
     input.value = "";
+    if (purposeInput) { purposeInput.value = ""; }
+    if (ttlSel) { ttlSel.value = ""; onCreateKeyTtlChange(); }
+    if ($("create-key-max-conc")) { $("create-key-max-conc").value = ""; }
+    if ($("create-key-rate-cnt")) { $("create-key-rate-cnt").value = ""; }
+    if ($("create-key-rate-win")) { $("create-key-rate-win").value = ""; }
+    if (searchChk) { searchChk.checked = true; }
     toast(result.message || "密钥已创建", "ok");
     await refreshState();
   } catch (err) {
@@ -3152,13 +3910,39 @@ function onEditKeyKeydown(event, id) {
 async function saveEditKey(id) {
   const kid = Number(id);
   const nameInput = $("edit-key-name-" + kid);
+  const purposeInput = $("edit-key-purpose-" + kid);
   const searchInput = $("edit-key-search-" + kid);
   const modeSel = $("edit-key-model-mode-" + kid);
   const customInput = $("edit-key-custom-models-" + kid);
   const name = nameInput ? nameInput.value.trim() : "";
   if (!name) { toast("请填写密钥名称", "err", { category: "gateway" }); return; }
   const payload = { id: kid, name: name };
+  if (purposeInput) { payload.purpose = purposeInput.value.trim(); }
   if (searchInput) { payload.allow_web_search = Boolean(searchInput.checked); }
+  const ttlSel = $("edit-key-ttl-" + kid);
+  if (ttlSel) {
+    if (ttlSel.value === "") {
+      payload.ttl_seconds = null;
+    } else if (ttlSel.value === "custom") {
+      const n = Number(($("edit-key-ttl-num-" + kid) || {}).value || 0);
+      const u = Number(($("edit-key-ttl-unit-" + kid) || {}).value || 86400);
+      const sec = Math.round(n * u);
+      if (!Number.isFinite(sec) || sec <= 0) { toast("请填写有效的有效期时长", "err", { category: "gateway" }); return; }
+      payload.ttl_seconds = sec;
+    } else if (ttlSel.value !== "keep") {
+      payload.ttl_seconds = Number(ttlSel.value);
+    }
+  }
+  const expActEl = $("edit-key-expire-action-" + kid);
+  if (expActEl && expActEl.value) { payload.expire_action = expActEl.value; }
+  const resetTimerEl = $("edit-key-reset-timer-" + kid);
+  if (resetTimerEl && resetTimerEl.checked) { payload.reset_timer = true; }
+  if ($("edit-key-max-conc-" + kid)) { payload.max_concurrency = parseHubOptLimit($("edit-key-max-conc-" + kid).value); }
+  if ($("edit-key-rate-cnt-" + kid)) { payload.rate_limit_count = parseHubOptLimit($("edit-key-rate-cnt-" + kid).value); }
+  if ($("edit-key-rate-win-" + kid)) {
+    const rw = Number($("edit-key-rate-win-" + kid).value || 0);
+    payload.rate_limit_window = (rw > 0 && Number.isInteger(rw)) ? rw : null;
+  }
   if (modeSel) {
     payload.model_mode = modeSel.value === "whitelist" ? "whitelist" : "all";
     const checked = Array.from(document.querySelectorAll('input[name="edit-key-model-' + kid + '"]:checked')).map(function (el) { return el.value; });
@@ -3169,6 +3953,17 @@ async function saveEditKey(id) {
     const result = await api("/api/desktop/keys/update", payload);
     pageState.editingKeyId = null;
     toast(result.message || "密钥已更新", "ok");
+    await refreshState();
+  } catch (err) {
+    showErrorToast(err, "gateway");
+  }
+}
+async function rotateKey(id) {
+  const kid = Number(id);
+  try {
+    const result = await api("/api/desktop/keys/rotate", { id: kid });
+    pageState.editingKeyId = null;
+    toast(result.message || "已更换为新密钥", "ok");
     await refreshState();
   } catch (err) {
     showErrorToast(err, "gateway");
@@ -3205,10 +4000,126 @@ async function toggleKey(id) {
     showErrorToast(err, "gateway");
   }
 }
-function copyKey(index) {
+function buildHubCopyText() {
+  const ctx = pageState.copyModalCtx;
+  if (!ctx || !ctx.token) { return ""; }
+  const token = ctx.token;
+  const quotaSummary = ctx.quotaSummary;
+  const fullKey = formatApiKey(token.key);
+  const includeKey = Boolean(($("hchk-copy-key") || {}).checked);
+  const includeUrl = Boolean(($("hchk-copy-url") || {}).checked);
+  const includeQuota = Boolean(($("hchk-copy-quota") || {}).checked);
+  const includeMeta = Boolean(($("hchk-copy-meta") || {}).checked);
+  const includeMy = Boolean(($("hchk-copy-my") || {}).checked);
+  const sel = $("hub-copy-url-select");
+  const selectedApiUrl = String((sel && sel.value) || (pageState.data && pageState.data.local_api_url) || "").trim();
+  const baseRoot = selectedApiUrl.replace(/\\/v1\\/?$/, "");
+  const lines = [];
+  if (includeUrl && selectedApiUrl) {
+    lines.push("API 地址 (Base URL): " + selectedApiUrl);
+  }
+  if (includeKey) {
+    lines.push("API 密钥 (" + (token.name || "friend") + "): " + fullKey);
+  }
+  if ((includeKey || includeMeta) && token.purpose) {
+    lines.push("用途说明: " + token.purpose);
+  }
+  if (includeMeta) {
+    const searchStr = token.allow_web_search !== false ? "允许联网搜索" : "禁止联网搜索";
+    const expStr = token.expires_at
+      ? (fmtKeyTime(token.expires_at) + "（周期 " + (fmtDurationSeconds(token.ttl_seconds) || "-") + "，" + expireActionLabel(token.expire_action) + "）")
+      : "永久有效";
+    const eff = token.effective_limits || {};
+    const concPart = Number(eff.max_concurrency || 0) > 0 ? (" · 最大并发: " + eff.max_concurrency) : "";
+    const winPart = Number(eff.rate_limit_count || 0) > 0 ? (" · 频率限制: " + (eff.rate_limit_window || 60) + "秒内" + eff.rate_limit_count + "次") : "";
+    const modelPart = token.model_mode === "whitelist"
+      ? (" · 可用模型: 仅限 " + (Array.isArray(token.allowed_models) ? token.allowed_models.length : 0) + " 个")
+      : " · 可用模型: 全放开";
+    lines.push("权限与有效期: " + searchStr + modelPart + " · 有效期: " + expStr + concPart + winPart);
+  }
+  if (includeQuota && quotaSummary && quotaSummary.default != null) {
+    const defVal = quotaSummary.default;
+    const defText = defVal === -1 ? "不限" : (String(defVal || 0) + " 次/模型");
+    const rows = Array.isArray(quotaSummary.rows) ? quotaSummary.rows : [];
+    const customRows = rows.filter(function (r) { return r.personal || (r.used || 0) > 0 || (r.quota !== defVal); });
+    if (customRows.length) {
+      const detail = customRows.slice(0, 12).map(function (r) {
+        const qT = r.quota === -1 ? "不限" : (r.quota + "次");
+        const uT = r.used ? ("（已用 " + r.used + "）") : "";
+        return r.model + ": " + qT + uT;
+      }).join("；");
+      const more = customRows.length > 12 ? (" 等 " + customRows.length + " 个模型") : "";
+      lines.push("模型配额: 默认 " + defText + "；特殊限制: " + detail + more);
+    } else if (rows.length) {
+      lines.push("模型配额: 全模型统一 " + defText + "（共 " + rows.length + " 个已知模型）");
+    } else {
+      lines.push("模型配额: 默认 " + defText);
+    }
+  } else if (includeQuota) {
+    const mDesc = token.model_mode === "whitelist"
+      ? ("仅限 " + (Array.isArray(token.allowed_models) ? token.allowed_models.join(", ") : "指定模型"))
+      : "全模型可用（配额详见 Web 控制台）";
+    lines.push("模型范围: " + mDesc);
+  }
+  if (includeQuota && quotaSummary && quotaSummary.refresh) {
+    lines.push("额度刷新: " + fmtHubRefreshRuleText(quotaSummary.refresh));
+  }
+  if (includeMy && baseRoot) {
+    lines.push("自助查额度与用法: 浏览器打开 " + baseRoot + "/my 输入上方 sk- 密钥可查剩余次数与冷却状态；或在客户端填 Base URL（" + selectedApiUrl + "）与密钥后，选「查询额度」发任意消息；「-缓存」后缀模型可免费取回上次回复");
+  }
+  return lines.join("\\n");
+}
+function onHubCopyOptionChange() {
+  const urlRow = $("hub-copy-url-row");
+  const chkUrl = $("hchk-copy-url");
+  if (urlRow && chkUrl) { urlRow.classList.toggle("hidden", !chkUrl.checked); }
+  const preview = $("hub-copy-preview");
+  if (preview) { preview.value = buildHubCopyText(); }
+}
+function closeHubCopyModal() {
+  const modal = $("hub-copy-modal");
+  if (modal) { modal.classList.add("hidden"); }
+  pageState.copyModalCtx = null;
+}
+function copyHubOnlyKey() {
+  const ctx = pageState.copyModalCtx;
+  if (!ctx || !ctx.token) { return; }
+  copyText(formatApiKey(ctx.token.key), "已复制 API 密钥");
+  closeHubCopyModal();
+}
+function confirmHubCopyModal() {
+  const preview = $("hub-copy-preview");
+  const txt = String((preview && preview.value) || "").trim();
+  if (!txt) { toast("请至少勾选一项要复制的内容", "err", { category: "gateway" }); return; }
+  copyText(txt, "已复制密钥与用法说明");
+  closeHubCopyModal();
+}
+async function copyKey(index) {
   const keys = (pageState.data && pageState.data.api_keys) || [];
-  if (!keys[index]) { return; }
-  copyText(formatApiKey(keys[index].key));
+  const token = keys[index];
+  if (!token) { return; }
+  const fullKey = formatApiKey(token.key);
+  let info = { urls: [], quota: null };
+  try {
+    info = await api("/api/desktop/keys/copy-info?key=" + encodeURIComponent(fullKey));
+  } catch (err) {
+    info = { urls: [], quota: null };
+  }
+  const urlList = Array.isArray(info.urls) && info.urls.length
+    ? info.urls
+    : ((pageState.data && pageState.data.local_api_url) ? [{ label: "本机地址: " + pageState.data.local_api_url, value: pageState.data.local_api_url }] : []);
+  const sel = $("hub-copy-url-select");
+  if (sel) {
+    sel.innerHTML = urlList.map(function (u) { return '<option value="' + esc(u.value) + '">' + esc(u.label) + '</option>'; }).join("");
+  }
+  ["hchk-copy-key", "hchk-copy-url", "hchk-copy-quota", "hchk-copy-meta", "hchk-copy-my"].forEach(function (cid) {
+    const el = $(cid);
+    if (el) { el.checked = true; }
+  });
+  pageState.copyModalCtx = { token: token, quotaSummary: info.quota || null };
+  onHubCopyOptionChange();
+  const modal = $("hub-copy-modal");
+  if (modal) { modal.classList.remove("hidden"); }
 }
 function fallbackExecCopy(text) {
   try {
@@ -3434,6 +4345,7 @@ async function openReleasePage() {
   }
 }
 
+applyHubAppearance(window.__INITIAL_APPEARANCE__ || {});
 refreshState();
 loadLoginStatus();
 setTimeout(function () { checkUpdate(false); }, 2500);

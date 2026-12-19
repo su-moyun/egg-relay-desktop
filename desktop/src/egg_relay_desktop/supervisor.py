@@ -43,6 +43,8 @@ from .process_guard import ProcessGuard
 from .proxy import detect_system_proxy, normalize_proxy_url
 from .secrets_mgr import SecretsBundle, ensure_secrets
 
+_UNSET = object()
+
 
 def find_free_port(preferred: int) -> int:
     """Return ``preferred`` when bindable on 127.0.0.1, else an ephemeral port."""
@@ -1060,11 +1062,33 @@ class RelaySupervisor:
         self,
         name: str,
         *,
+        purpose: str = "",
+        ttl_seconds: int | None = None,
+        expire_action: str | None = None,
+        allow_web_search: bool | None = None,
+        max_concurrency: int | None = None,
+        rate_limit_count: int | None = None,
+        rate_limit_window: int | None = None,
         model_mode: str = "all",
         allowed_models: list[str] | None = None,
     ) -> dict[str, Any]:
         """Create a new gateway API key and return its record."""
         body: dict[str, Any] = {"name": name}
+        clean_purpose = str(purpose or "").strip()
+        if clean_purpose:
+            body["purpose"] = clean_purpose[:120]
+        if ttl_seconds is not None:
+            body["ttl_seconds"] = int(ttl_seconds)
+        if expire_action:
+            body["expire_action"] = str(expire_action).strip()
+        if allow_web_search is not None:
+            body["allow_web_search"] = bool(allow_web_search)
+        if max_concurrency is not None:
+            body["max_concurrency"] = int(max_concurrency)
+        if rate_limit_count is not None:
+            body["rate_limit_count"] = int(rate_limit_count)
+        if rate_limit_window is not None:
+            body["rate_limit_window"] = int(rate_limit_window)
         if model_mode and model_mode != "all":
             body["model_mode"] = model_mode
         if allowed_models is not None:
@@ -1079,13 +1103,80 @@ class RelaySupervisor:
         item = data.get("data")
         return item if isinstance(item, dict) else {}
 
+    def rotate_api_key(
+        self,
+        token_id: int,
+        *,
+        reset_timer: bool = True,
+        reset_quota: bool = True,
+    ) -> dict[str, Any]:
+        """Rotate a gateway API key immediately."""
+        data = self._gateway_json(
+            "POST",
+            f"/api/token/{int(token_id)}/rotate",
+            json_body={
+                "reset_timer": bool(reset_timer),
+                "reset_quota": bool(reset_quota),
+            },
+        )
+        item = data.get("data")
+        return item if isinstance(item, dict) else {}
+
+    def get_key_quota(self, full_key: str) -> dict[str, Any]:
+        """Fetch live per-model quota summary for ``full_key`` from gateway."""
+        key_text = str(full_key or "").strip()
+        if not key_text:
+            return {}
+        data = self._gateway_json(
+            "GET", "/__gateway/quota", params={"key": key_text}
+        )
+        return dict(data) if isinstance(data, dict) else {}
+
+    def get_fixed_domain_status(self) -> dict[str, Any]:
+        """Return sanitized fixed custom domain status from gateway, or ``{}``."""
+        try:
+            data = self._gateway_json("GET", "/__gateway/fixed-domain")
+        except Exception:  # noqa: BLE001
+            return {}
+        return dict(data) if isinstance(data, dict) else {}
+
+    def get_slug_urls(self) -> dict[str, str]:
+        """Return configured fixed custom domain API URL and legacy slug API URL."""
+        try:
+            data = self._gateway_json("GET", "/__gateway/slug")
+        except Exception:  # noqa: BLE001
+            return {"fixed_domain_url": "", "slug_url": ""}
+        if not isinstance(data, dict):
+            return {"fixed_domain_url": "", "slug_url": ""}
+        return {
+            "fixed_domain_url": str(data.get("fixed_domain_url") or "").strip(),
+            "slug_url": str(data.get("url") or "").strip(),
+        }
+
+    def get_fixed_slug_url(self) -> str:
+        """Return configured fixed custom domain API URL when set, else ``""``."""
+        try:
+            data = self._gateway_json("GET", "/__gateway/slug")
+        except Exception:  # noqa: BLE001
+            return ""
+        return str(
+            (data or {}).get("fixed_domain_url") or (data or {}).get("url") or ""
+        ).strip()
+
     def update_api_key(
         self,
         token_id: int,
         *,
         name: str | None = None,
+        purpose: str | None = None,
         allow_web_search: bool | None = None,
         status: int | None = None,
+        ttl_seconds: Any = _UNSET,
+        expire_action: str | None = None,
+        reset_timer: bool | None = None,
+        max_concurrency: Any = _UNSET,
+        rate_limit_count: Any = _UNSET,
+        rate_limit_window: Any = _UNSET,
         model_mode: str | None = None,
         allowed_models: list[str] | None = None,
     ) -> dict[str, Any]:
@@ -1093,10 +1184,32 @@ class RelaySupervisor:
         payload: dict[str, Any] = {}
         if name is not None:
             payload["name"] = str(name).strip()
+        if purpose is not None:
+            payload["purpose"] = str(purpose).strip()[:120]
         if allow_web_search is not None:
             payload["allow_web_search"] = bool(allow_web_search)
         if status is not None:
             payload["status"] = int(status)
+        if ttl_seconds is not _UNSET:
+            payload["ttl_seconds"] = (
+                None if ttl_seconds is None else int(ttl_seconds)
+            )
+        if expire_action is not None:
+            payload["expire_action"] = str(expire_action).strip()
+        if reset_timer is not None:
+            payload["reset_timer"] = bool(reset_timer)
+        if max_concurrency is not _UNSET:
+            payload["max_concurrency"] = (
+                None if max_concurrency is None else int(max_concurrency)
+            )
+        if rate_limit_count is not _UNSET:
+            payload["rate_limit_count"] = (
+                None if rate_limit_count is None else int(rate_limit_count)
+            )
+        if rate_limit_window is not _UNSET:
+            payload["rate_limit_window"] = (
+                None if rate_limit_window is None else int(rate_limit_window)
+            )
         if model_mode is not None:
             payload["model_mode"] = str(model_mode).strip().lower() or "all"
         if allowed_models is not None:
@@ -1178,6 +1291,10 @@ class RelaySupervisor:
             api_keys = self.list_api_keys()
         except Exception as exc:  # noqa: BLE001
             errors["api_keys"] = str(exc)
+        try:
+            fixed_domain = self.get_fixed_domain_status()
+        except Exception:  # noqa: BLE001
+            fixed_domain = {}
         ai_pid = self._workers.get(WORKER_AISTUDIO).pid if WORKER_AISTUDIO in self._workers else None
         gw_pid = self._workers.get(WORKER_GATEWAY).pid if WORKER_GATEWAY in self._workers else None
         return {
@@ -1214,6 +1331,7 @@ class RelaySupervisor:
             "quick_url": quick_url,
             "quick_api_url": quick_api_url,
             "quick_tunnel": quick_tunnel,
+            "fixed_domain": fixed_domain,
             "api_keys": api_keys,
             "errors": errors,
         }

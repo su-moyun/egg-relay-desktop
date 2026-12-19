@@ -58,6 +58,9 @@ _RESERVED_UPSTREAM_SUFFIXES = (
     ".localdomain",
     ".home.arpa",
 )
+# Clash/Mihomo TUN 模式的 fake-ip DNS 地址段（非真实内网地址）。
+# 仅对非保留域名解析结果生效；字面 IP 仍按 _is_blocked_ip 严格拦截。
+_FAKE_IP_NETWORKS = (ipaddress.ip_network("198.18.0.0/15"),)
 
 
 def _allow_private_upstream() -> bool:
@@ -155,6 +158,8 @@ def _validate_upstream_url(base_url: str) -> str:
     - 仅允许 http/https，必须含主机名，禁止携带 userinfo；
     - 除非 AISTUDIO_UPSTREAM_ALLOW_PRIVATE 显式放行，否则禁止保留域名及
       解析到内网/回环/链路本地/保留/组播/未指定地址的 IP；
+    - 非保留域名解析出 Clash/Mihomo TUN fake-ip 段（198.18.0.0/15）时跳过拦截，
+      但同一域名若解析到其它真实内网/回环/链路本地 IP 仍严格报错；字面 IP 不享受该放行；
     - DNS 解析失败（socket.gaierror）时不做内网 IP 判定，保证离线单测兼容。
     """
     raw = str(base_url or "").strip()
@@ -219,6 +224,13 @@ def _validate_upstream_url(base_url: str) -> str:
         try:
             resolved_ip = ipaddress.ip_address(addr.split("%", 1)[0])
         except ValueError:
+            continue
+        # 非保留域名解析出 198.18.0.0/15 视为本机代理的 TUN fake-ip，跳过拦截。
+        # 若同时/单独解析出其它真实内网/回环/链路本地 IP，下面仍会严格抛错。
+        if any(
+            resolved_ip.version == net.version and resolved_ip in net
+            for net in _FAKE_IP_NETWORKS
+        ):
             continue
         if _is_blocked_ip(resolved_ip):
             raise ValueError(

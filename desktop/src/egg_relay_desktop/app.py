@@ -20,13 +20,19 @@ import contextlib
 import json
 import logging
 import os
+import sys
 import threading
 import time
 from pathlib import Path
 from typing import Any, Callable, Mapping
 from urllib.parse import urlsplit
 
-from .config_init import DesktopSettings, load_desktop_settings
+from .config_init import (
+    DesktopSettings,
+    load_desktop_settings,
+    normalize_appearance,
+    save_desktop_settings,
+)
 from .constants import APP_NAME, APP_VERSION
 from .hub_server import HubServer, open_folder_path
 from .login_window import DEFAULT_LOGIN_TIMEOUT
@@ -221,11 +227,35 @@ class EggRelayApp:
         if separator_cls is not None:
             items.append(separator_cls())
         items.append(action_cls("退出软件", self.request_exit))
-        return [menu_cls(APP_NAME, items)]
+        top_menus: list[Any] = [menu_cls(APP_NAME, items)]
+        if sys.platform != "darwin":
+            top_menus.extend(
+                [
+                    action_cls("← 快捷助手", self.open_hub),
+                    action_cls("Web 控制台", self.open_admin),
+                ]
+            )
+        return top_menus
+
+    def _build_js_api(self) -> Any:
+        app_ref = self
+
+        class _DesktopJsBridge:
+            def sync_appearance(self, raw_json: str = "") -> bool:
+                return app_ref._save_admin_appearance(raw_json, source="admin")
+
+            def open_hub(self, raw_json: str = "") -> None:
+                if raw_json:
+                    app_ref._save_admin_appearance(raw_json, source="admin")
+                app_ref.open_hub(sync_from_window=False)
+
+        return _DesktopJsBridge()
 
     def _create_window(self, webview_module: Any) -> Any:
         start_url = self.resolve_start_url()
         menu = self.build_menu(webview_module)
+        initial_mode = str(self._current_appearance().get("mode") or "").lower()
+        bg_color = "#0b1220" if initial_mode == "dark" else "#f2f5fb"
         common: dict[str, Any] = {
             "title": APP_NAME,
             "url": start_url,
@@ -233,14 +263,23 @@ class EggRelayApp:
             "height": 840,
             "min_size": (940, 640),
             "resizable": True,
-            "background_color": "#f2f5fb",
+            "background_color": bg_color,
             "text_select": True,
         }
-        try:
-            return webview_module.create_window(menu=menu, **common)
-        except TypeError:
-            self._menu_via_start = menu
-            return webview_module.create_window(**common)
+        js_api = self._build_js_api()
+        for kwargs in (
+            {"menu": menu, "js_api": js_api},
+            {"menu": menu},
+            {"js_api": js_api},
+            {},
+        ):
+            try:
+                return webview_module.create_window(**kwargs, **common)
+            except TypeError:
+                if "menu" not in kwargs:
+                    self._menu_via_start = menu
+                continue
+        return webview_module.create_window(**common)
 
     def _bind_window_events(self, window: Any) -> None:
         events = getattr(window, "events", None)
@@ -351,6 +390,8 @@ class EggRelayApp:
             return
         self._last_url = url
         self._maybe_auto_login(url, window)
+        self._sync_admin_appearance(url, window)
+        self._inject_admin_back_button(url, window)
 
     @staticmethod
     def _url_parts(url: str) -> tuple[str, str, int | None, str] | None:
@@ -436,6 +477,168 @@ class EggRelayApp:
             _LOGGER.warning("自动登录脚本执行失败: %s", exc)
             return False
 
+    def _current_appearance(self) -> dict[str, Any]:
+        getter = getattr(self.hub, "_current_settings", None)
+        settings = getter() if callable(getter) else self.settings
+        if not isinstance(settings, DesktopSettings):
+            settings = self.settings
+        return normalize_appearance(getattr(settings, "appearance", None))
+
+    def _save_admin_appearance(self, raw: Any, *, source: str = "admin") -> bool:
+        if raw is None or raw == "":
+            return False
+        saver = getattr(self.hub, "save_appearance", None)
+        if callable(saver):
+            try:
+                saver(raw, source=source)
+                return True
+            except Exception as exc:  # noqa: BLE001
+                _LOGGER.debug("保存控制台外观配置失败: %s", exc)
+                return False
+        parsed = normalize_appearance(raw)
+        if not parsed:
+            return False
+        self.settings.appearance = parsed
+        with contextlib.suppress(Exception):
+            save_desktop_settings(self.paths, self.settings)
+        return True
+
+    def _sync_admin_appearance(
+        self, url: str, window: Any | None = None
+    ) -> bool:
+        """Keep Hub dark/light & custom appearance synchronized with gateway ``/admin``."""
+        if not self._is_gateway_admin_url(url):
+            return False
+        target_window = window if window is not None else self._window
+        if target_window is None:
+            return False
+        saved = self._current_appearance()
+        pending_sync = bool(saved.get("pending_admin_sync"))
+        public = dict(saved)
+        public.pop("pending_admin_sync", None)
+        pending_js = "true" if pending_sync else "false"
+        public_js = json.dumps(public, ensure_ascii=False)
+        script = (
+            "(function(){try{"
+            f"var pending={pending_js};"
+            f"var saved={public_js};"
+            "var raw='';"
+            "try{raw=localStorage.getItem('egg_admin_appearance_v1')||'';}catch(e){}"
+            "var hasSaved=Boolean(saved&&(saved.mode||saved.brandColor||(saved.bgMode&&saved.bgMode!=='default')||saved.textColor));"
+            "if(hasSaved&&(pending||!raw)){"
+            "var cur={};"
+            "if(raw){try{cur=JSON.parse(raw)||{};}catch(e){}}"
+            "var merged=Object.assign({},cur,saved);"
+            "var nextRaw=JSON.stringify(merged);"
+            "if(nextRaw!==raw){"
+            "try{localStorage.setItem('egg_admin_appearance_v1',nextRaw);}catch(e){}"
+            "if(typeof _appearance!=='undefined'&&typeof applyAppearance==='function'){"
+            "_appearance=Object.assign({},_appearance,saved);"
+            "applyAppearance(false,false);"
+            "if(typeof renderThemeModalControls==='function'){renderThemeModalControls();}"
+            "}"
+            "}"
+            "return 'applied:'+nextRaw;"
+            "}"
+            "return raw?('admin:'+raw):'none';"
+            "}catch(e){return 'err';}})();"
+        )
+        try:
+            res = target_window.evaluate_js(script)
+        except Exception as exc:  # noqa: BLE001
+            _LOGGER.debug("同步控制台外观状态失败: %s", exc)
+            return False
+        if isinstance(res, str):
+            if res.startswith("applied:"):
+                return self._save_admin_appearance(res[len("applied:"):], source="admin")
+            if res.startswith("admin:"):
+                return self._save_admin_appearance(res[len("admin:"):], source="admin")
+        return False
+
+    def _inject_admin_back_button(
+        self, url: str, window: Any | None = None
+    ) -> bool:
+        """Inject a one-click return-to-Hub button inside gateway ``/admin``."""
+        if not self._is_gateway_admin_url(url):
+            return False
+        hub_base = str(getattr(self.hub, "base_url", "") or "").rstrip("/")
+        if not hub_base:
+            return False
+        target_window = window if window is not None else self._window
+        if target_window is None:
+            return False
+        hub_url_js = json.dumps(f"{hub_base}/")
+        script = (
+            "(function(){try{"
+            f"var hubUrl={hub_url_js};"
+            "if(!hubUrl){return 'no_hub';}"
+            "if(!window.__eggDesktopThemeSyncBound){"
+            "window.__eggDesktopThemeSyncBound=true;"
+            "var pushAdminTheme=function(){"
+            "setTimeout(function(){"
+            "try{var api=window.pywebview&&window.pywebview.api;"
+            "if(!api||typeof api.sync_appearance!=='function'){return;}"
+            "var raw=localStorage.getItem('egg_admin_appearance_v1')||'';"
+            "if(raw){api.sync_appearance(raw);}"
+            "}catch(e){}},30);"
+            "};"
+            "['btn-theme-toggle','btn-th-light','btn-th-dark','btn-theme-modal-done','btn-th-reset','btn-th-clear-img']"
+            ".forEach(function(id){var el=document.getElementById(id);if(el){el.addEventListener('click',pushAdminTheme);}});"
+            "var modalEl=document.getElementById('theme-modal');"
+            "if(modalEl){modalEl.addEventListener('change',pushAdminTheme);}"
+            "}"
+            "if(document.getElementById('egg-desktop-back-hub-btn')){return 'exists';}"
+            "var styleId='egg-desktop-nav-style';"
+            "if(!document.getElementById(styleId)&&document.head){"
+            "var st=document.createElement('style');"
+            "st.id=styleId;"
+            "st.textContent="
+            "'#egg-desktop-back-hub-btn{'+"
+            "'width:100%;padding:8px 12px;border-radius:10px;font-size:13px;font-weight:600;'+"
+            "'cursor:pointer;display:flex;align-items:center;justify-content:center;gap:6px;'+"
+            "'margin:4px 0 8px;border:1px solid var(--info-border,#bfdbfe);'+"
+            "'background:var(--brand-bg,#eff6ff);color:var(--brand,#2563eb);'+"
+            "'}'+"
+            "'#egg-desktop-back-hub-btn:hover{'+"
+            "'background:var(--brand,#2563eb);color:#ffffff;border-color:var(--brand,#2563eb);'+"
+            "'}'+"
+            "'#egg-desktop-back-hub-btn.is-floating{'+"
+            "'position:fixed;top:12px;right:16px;width:auto;margin:0;z-index:9998;'+"
+            "'box-shadow:0 6px 18px rgba(15,23,42,.18);'+"
+            "'}';"
+            "document.head.appendChild(st);"
+            "}"
+            "var btn=document.createElement('button');"
+            "btn.id='egg-desktop-back-hub-btn';"
+            "btn.type='button';"
+            "btn.title='返回 Egg Relay 快捷助手主页';"
+            "btn.textContent='\\u2190 返回快捷助手';"
+            "btn.addEventListener('click',function(){"
+            "try{var raw='';try{raw=localStorage.getItem('egg_admin_appearance_v1')||'';}catch(e){}"
+            "var api=window.pywebview&&window.pywebview.api;"
+            "if(api&&typeof api.open_hub==='function'){"
+            "Promise.resolve(api.open_hub(raw)).catch(function(){window.location.assign(hubUrl);});"
+            "return;}}catch(e){}"
+            "window.location.assign(hubUrl);"
+            "});"
+            "var themeBar=document.querySelector('aside .theme-bar');"
+            "if(themeBar&&themeBar.parentNode){"
+            "themeBar.parentNode.insertBefore(btn,themeBar.nextSibling);"
+            "}else{"
+            "var aside=document.querySelector('aside');"
+            "if(aside){aside.insertBefore(btn,aside.firstChild);}"
+            "else if(document.body){btn.className='is-floating';document.body.appendChild(btn);}"
+            "}"
+            "return 'injected';"
+            "}catch(e){return 'err';}})();"
+        )
+        try:
+            target_window.evaluate_js(script)
+            return True
+        except Exception as exc:  # noqa: BLE001
+            _LOGGER.warning("注入控制台返回快捷助手按钮失败: %s", exc)
+            return False
+
     def _on_closing(self, *args: Any, **kwargs: Any) -> bool:
         """Return False to cancel close and hide to tray when appropriate."""
         if self._exiting:
@@ -515,7 +718,18 @@ class EggRelayApp:
         except Exception as exc:  # noqa: BLE001
             _LOGGER.warning("窗口导航失败 (%s): %s", url, exc)
 
-    def open_hub(self) -> None:
+    def open_hub(self, *, sync_from_window: bool = True) -> None:
+        if sync_from_window and self._window is not None:
+            cur_url = self._current_window_url(self._window) or self._last_url
+            if cur_url and self._is_gateway_admin_url(cur_url):
+                try:
+                    raw = self._window.evaluate_js(
+                        "try{localStorage.getItem('egg_admin_appearance_v1')||''}catch(e){''}"
+                    )
+                    if raw:
+                        self._save_admin_appearance(raw, source="admin")
+                except Exception:  # noqa: BLE001
+                    pass
         self._restore_window()
         self._navigate(f"{self.hub.base_url}/")
 

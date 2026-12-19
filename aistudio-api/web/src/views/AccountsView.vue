@@ -225,7 +225,6 @@ async function handleDeletePreset(presetId: string, name: string) {
     <!-- Account Table -->
     <AccountTable
       :accounts="filteredAccounts"
-      :active-id="accountsStore.activeId"
       @edit-name="handleEditName"
     />
 

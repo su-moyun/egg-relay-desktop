@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import socket
 import stat
 from types import SimpleNamespace
 
@@ -188,6 +189,106 @@ def test_create_upstream_rejects_ssrf_urls(isolated_upstreams, bad_url):
             }
         )
     assert not (isolated_upstreams / "independent_upstreams.json").exists()
+
+
+def _fake_getaddrinfo(addresses: list[str]):
+    """构造 socket.getaddrinfo 假实现，用于模拟本地 DNS/TUN fake-ip 解析结果。"""
+
+    def _fake(host, port, *args, **kwargs):
+        infos = []
+        for addr in addresses:
+            if ":" in addr:
+                sockaddr = (addr, port, 0, 0)
+                family = socket.AF_INET6
+            else:
+                sockaddr = (addr, port)
+                family = socket.AF_INET
+            infos.append((family, socket.SOCK_STREAM, 6, "", sockaddr))
+        return infos
+
+    return _fake
+
+
+@pytest.mark.parametrize(
+    "literal_url",
+    [
+        "http://198.18.0.71",
+        "https://198.19.255.254/v1",
+    ],
+)
+def test_literal_fake_ip_url_is_still_blocked(isolated_upstreams, literal_url):
+    # 字面 IP 不走 fake-ip 放行逻辑，仍按 _is_blocked_ip 严格拦截。
+    with pytest.raises(ValueError, match="内网或保留 IP"):
+        moon_upstream._validate_upstream_url(literal_url)
+
+
+@pytest.mark.parametrize("fake_ip", ["198.18.0.71", "198.19.255.254"])
+def test_non_reserved_domain_resolving_to_clash_fake_ip_is_allowed(
+    isolated_upstreams, monkeypatch, fake_ip
+):
+    monkeypatch.setattr(
+        moon_upstream.socket,
+        "getaddrinfo",
+        _fake_getaddrinfo([fake_ip]),
+    )
+    assert moon_upstream._validate_upstream_url("https://api.example.com/v1/") == (
+        "https://api.example.com"
+    )
+
+
+@pytest.mark.parametrize(
+    "addresses",
+    [
+        ["198.18.0.71", "127.0.0.1"],
+        ["127.0.0.1", "198.18.0.71"],
+        ["198.18.0.71", "10.0.0.8"],
+        ["198.18.0.71", "169.254.169.254"],
+        ["198.18.0.71", "::1"],
+    ],
+)
+def test_fake_ip_mixed_with_real_private_ip_is_still_blocked(
+    isolated_upstreams, monkeypatch, addresses
+):
+    # 同一域名同时解析出 fake-ip 与真实内网/回环/链路本地 IP 时必须报错拦截。
+    monkeypatch.setattr(
+        moon_upstream.socket,
+        "getaddrinfo",
+        _fake_getaddrinfo(addresses),
+    )
+    with pytest.raises(ValueError, match="内网或保留 IP"):
+        moon_upstream._validate_upstream_url("https://api.example.com")
+
+
+@pytest.mark.parametrize(
+    "real_ip",
+    ["127.0.0.1", "10.0.0.8", "169.254.169.254", "::1"],
+)
+def test_domain_resolving_only_to_real_private_ip_is_still_blocked(
+    isolated_upstreams, monkeypatch, real_ip
+):
+    monkeypatch.setattr(
+        moon_upstream.socket,
+        "getaddrinfo",
+        _fake_getaddrinfo([real_ip]),
+    )
+    with pytest.raises(ValueError, match="内网或保留 IP"):
+        moon_upstream._validate_upstream_url("https://api.example.com")
+
+
+@pytest.mark.parametrize(
+    "reserved_url",
+    ["http://localhost:8080", "http://metadata.google.internal/v1"],
+)
+def test_reserved_host_still_blocked_even_if_dns_returns_fake_ip(
+    isolated_upstreams, monkeypatch, reserved_url
+):
+    monkeypatch.setattr(
+        moon_upstream.socket,
+        "getaddrinfo",
+        _fake_getaddrinfo(["198.18.0.71"]),
+    )
+    with pytest.raises(ValueError, match="保留域名"):
+        moon_upstream._validate_upstream_url(reserved_url)
 
 
 def test_create_and_update_upstream_flow(isolated_upstreams):

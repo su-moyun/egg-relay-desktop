@@ -26,7 +26,7 @@ ADMIN_HTML = r"""<!doctype html>
     --bg: #0b1120; --card: #111827; --card-rgb: 17, 24, 39;
     --surface-subtle: #1e293b; --hover-bg: #1e293b; --input-bg: #0f172a;
     --border: #283548; --text: #f1f5f9; --nav-text: #cbd5e1;
-    --muted: #94a3b8; --brand-bg: rgba(37, 99, 235, .18);
+    --muted: #94a3b8; --brand-bg: color-mix(in srgb, var(--brand) 18%, transparent);
     --ok: #34d399; --ok-bg: rgba(16, 185, 129, .16); --ok-text: #6ee7b7;
     --err: #f87171; --err-bg: rgba(239, 68, 68, .15); --err-hover: rgba(239, 68, 68, .25); --err-border: rgba(248, 113, 113, .36); --err-border-strong: rgba(248, 113, 113, .55); --err-text: #fca5a5;
     --warn: #fbbf24; --warn-bg: rgba(245, 158, 11, .16); --warn-text: #fcd34d;
@@ -63,6 +63,7 @@ ADMIN_HTML = r"""<!doctype html>
   .stat-v { font-size: 24px; font-weight: 700; margin-top: 6px; }
   .row { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; }
   input, select, textarea { padding: 8px 11px; border: 1px solid var(--border); border-radius: 9px; font-size: 13px; background: var(--input-bg); color: var(--text); }
+  option { background: var(--card); color: var(--text); }
   input[type="checkbox"], input[type="radio"], input[type="color"], input[type="range"] { padding: 0; border-radius: 4px; background: transparent; }
   .btn { padding: 8px 14px; border-radius: 9px; border: 1px solid var(--border); background: var(--input-bg); color: var(--text); font-size: 13px; cursor: pointer; font-weight: 500; }
   .btn:hover { background: var(--hover-bg); }
@@ -215,6 +216,7 @@ ADMIN_HTML = r"""<!doctype html>
     <div class="card">
       <div class="row">
         <input id="tok-name" placeholder="密钥备注名（例如：朋友A）" />
+        <input id="tok-purpose" placeholder="用途说明（可选，如：给朋友A酒馆用）" style="min-width:190px" />
         <select id="tok-ttl" title="密钥有效期">
           <option value="">有效期：永久有效</option>
           <option value="3600">有效期：1 小时</option>
@@ -233,10 +235,9 @@ ADMIN_HTML = r"""<!doctype html>
             <option value="86400" selected>天</option>
           </select>
         </span>
-        <select id="tok-expire-action" title="到期后的处理方式（设了有效期时生效）">
+        <select id="tok-expire-action" title="密钥到期后的处理方式（设了有效期时生效）">
           <option value="delete">到期：直接删除</option>
           <option value="rotate_key">到期：自动换新密钥</option>
-          <option value="renew_quota">到期：自动刷新周期配额</option>
         </select>
         <input id="tok-max-conc" type="number" min="-1" placeholder="并发(默认/0)" title="单密钥最大并发数：留空跟随全局默认，-1明确不限" style="width:118px" />
         <span class="row" style="gap:4px">
@@ -250,10 +251,14 @@ ADMIN_HTML = r"""<!doctype html>
         </select>
         <button type="button" class="btn hidden" id="btn-tok-create-models">选择模型 (<span id="tok-create-models-cnt">0</span>)</button>
         <button class="btn primary" id="btn-tok-create">新建密钥</button>
+        <button class="btn" id="btn-open-quota-defaults">全局默认配额与刷新</button>
         <button class="btn" id="btn-tok-refresh">刷新</button>
       </div>
-      <div id="tok-ttl-hint" style="font-size:12px;color:var(--muted);margin-top:8px">
-        支持按周期自动刷新（更换新 sk- 密钥 或 原密钥自动重置周期配额）、到期删除，以及单密钥并发数 / 时间窗限流（留空继承全局默认，-1 表示明确不限，超限快速返回 429）。
+      <div class="row" style="justify-content:space-between;margin-top:8px">
+        <div id="tok-ttl-hint" style="font-size:12px;color:var(--muted)">
+          密钥有效期管换密/删除；每个密钥的额度上限与自动刷新周期（默认每天 16:00 重置）请点击右侧「配额」悬浮窗管理。
+        </div>
+        <div id="tok-global-quota-summary" style="font-size:12px;color:var(--muted)"></div>
       </div>
     </div>
     <div class="card" style="overflow-x:auto">
@@ -261,53 +266,6 @@ ADMIN_HTML = r"""<!doctype html>
         <thead><tr><th>名称</th><th>密钥</th><th>有效期 / 并发与限流</th><th>状态</th><th>操作</th></tr></thead>
         <tbody id="tok-body"></tbody>
       </table>
-    </div>
-    <div class="card" id="quota-editor">
-      <div class="row" style="justify-content:space-between;margin-bottom:12px">
-        <div class="row">
-          <strong>当前密钥配额：</strong>
-          <select id="q-key"></select>
-        </div>
-        <div class="row">
-          <span style="font-size:13px;color:var(--muted)">默认每模型上限</span>
-          <input id="q-def" type="number" min="-1" style="width:90px" />
-          <button class="btn primary" id="btn-q-def">保存默认</button>
-          <button class="btn danger" id="btn-q-reset-all">全部清零</button>
-        </div>
-      </div>
-      <div id="q-models-box" style="overflow-x:auto">请选择或新建一个密钥</div>
-    </div>
-    <div class="card" id="quota-defaults">
-      <div class="row" style="justify-content:space-between;margin-bottom:12px">
-        <div>
-          <strong>全局新密钥默认配额</strong>
-          <span style="font-size:12px;color:var(--muted);margin-left:8px">新建密钥未单独设置时，按这里的值限制</span>
-        </div>
-        <div class="row">
-          <span style="font-size:13px;color:var(--muted)">兜底默认上限</span>
-          <input id="qd-fb" type="number" min="-1" style="width:90px" />
-          <button class="btn primary" id="btn-qd-fb">保存兜底</button>
-        </div>
-      </div>
-      <div id="qd-models-box" style="overflow-x:auto">加载中...</div>
-      <div style="border-top:1px solid var(--border);margin-top:14px;padding-top:12px">
-        <div class="row" style="justify-content:space-between">
-          <div>
-            <strong>全局新密钥默认并发与时间窗限流</strong>
-            <span style="font-size:12px;color:var(--muted);margin-left:8px">单密钥未单独覆盖时生效（0 表示不限，超限快速返回 429）</span>
-          </div>
-          <div class="row">
-            <span style="font-size:12px;color:var(--muted)">默认最大并发</span>
-            <input id="def-key-max-conc" type="number" min="0" value="0" style="width:76px" />
-            <span style="font-size:12px;color:var(--muted)">默认时间窗限流</span>
-            <input id="def-key-rate-cnt" type="number" min="0" value="0" style="width:76px" />
-            <span style="font-size:12px;color:var(--muted)">次 /</span>
-            <input id="def-key-rate-win" type="number" min="1" value="60" style="width:76px" />
-            <span style="font-size:12px;color:var(--muted)">秒</span>
-            <button class="btn primary" id="btn-def-key-rates">保存默认流控</button>
-          </div>
-        </div>
-      </div>
     </div>
   </section>
 
@@ -340,6 +298,7 @@ ADMIN_HTML = r"""<!doctype html>
     <h1>入口与朋友地址</h1>
     <div class="sub">无需 Cloudflare 域名也可直接访问管理控制台；下方可配置对外分发给朋友的 API 入口</div>
     <div class="card" id="admin-access-box">加载管理入口中...</div>
+    <div class="card" id="fixed-domain-box">加载固定域名连接口中...</div>
     <div class="card" id="friend-box">加载中...</div>
     <div class="card" id="instabox-box">加载 InstaBox 自动重启保活配置中...</div>
   </section>
@@ -413,6 +372,10 @@ ADMIN_HTML = r"""<!doctype html>
       <input id="set-tok-name" type="text" style="width:100%" />
     </div>
     <div class="field-row">
+      <label class="field-lbl">用途说明（可选，方便区分同名密钥给谁或哪个客户端使用）</label>
+      <input id="set-tok-purpose" type="text" placeholder="例如：朋友A酒馆 / Cherry Studio 专用" style="width:100%" />
+    </div>
+    <div class="field-row">
       <label class="field-lbl">有效期</label>
       <div class="row">
         <select id="set-tok-ttl" style="flex:1;min-width:160px">
@@ -442,11 +405,10 @@ ADMIN_HTML = r"""<!doctype html>
       </label>
     </div>
     <div class="field-row">
-      <label class="field-lbl">到期处理方式（设置有效期后生效）</label>
+      <label class="field-lbl">到期处理方式（设置有效期后生效；配额重置周期请在「配额」中配置）</label>
       <select id="set-tok-expire-action" style="width:100%">
         <option value="delete">直接删除（到期自动作废并删除此密钥）</option>
-        <option value="rotate_key">自动刷新：更换新 sk- 密钥（旧密钥失效，配额迁移清零）</option>
-        <option value="renew_quota">自动刷新：原密钥顺延下一周期并清零已用配额</option>
+        <option value="rotate_key">自动换新：更换新 sk- 密钥（旧密钥失效，配额迁移清零）</option>
       </select>
     </div>
     <div class="field-row">
@@ -516,6 +478,128 @@ ADMIN_HTML = r"""<!doctype html>
     <div class="modal-ft">
       <button type="button" class="btn" id="btn-tm-cancel">取消</button>
       <button type="button" class="btn primary" id="btn-tm-save">保存模型开关</button>
+    </div>
+  </div>
+</div>
+<div id="quota-modal" class="modal-mask hidden" role="dialog" aria-modal="true">
+  <div class="modal-box" style="width:min(760px,100%)">
+    <div class="modal-hd">
+      <div class="row" style="gap:10px">
+        <strong>密钥配额与刷新设置</strong>
+        <select id="q-key" style="min-width:190px"></select>
+      </div>
+      <div class="row" style="gap:6px">
+        <button type="button" class="btn" id="btn-q-open-defaults" style="padding:4px 10px;font-size:12px">全局默认…</button>
+        <button type="button" class="btn" id="btn-q-modal-close" style="padding:4px 10px;font-size:12px">关闭</button>
+      </div>
+    </div>
+    <div class="field-row" style="padding:10px 12px;border:1px solid var(--border);border-radius:10px;background:var(--surface-subtle)">
+      <div class="row" style="justify-content:space-between;margin-bottom:8px">
+        <strong style="font-size:13px">额度自动刷新周期（默认每天 16:00 刷新重置）</strong>
+        <span id="q-refresh-status" style="font-size:12px;color:var(--muted)"></span>
+      </div>
+      <div class="row" style="gap:8px">
+        <select id="q-refresh-mode" style="flex:1;min-width:210px">
+          <option value="inherit">跟随全局默认</option>
+          <option value="daily">每天固定时间重置已用配额</option>
+          <option value="interval">每隔固定周期重置已用配额</option>
+          <option value="never">不自动刷新（仅手动清零）</option>
+        </select>
+        <span id="q-refresh-daily-wrap" class="row hidden" style="gap:6px">
+          <span style="font-size:12px;color:var(--muted)">每天</span>
+          <input id="q-refresh-time" type="time" value="16:00" />
+        </span>
+        <span id="q-refresh-iv-wrap" class="row hidden" style="gap:6px">
+          <span style="font-size:12px;color:var(--muted)">每</span>
+          <input id="q-refresh-iv-num" type="number" min="1" value="24" style="width:74px" />
+          <select id="q-refresh-iv-unit">
+            <option value="60">分钟</option>
+            <option value="3600" selected>小时</option>
+            <option value="86400">天</option>
+          </select>
+        </span>
+        <button type="button" class="btn primary" id="btn-q-refresh-save">保存刷新设置</button>
+      </div>
+    </div>
+    <div class="row" style="justify-content:space-between;margin-bottom:10px">
+      <span style="font-size:13px;color:var(--muted)">当前密钥每模型默认上限（-1 表示不限）</span>
+      <div class="row" style="gap:8px">
+        <input id="q-def" type="number" min="-1" style="width:92px" />
+        <button type="button" class="btn primary" id="btn-q-def">保存默认</button>
+        <button type="button" class="btn danger" id="btn-q-reset-all">全部清零</button>
+      </div>
+    </div>
+    <div id="q-models-box" style="max-height:44vh;overflow:auto">请选择或新建一个密钥</div>
+    <div class="modal-ft">
+      <button type="button" class="btn" id="btn-q-modal-done">关闭</button>
+    </div>
+  </div>
+</div>
+<div id="quota-defaults-modal" class="modal-mask hidden" role="dialog" aria-modal="true">
+  <div class="modal-box" style="width:min(760px,100%)">
+    <div class="modal-hd">
+      <strong>全局默认配额、自动刷新与流控</strong>
+      <button type="button" class="btn" id="btn-qd-modal-close" style="padding:4px 10px;font-size:12px">关闭</button>
+    </div>
+    <div class="field-row" style="padding:10px 12px;border:1px solid var(--border);border-radius:10px;background:var(--surface-subtle)">
+      <div class="row" style="justify-content:space-between;margin-bottom:8px">
+        <strong style="font-size:13px">全局默认额度自动刷新（默认每天 16:00 刷新重置）</strong>
+        <span id="qd-refresh-status" style="font-size:12px;color:var(--muted)"></span>
+      </div>
+      <div class="row" style="gap:8px">
+        <select id="qd-refresh-mode" style="flex:1;min-width:210px">
+          <option value="daily">每天固定时间重置已用配额（默认 16:00）</option>
+          <option value="interval">每隔固定周期重置已用配额</option>
+          <option value="never">不自动刷新（仅手动清零）</option>
+        </select>
+        <span id="qd-refresh-daily-wrap" class="row" style="gap:6px">
+          <span style="font-size:12px;color:var(--muted)">每天</span>
+          <input id="qd-refresh-time" type="time" value="16:00" />
+        </span>
+        <span id="qd-refresh-iv-wrap" class="row hidden" style="gap:6px">
+          <span style="font-size:12px;color:var(--muted)">每</span>
+          <input id="qd-refresh-iv-num" type="number" min="1" value="24" style="width:74px" />
+          <select id="qd-refresh-iv-unit">
+            <option value="60">分钟</option>
+            <option value="3600" selected>小时</option>
+            <option value="86400">天</option>
+          </select>
+        </span>
+        <button type="button" class="btn primary" id="btn-qd-refresh-save">保存刷新设置</button>
+      </div>
+    </div>
+    <div class="field-row" style="padding:10px 12px;border:1px solid var(--border);border-radius:10px;background:var(--surface-subtle)">
+      <div class="row" style="justify-content:space-between">
+        <div>
+          <strong style="font-size:13px">全局新密钥默认并发与时间窗限流</strong>
+          <div style="font-size:12px;color:var(--muted)">单密钥未单独覆盖时生效（0=不限，超限快速 429）</div>
+        </div>
+        <div class="row" style="gap:6px">
+          <span style="font-size:12px;color:var(--muted)">并发</span>
+          <input id="def-key-max-conc" type="number" min="0" value="0" style="width:68px" />
+          <span style="font-size:12px;color:var(--muted)">窗限</span>
+          <input id="def-key-rate-cnt" type="number" min="0" value="0" style="width:68px" />
+          <span style="font-size:12px;color:var(--muted)">次/</span>
+          <input id="def-key-rate-win" type="number" min="1" value="60" style="width:68px" />
+          <span style="font-size:12px;color:var(--muted)">秒</span>
+          <button type="button" class="btn primary" id="btn-def-key-rates">保存流控</button>
+        </div>
+      </div>
+    </div>
+    <div class="row" style="justify-content:space-between;margin-bottom:10px">
+      <div>
+        <strong style="font-size:13px">全局新密钥默认模型配额</strong>
+        <span style="font-size:12px;color:var(--muted);margin-left:6px">新建密钥未单独设置时生效</span>
+      </div>
+      <div class="row" style="gap:8px">
+        <span style="font-size:12px;color:var(--muted)">兜底默认上限</span>
+        <input id="qd-fb" type="number" min="-1" style="width:86px" />
+        <button type="button" class="btn primary" id="btn-qd-fb">保存兜底</button>
+      </div>
+    </div>
+    <div id="qd-models-box" style="max-height:38vh;overflow:auto">加载中...</div>
+    <div class="modal-ft">
+      <button type="button" class="btn" id="btn-qd-modal-done">关闭</button>
     </div>
   </div>
 </div>
@@ -1213,9 +1297,12 @@ async function loadTokens() {
     const modelTag = t.model_mode === 'whitelist'
       ? ` <span class="tag ${allowedCnt > 0 ? 'warn' : 'err'}">仅限 ${esc(allowedCnt)} 个模型</span>`
       : ` <span class="tag badge-muted">全模型可用</span>`;
+    const purposeHtml = t.purpose
+      ? `<div style="margin-top:4px"><span class="tag badge-muted" title="用途说明">${esc(t.purpose)}</span></div>`
+      : '';
     return `
     <tr>
-      <td><b>${esc(t.name)}</b></td>
+      <td><b>${esc(t.name)}</b>${purposeHtml}</td>
       <td class="mono">${esc(fullKey)}</td>
       <td>${expHtml}<div style="margin-top:4px">${concTag}${winTag}${modelTag}</div></td>
       <td><span class="tag ${t.status === 1 ? 'ok' : 'err'}">${t.status === 1 ? '启用' : '禁用'}</span></td>
@@ -1237,7 +1324,6 @@ async function loadTokens() {
     btn.addEventListener('click', () => openTokenSettingsModal(Number(btn.dataset.id)));
   });
   tbody.querySelectorAll('.js-quota').forEach(btn => {
-    btn.classList.toggle('primary', (btn.dataset.key || '') === _selectedQuotaKey);
     btn.addEventListener('click', run(() => selectQuotaKey(btn.dataset.key || '')));
   });
   tbody.querySelectorAll('.js-models').forEach(btn => {
@@ -1254,13 +1340,17 @@ async function loadTokens() {
   });
 
   const sel = $('q-key');
-  const activeKeys = rows.map(t => ({ name: t.name, full: 'sk-' + t.key }));
-  sel.innerHTML = activeKeys.map(k => `<option value="${esc(k.full)}">${esc(k.name)} (${esc(k.full.slice(0, 10))}...)</option>`).join('') || '<option value="">暂无密钥</option>';
+  const activeKeys = rows.map(t => ({ name: t.name, purpose: t.purpose || '', full: 'sk-' + t.key }));
+  sel.innerHTML = activeKeys.map(k => `<option value="${esc(k.full)}">${esc(k.name)}${k.purpose ? ' · ' + esc(k.purpose) : ''} (${esc(k.full.slice(0, 10))}...)</option>`).join('') || '<option value="">暂无密钥</option>';
   if (!activeKeys.some(k => k.full === _selectedQuotaKey)) {
     _selectedQuotaKey = activeKeys[0] ? activeKeys[0].full : '';
   }
   sel.value = _selectedQuotaKey;
-  await Promise.all([loadQuotaDetail(), loadModelDefaults()]);
+  const tasks = [loadModelDefaults()];
+  if ($('quota-modal') && !$('quota-modal').classList.contains('hidden')) {
+    tasks.push(loadQuotaDetail());
+  }
+  await Promise.all(tasks);
 }
 
 function buildCopyText() {
@@ -1281,6 +1371,9 @@ function buildCopyText() {
   }
   if (includeKey) {
     lines.push(`API 密钥 (${token.name}): ${fullKey}`);
+  }
+  if ((includeKey || includeMeta) && token.purpose) {
+    lines.push(`用途说明: ${token.purpose}`);
   }
   if (includeMeta) {
     const searchStr = token.allow_web_search !== false ? '允许联网搜索' : '禁止联网搜索';
@@ -1313,9 +1406,12 @@ function buildCopyText() {
     } else {
       lines.push(`模型配额: 默认 ${defText}`);
     }
+    if (quotaSummary.refresh) {
+      lines.push(`额度刷新: ${formatRefreshRuleText(quotaSummary.refresh)}`);
+    }
   }
   if (includeMy) {
-    lines.push(`自助查额度: ${baseRoot}/my（或在客户端模型里选「查询额度」发任意消息；-缓存 模型可免费取回上次回复）`);
+    lines.push(`自助查额度与用法: 浏览器打开 ${baseRoot}/my 输入上方 sk- 密钥可查剩余次数与冷却状态；或在客户端填 Base URL（${selectedApiUrl}）与密钥后，选「查询额度」发任意消息；「-缓存」后缀模型可免费取回上次回复`);
   }
   return lines.join('\n');
 }
@@ -1324,18 +1420,22 @@ async function openCopyModal(tokenId) {
   const token = _tokensCache.find(t => Number(t.id) === Number(tokenId));
   if (!token) return;
   const fullKey = 'sk-' + token.key;
-  const [slugRes, quickRes, quotaRes] = await Promise.all([
+  const [slugRes, quickRes, quotaRes, fdRes] = await Promise.all([
     api('/__gateway/slug').catch(() => null),
     api('/__gateway/quick-url').catch(() => null),
     api('/__gateway/quota?key=' + encodeURIComponent(fullKey)).catch(() => null),
+    api('/__gateway/fixed-domain').catch(() => null),
   ]);
   const urlCandidates = [];
+  if (fdRes && fdRes.api_url) {
+    urlCandidates.push({ label: `固定域名地址: ${fdRes.api_url}`, value: fdRes.api_url });
+  }
   if (quickRes && (quickRes.api_url || quickRes.url)) {
     const qApi = quickRes.api_url || (String(quickRes.url).replace(/\/+$/, '') + '/v1');
     urlCandidates.push({ label: `临时隧道地址: ${qApi}`, value: qApi });
   }
-  if (slugRes && slugRes.url) {
-    urlCandidates.push({ label: `固定域名地址: ${slugRes.url}`, value: slugRes.url });
+  if (slugRes && slugRes.url && !urlCandidates.some(u => u.value === slugRes.url)) {
+    urlCandidates.push({ label: `前缀域名地址: ${slugRes.url}`, value: slugRes.url });
   }
   const localApi = location.origin + '/v1';
   if (!urlCandidates.some(u => u.value === localApi)) {
@@ -1386,7 +1486,21 @@ function openTokenSettingsModal(tokenId) {
   if (!t) return;
   _settingsModalTokenId = Number(t.id);
   $('set-tok-name').value = t.name || '';
-  $('set-tok-expire-action').value = t.expire_action || 'delete';
+  if ($('set-tok-purpose')) $('set-tok-purpose').value = t.purpose || '';
+  const actSel = $('set-tok-expire-action');
+  const legacyOpt = actSel.querySelector('option[value="renew_quota"]');
+  if (t.expire_action === 'renew_quota') {
+    if (!legacyOpt) {
+      const opt = document.createElement('option');
+      opt.value = 'renew_quota';
+      opt.textContent = '兼容旧设置：到期顺延并重置配额（新配置请用配额刷新）';
+      actSel.appendChild(opt);
+    }
+    actSel.value = 'renew_quota';
+  } else {
+    if (legacyOpt) legacyOpt.remove();
+    actSel.value = t.expire_action || 'delete';
+  }
   $('set-tok-search').checked = t.allow_web_search !== false;
   $('set-tok-enabled').checked = t.status === 1;
   if ($('set-tok-max-conc')) $('set-tok-max-conc').value = t.max_concurrency != null ? String(t.max_concurrency) : '';
@@ -1437,6 +1551,7 @@ $('btn-set-save').addEventListener('click', run(async () => {
   };
   const payload = {
     name: $('set-tok-name').value.trim() || 'friend',
+    purpose: $('set-tok-purpose') ? $('set-tok-purpose').value.trim() : '',
     expire_action: $('set-tok-expire-action').value || 'delete',
     allow_web_search: $('set-tok-search').checked,
     status: $('set-tok-enabled').checked ? 1 : 2,
@@ -1729,12 +1844,98 @@ $('btn-tm-save').addEventListener('click', run(async () => {
   await loadTokens();
 }));
 
+function formatIntervalSeconds(sec) {
+  const s = Math.max(60, Number(sec || 86400));
+  if (s % 86400 === 0) return `${s / 86400} 天`;
+  if (s % 3600 === 0) return `${s / 3600} 小时`;
+  return `${Math.max(1, Math.round(s / 60))} 分钟`;
+}
+
+function formatRefreshRuleText(rf) {
+  if (!rf) return '每天 16:00 自动重置';
+  const em = rf.effective_mode || rf.mode || 'daily';
+  if (em === 'never') return '不自动刷新（累计制）';
+  if (em === 'interval') return `每 ${formatIntervalSeconds(rf.effective_interval_seconds || rf.interval_seconds || 86400)} 自动重置`;
+  return `每天 ${rf.effective_daily_time || rf.daily_time || '16:00'} 自动重置`;
+}
+
+function fillIntervalInputs(numId, unitId, sec) {
+  const s = Math.max(60, Number(sec || 86400));
+  if (s % 86400 === 0) {
+    $(numId).value = String(s / 86400);
+    $(unitId).value = '86400';
+  } else if (s % 3600 === 0) {
+    $(numId).value = String(s / 3600);
+    $(unitId).value = '3600';
+  } else {
+    $(numId).value = String(Math.max(1, Math.round(s / 60)));
+    $(unitId).value = '60';
+  }
+}
+
+function syncRefreshRowVisibility(prefix) {
+  const mode = $(prefix + '-mode').value;
+  $(prefix + '-daily-wrap').classList.toggle('hidden', mode !== 'daily');
+  $(prefix + '-iv-wrap').classList.toggle('hidden', mode !== 'interval');
+}
+
+function renderRefreshState(prefix, rf) {
+  if (!rf || !$(prefix + '-mode')) return;
+  const isGlobal = prefix === 'qd-refresh';
+  if (!isGlobal) {
+    const inheritOpt = $(prefix + '-mode').querySelector('option[value="inherit"]');
+    if (inheritOpt) {
+      const gTxt = rf.global_mode === 'never'
+        ? '不自动刷新'
+        : rf.global_mode === 'interval'
+          ? `每 ${formatIntervalSeconds(rf.global_interval_seconds || 86400)}`
+          : `每天 ${rf.global_daily_time || '16:00'}`;
+      inheritOpt.textContent = `跟随全局默认（${gTxt}）`;
+    }
+  }
+  $(prefix + '-mode').value = isGlobal ? (rf.effective_mode || 'daily') : (rf.mode || 'inherit');
+  $(prefix + '-time').value = (isGlobal ? rf.effective_daily_time : rf.daily_time) || '16:00';
+  fillIntervalInputs(prefix + '-iv-num', prefix + '-iv-unit', (isGlobal ? rf.effective_interval_seconds : rf.interval_seconds) || 86400);
+  syncRefreshRowVisibility(prefix);
+  const parts = [`生效：${formatRefreshRuleText(rf)}`];
+  if (rf.next_refresh_at) {
+    parts.push(`下次：${fmtTime(rf.next_refresh_at)}（${formatRemainUntil(rf.next_refresh_at)}）`);
+  }
+  if (rf.last_refresh_at && !isGlobal) {
+    parts.push(`上次：${fmtTime(rf.last_refresh_at)}`);
+  }
+  $(prefix + '-status').textContent = parts.join(' · ');
+}
+
+function buildRefreshPayload(prefix) {
+  const mode = $(prefix + '-mode').value;
+  if (mode === 'inherit') return { mode: 'inherit' };
+  if (mode === 'never') return { mode: 'never' };
+  if (mode === 'daily') {
+    const t = ($(prefix + '-time').value || '16:00').trim() || '16:00';
+    return { mode: 'daily', daily_time: t };
+  }
+  const n = Math.max(1, Math.floor(Number($(prefix + '-iv-num').value || 1)));
+  const u = Math.max(60, Math.floor(Number($(prefix + '-iv-unit').value || 3600)));
+  return { mode: 'interval', interval_seconds: n * u };
+}
+
+$('q-refresh-mode').addEventListener('change', () => syncRefreshRowVisibility('q-refresh'));
+$('qd-refresh-mode').addEventListener('change', () => syncRefreshRowVisibility('qd-refresh'));
+
 async function loadModelDefaults() {
   const [d, kr] = await Promise.all([
     api('/__gateway/quota/model-defaults'),
     api('/__gateway/token-rate-defaults').catch(() => null),
   ]);
   $('qd-fb').value = d.fallback_default ?? 0;
+  if (d.quota_refresh) {
+    renderRefreshState('qd-refresh', d.quota_refresh);
+    if ($('tok-global-quota-summary')) {
+      const fbT = d.fallback_default === -1 ? '不限' : String(d.fallback_default ?? 0);
+      $('tok-global-quota-summary').textContent = `全局默认兜底 ${fbT} · 自动刷新：${formatRefreshRuleText(d.quota_refresh)}`;
+    }
+  }
   if (kr && $('def-key-max-conc')) {
     $('def-key-max-conc').value = kr.max_concurrency ?? 0;
     $('def-key-rate-cnt').value = kr.rate_limit_count ?? 0;
@@ -1761,7 +1962,7 @@ async function loadModelDefaults() {
       const val = inp.value.trim();
       await api('/__gateway/quota/model-defaults', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({models: {[r.model]: val === '' ? null : Number(val)}})});
       await loadModelDefaults();
-      await loadQuotaDetail();
+      if ($('quota-modal') && !$('quota-modal').classList.contains('hidden')) await loadQuotaDetail();
     }));
   });
   $('qd-models-box').querySelectorAll('.js-qd-clear').forEach(btn => {
@@ -1769,7 +1970,7 @@ async function loadModelDefaults() {
     btn.addEventListener('click', run(async () => {
       await api('/__gateway/quota/model-defaults', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({models: {[r.model]: null}})});
       await loadModelDefaults();
-      await loadQuotaDetail();
+      if ($('quota-modal') && !$('quota-modal').classList.contains('hidden')) await loadQuotaDetail();
     }));
   });
 }
@@ -1780,7 +1981,16 @@ $('btn-qd-fb').addEventListener('click', run(async () => {
   if (!Number.isInteger(n)) throw new Error('兜底默认上限必须是整数（-1 表示不限）');
   await api('/__gateway/quota/model-defaults', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({fallback_default: n})});
   await loadModelDefaults();
-  await loadQuotaDetail();
+  if ($('quota-modal') && !$('quota-modal').classList.contains('hidden')) await loadQuotaDetail();
+  toast('已保存全局兜底配额', 'ok');
+}));
+
+$('btn-qd-refresh-save').addEventListener('click', run(async () => {
+  const payload = buildRefreshPayload('qd-refresh');
+  await api('/__gateway/quota/refresh-config', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(payload)});
+  await loadModelDefaults();
+  if ($('quota-modal') && !$('quota-modal').classList.contains('hidden')) await loadQuotaDetail();
+  toast('已保存全局配额自动刷新设置', 'ok');
 }));
 
 if ($('btn-def-key-rates')) {
@@ -1804,25 +2014,43 @@ if ($('btn-def-key-rates')) {
 async function selectQuotaKey(fullKey) {
   _selectedQuotaKey = fullKey;
   $('q-key').value = fullKey;
-  document.querySelectorAll('#tok-body .js-quota').forEach(btn => {
-    btn.classList.toggle('primary', (btn.dataset.key || '') === fullKey);
-  });
   await loadQuotaDetail();
-  const ed = $('quota-editor');
-  ed.style.borderColor = 'var(--brand)';
-  setTimeout(() => { ed.style.borderColor = ''; }, 1200);
-  ed.scrollIntoView({behavior: 'smooth', block: 'nearest'});
+  $('quota-modal').classList.remove('hidden');
 }
+
+async function openQuotaDefaultsModal() {
+  await loadModelDefaults();
+  $('quota-defaults-modal').classList.remove('hidden');
+}
+
+$('btn-open-quota-defaults').addEventListener('click', run(() => openQuotaDefaultsModal()));
+$('btn-q-open-defaults').addEventListener('click', run(async () => {
+  $('quota-modal').classList.add('hidden');
+  await openQuotaDefaultsModal();
+}));
+['btn-q-modal-close', 'btn-q-modal-done'].forEach(id => {
+  $(id).addEventListener('click', () => $('quota-modal').classList.add('hidden'));
+});
+$('quota-modal').addEventListener('click', (ev) => {
+  if (ev.target === $('quota-modal')) $('quota-modal').classList.add('hidden');
+});
+['btn-qd-modal-close', 'btn-qd-modal-done'].forEach(id => {
+  $(id).addEventListener('click', () => $('quota-defaults-modal').classList.add('hidden'));
+});
+$('quota-defaults-modal').addEventListener('click', (ev) => {
+  if (ev.target === $('quota-defaults-modal')) $('quota-defaults-modal').classList.add('hidden');
+});
 
 async function loadQuotaDetail() {
   const key = _selectedQuotaKey;
   if (!key) {
     $('q-def').value = '';
-    $('q-models-box').innerHTML = '<span style="color:var(--muted);font-size:13px">暂无密钥，请先在上方新建</span>';
+    $('q-models-box').innerHTML = '<span style="color:var(--muted);font-size:13px">暂无密钥，请先新建密钥</span>';
     return;
   }
   const s = await api('/__gateway/quota?key=' + encodeURIComponent(key));
   $('q-def').value = s.default ?? 0;
+  if (s.refresh) renderRefreshState('q-refresh', s.refresh);
   const models = s.rows || [];
   $('q-models-box').innerHTML = `<table><thead><tr><th>模型</th><th>已用</th><th>上限（留空用默认）</th><th>剩余</th><th>操作</th></tr></thead><tbody>` +
     (models.map((m, i) => {
@@ -1868,6 +2096,13 @@ async function loadQuotaDetail() {
 }
 
 $('q-key').addEventListener('change', run(() => { _selectedQuotaKey = $('q-key').value; return loadQuotaDetail(); }));
+$('btn-q-refresh-save').addEventListener('click', run(async () => {
+  if (!_selectedQuotaKey) return;
+  const payload = { key: _selectedQuotaKey, ...buildRefreshPayload('q-refresh') };
+  await api('/__gateway/quota/refresh-config', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(payload)});
+  await loadQuotaDetail();
+  toast('已保存该密钥的配额刷新设置', 'ok');
+}));
 $('btn-q-def').addEventListener('click', run(async () => {
   if (!_selectedQuotaKey) return;
   const raw = $('q-def').value.trim();
@@ -1875,11 +2110,13 @@ $('btn-q-def').addEventListener('click', run(async () => {
   if (!Number.isInteger(n)) throw new Error('默认每模型上限必须是整数（-1 表示不限）');
   await api('/__gateway/quota/default', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({key: _selectedQuotaKey, n})});
   await loadQuotaDetail();
+  toast('已保存默认每模型上限', 'ok');
 }));
 $('btn-q-reset-all').addEventListener('click', run(async () => {
   if (!_selectedQuotaKey) return;
   await api('/__gateway/quota/reset', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({key: _selectedQuotaKey})});
   await loadQuotaDetail();
+  toast('已清零当前密钥全部已用配额', 'ok');
 }));
 
 async function toggleTokenSearch(id) {
@@ -1894,6 +2131,7 @@ async function toggleToken(id) {
 
 async function createToken() {
   const name = $('tok-name').value.trim() || 'friend';
+  const purpose = $('tok-purpose') ? $('tok-purpose').value.trim() : '';
   const ttlInfo = readTtlInput('tok-ttl', 'tok-ttl-num', 'tok-ttl-unit');
   const expireAction = $('tok-expire-action') ? $('tok-expire-action').value : 'delete';
   const parseCreateNum = (elId) => {
@@ -1905,6 +2143,7 @@ async function createToken() {
     headers: {'Content-Type': 'application/json'},
     body: JSON.stringify({
       name,
+      purpose,
       remain_quota: 500000,
       unlimited_quota: true,
       expired_time: -1,
@@ -1918,6 +2157,7 @@ async function createToken() {
     })
   });
   $('tok-name').value = '';
+  if ($('tok-purpose')) $('tok-purpose').value = '';
   if ($('tok-max-conc')) $('tok-max-conc').value = '';
   if ($('tok-rate-cnt')) $('tok-rate-cnt').value = '';
   if ($('tok-rate-win')) $('tok-rate-win').value = '';
@@ -2276,11 +2516,12 @@ $('tradeoff-modal')?.addEventListener('click', (e) => {
 });
 
 async function loadFriend() {
-  const [s, acc, q, ib] = await Promise.all([
+  const [s, acc, q, ib, fd] = await Promise.all([
     api('/__gateway/slug'),
     api('/__gateway/access-info').catch(() => null),
     api('/__gateway/quick-url').catch(() => ({})),
     api('/__gateway/instabox-scheduler').catch(() => null),
+    api('/__gateway/fixed-domain').catch(() => null),
   ]);
 
   const abox = $('admin-access-box');
@@ -2341,12 +2582,15 @@ async function loadFriend() {
     if (q.log_path) _diagPaths.quick_gw_log = q.log_path;
     if (q.logs_dir) _diagPaths.logs_dir = q.logs_dir;
   }
-  const fixedText = s.url
-    ? s.url
-    : (s.slug
-        ? `${s.slug}${s.domain_suffix || ''}（需配置真实域名后缀 GATEWAY_DOMAIN_SUFFIX）`
-        : '未限制（如需启用随机前缀，点击下方按钮或设置 GATEWAY_DOMAIN_SUFFIX）');
-  _hasFixedDomain = Boolean(s && s.url);
+  const fixedText = (fd && fd.api_url)
+    ? fd.api_url
+    : (s.url
+        ? s.url
+        : (s.slug
+            ? `${s.slug}${s.domain_suffix || ''}（需配置真实域名后缀 GATEWAY_DOMAIN_SUFFIX）`
+            : '未绑定（可在上方「自有固定域名连接口」填入并连接）'));
+  _hasFixedDomain = Boolean((s && s.url) || (fd && fd.api_url));
+  renderFixedDomainBox(fd);
   const quickText = q.api_url || q.url || '未运行';
   const curProto = q.configured_protocol || 'auto';
   const regBadge = q.registered
@@ -2406,6 +2650,163 @@ async function loadFriend() {
     copyTextValue(val, '已复制临时地址: ' + val);
   });
   renderInstaboxCard(ib);
+}
+
+function renderFixedDomainCheckHtml(chk) {
+  if (!chk) return '';
+  const ts = chk.checked_at ? fmtTime(chk.checked_at) : '';
+  if (chk.ok) {
+    return `<div style="margin-top:10px;padding:10px 12px;border-radius:10px;background:var(--ok-bg);color:var(--ok-text);font-size:12.5px;line-height:1.55">` +
+      `<div><b>✅ 连通性测试通过</b> · 延迟 <b>${esc(chk.latency_ms ?? '-')}ms</b> · HTTP ${esc(chk.status_code || 200)}` +
+      `${chk.matched_self ? ' · <span class="tag ok">已确认命中本网关</span>' : ''}${ts ? ` · 检测于 ${esc(ts)}` : ''}</div>` +
+      `<div style="margin-top:4px;opacity:.92">探测地址：<span class="mono">${esc(chk.tested_url || '')}</span> — ${esc(chk.hint || '')}</div>` +
+      `</div>`;
+  }
+  return `<div class="err-box" style="margin-top:10px">` +
+    `<div><b>⚠️ 连通性测试未通过</b>${chk.status_code ? ` · HTTP ${esc(chk.status_code)}` : ''}${chk.latency_ms ? ` · ${esc(chk.latency_ms)}ms` : ''}${ts ? ` · 检测于 ${esc(ts)}` : ''}</div>` +
+    `<div style="margin-top:4px">${esc(chk.error || '无法连接固定域名')}</div>` +
+    (chk.hint ? `<div style="margin-top:4px;font-size:12px"><b>排查建议：</b>${esc(chk.hint)}</div>` : '') +
+    `</div>`;
+}
+
+function renderFixedDomainBox(fd) {
+  const box = $('fixed-domain-box');
+  if (!box) return;
+  const data = fd || {};
+  const mode = data.mode === 'cf_tunnel' ? 'cf_tunnel' : 'external';
+  const proto = data.protocol || 'auto';
+  const chk = data.last_check || null;
+  let statusBadge = '<span class="tag badge-muted" style="margin-left:8px">未绑定</span>';
+  if (data.url) {
+    if (chk && chk.ok) {
+      statusBadge = `<span class="tag ok" style="margin-left:8px">已连通 (${esc(chk.latency_ms || 0)}ms)</span>`;
+    } else if (chk && chk.ok === false) {
+      statusBadge = '<span class="tag warn" style="margin-left:8px">已保存 · 连通异常</span>';
+    } else {
+      statusBadge = '<span class="tag badge-info" style="margin-left:8px">已保存 · 待检测</span>';
+    }
+  }
+  const tunnelBadge = mode === 'cf_tunnel'
+    ? (data.tunnel_registered
+        ? `<span class="tag ok" style="margin-left:6px">Tunnel 已注册 (${esc(data.tunnel_protocol || proto)}${data.tunnel_connections ? ' ×' + esc(data.tunnel_connections) : ''})</span>`
+        : (data.tunnel_running
+            ? '<span class="tag warn" style="margin-left:6px">Tunnel 连接中/未就绪</span>'
+            : '<span class="tag badge-muted" style="margin-left:6px">Tunnel 未运行</span>'))
+    : '';
+  const tokPlaceholder = data.has_tunnel_token
+    ? `已保存 (${data.tunnel_token_masked || '已设置'})，留空保持不变`
+    : '粘贴 Cloudflare Zero Trust 生成的 Tunnel Token（eyJh...）';
+
+  box.innerHTML = `
+    <div class="row" style="justify-content:space-between;margin-bottom:8px">
+      <div><strong>自有固定域名连接口</strong>${statusBadge}${tunnelBadge}</div>
+      ${data.api_url ? `<span class="mono" style="font-size:12px;color:var(--ok)">${esc(data.api_url)}</span>` : ''}
+    </div>
+    <div style="font-size:12px;color:var(--muted);line-height:1.6;margin-bottom:10px;padding:8px 10px;border-radius:10px;background:var(--surface-subtle);border:1px solid var(--border)">
+      <b>自己有固定域名怎么连？</b><br>
+      1. <b>托管 Cloudflare Tunnel（推荐，免公网 IP/免开端口）</b>：域名托管到 Cloudflare → Zero Trust → <b>Networks → Tunnels</b> 创建隧道并添加 Public Hostname（如 <span class="mono">api.你的域名.com</span> 指向 <span class="mono">http://127.0.0.1:3001</span>）→ 方式选「托管 Cloudflare Tunnel」粘贴 Tunnel Token，填好域名后点<b>「连接并测试连通性」</b>。<br>
+      2. <b>已有反代 / FRP / Worker 自定义域</b>：已在 Nginx / Caddy / FRP 或 Cloudflare Worker 把你的域名指向本机 <span class="mono">3001</span> 端口时，方式保持「已有反代 / 外部隧道」（无需 Token），直接填域名后点<b>「连接并测试连通性」</b>。
+    </div>
+    <div class="row" style="gap:8px;margin-bottom:8px">
+      <select id="fd-mode" style="min-width:220px">
+        <option value="external" ${mode === 'external' ? 'selected' : ''}>已有反代 / Worker / 外部隧道</option>
+        <option value="cf_tunnel" ${mode === 'cf_tunnel' ? 'selected' : ''}>托管 Cloudflare Tunnel（Token）</option>
+      </select>
+      <input id="fd-url" type="text" value="${esc(data.url || '')}" placeholder="输入你的固定域名，如 https://api.你的域名.com" style="flex:1;min-width:240px" />
+    </div>
+    <div id="fd-token-row" class="row ${mode === 'cf_tunnel' ? '' : 'hidden'}" style="gap:8px;margin-bottom:8px">
+      <input id="fd-token" type="password" value="" placeholder="${esc(tokPlaceholder)}" style="flex:1;min-width:240px" autocomplete="off" />
+      <select id="fd-proto" title="Cloudflare Tunnel 传输协议">
+        <option value="auto" ${proto === 'auto' ? 'selected' : ''}>协议：自动</option>
+        <option value="quic" ${proto === 'quic' ? 'selected' : ''}>协议：QUIC</option>
+        <option value="http2" ${proto === 'http2' ? 'selected' : ''}>协议：HTTP/2</option>
+      </select>
+      ${data.has_tunnel_token ? '<label style="display:flex;align-items:center;gap:5px;font-size:12px;cursor:pointer"><input type="checkbox" id="fd-clear-token" /><span>清除Token</span></label>' : ''}
+    </div>
+    <div class="row" style="gap:8px">
+      <button type="button" class="btn primary" id="btn-fd-connect">连接并测试连通性</button>
+      <button type="button" class="btn" id="btn-fd-test">测试连通性</button>
+      <button type="button" class="btn" id="btn-fd-copy">复制固定地址</button>
+      ${data.url ? '<button type="button" class="btn danger" id="btn-fd-disconnect">断开绑定</button>' : ''}
+    </div>
+    <div id="fd-result">${renderFixedDomainCheckHtml(chk)}</div>`;
+
+  $('fd-mode')?.addEventListener('change', () => {
+    $('fd-token-row')?.classList.toggle('hidden', $('fd-mode').value !== 'cf_tunnel');
+  });
+  $('btn-fd-connect')?.addEventListener('click', run(async () => {
+    const btn = $('btn-fd-connect');
+    const urlVal = ($('fd-url')?.value || '').trim();
+    if (!urlVal) throw new Error('请先输入你的固定域名或 URL');
+    const m = $('fd-mode')?.value || 'external';
+    const tok = ($('fd-token')?.value || '').trim();
+    const clearTok = Boolean($('fd-clear-token')?.checked);
+    const pr = $('fd-proto')?.value || 'auto';
+    const oldTxt = btn.textContent;
+    btn.disabled = true;
+    btn.textContent = m === 'cf_tunnel' ? '正在拉起隧道并探测...' : '正在连接并探测...';
+    try {
+      const res = await api('/__gateway/fixed-domain/connect', {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({ url: urlVal, mode: m, tunnel_token: tok, clear_token: clearTok, protocol: pr, auto_test: true }),
+      });
+      await loadFriend();
+      if (res.last_check && res.last_check.ok) {
+        toast(`固定域名已连接且测试通过 (${res.last_check.latency_ms}ms)`, 'ok');
+      } else {
+        toast('固定域名已保存，但连通性探测未通过，请查看下方排查提示', 'err');
+      }
+    } finally {
+      if ($('btn-fd-connect')) {
+        $('btn-fd-connect').disabled = false;
+        $('btn-fd-connect').textContent = oldTxt;
+      }
+    }
+  }, 'gateway'));
+
+  $('btn-fd-test')?.addEventListener('click', run(async () => {
+    const btn = $('btn-fd-test');
+    const urlVal = ($('fd-url')?.value || '').trim();
+    const oldTxt = btn.textContent;
+    btn.disabled = true;
+    btn.textContent = '探测中...';
+    try {
+      const res = await api('/__gateway/fixed-domain/test', {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify(urlVal ? { url: urlVal } : {}),
+      });
+      if ($('fd-result')) $('fd-result').innerHTML = renderFixedDomainCheckHtml(res.check);
+      if (res.check && res.check.ok) {
+        toast(`连通性测试通过 (${res.check.latency_ms}ms)`, 'ok');
+      } else {
+        toast('连通性测试未通过，请查看排查建议', 'err');
+      }
+    } finally {
+      if ($('btn-fd-test')) {
+        $('btn-fd-test').disabled = false;
+        $('btn-fd-test').textContent = oldTxt;
+      }
+    }
+  }, 'gateway'));
+
+  $('btn-fd-copy')?.addEventListener('click', () => {
+    const raw = ($('fd-url')?.value || data.url || '').trim().replace(/\/+$/, '');
+    if (!raw) {
+      toast('请先填写并连接固定域名', 'err');
+      return;
+    }
+    const norm = raw.startsWith('http://') || raw.startsWith('https://') ? raw : ('https://' + raw);
+    const apiUrl = norm.toLowerCase().endsWith('/v1') ? norm : (norm + '/v1');
+    copyTextValue(apiUrl, '已复制固定域名 API 地址: ' + apiUrl);
+  });
+
+  $('btn-fd-disconnect')?.addEventListener('click', run(async () => {
+    await api('/__gateway/fixed-domain/disconnect', { method: 'POST' });
+    await loadFriend();
+    toast('已断开并清除固定域名绑定', 'ok');
+  }, 'gateway'));
 }
 
 function renderInstaboxCard(ib) {

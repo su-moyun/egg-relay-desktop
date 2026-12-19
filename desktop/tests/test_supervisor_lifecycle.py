@@ -428,19 +428,44 @@ def test_supervisor_lifecycle_real_workers(tmp_path, monkeypatch):
         assert created.get("key")
         listed = supervisor.list_api_keys()
         assert [item.get("id") for item in listed] == [created["id"]]
+        purpose_created = supervisor.create_api_key(
+            "friend-with-purpose",
+            purpose="  Cherry Studio 专用  ",
+        )
+        assert purpose_created.get("id")
+        assert purpose_created.get("purpose") == "Cherry Studio 专用"
+        purpose_updated = supervisor.update_api_key(
+            int(purpose_created["id"]),
+            purpose="测试用途",
+        )
+        assert purpose_updated.get("purpose") == "测试用途"
+        assert supervisor.delete_api_key(int(purpose_created["id"])) is True
         toggled = supervisor.toggle_api_key(int(created["id"]))
         assert toggled.get("status") == 2
         updated = supervisor.update_api_key(
             int(created["id"]),
             name="friend-renamed",
             allow_web_search=False,
+            ttl_seconds=86400,
+            expire_action="renew_quota",
+            max_concurrency=5,
+            rate_limit_count=20,
+            rate_limit_window=60,
             model_mode="whitelist",
             allowed_models=["gemini-3.8-flash"],
         )
         assert updated.get("name") == "friend-renamed"
         assert updated.get("allow_web_search") is False
+        assert updated.get("ttl_seconds") == 86400
+        assert updated.get("expire_action") == "renew_quota"
+        assert updated.get("max_concurrency") == 5
+        assert updated.get("rate_limit_count") == 20
         assert updated.get("model_mode") == "whitelist"
         assert updated.get("allowed_models") == ["gemini-3.8-flash"]
+        quota_info = supervisor.get_key_quota(f"sk-{updated['key']}")
+        assert quota_info.get("success") is True
+        rotated = supervisor.rotate_api_key(int(created["id"]))
+        assert rotated.get("key") and rotated.get("key") != created.get("key")
         known_models = supervisor.list_known_models()
         assert isinstance(known_models, list)
         assert supervisor.delete_api_key(int(created["id"])) is True
@@ -692,3 +717,60 @@ def test_quick_tunnel_json_log_inspection_and_auto_http2_fallback(tmp_path, monk
     with pytest.raises(RuntimeError, match="429/1015"):
         supervisor.rotate_quick_tunnel("auto")
     assert len(rate_calls) == 1
+
+
+def test_supervisor_fixed_domain_and_slug_url_helpers(tmp_path, monkeypatch):
+    monkeypatch.setenv("EGG_RELAY_DATA_DIR", str(tmp_path / "data"))
+    paths = resolve_app_paths()
+    supervisor = RelaySupervisor(paths, settings=DesktopSettings(proxy_mode="direct"))
+
+    # 1. get_fixed_domain_status returns gateway payload or {} on error.
+    fd_payload = {
+        "success": True,
+        "url": "https://api.example.org",
+        "api_url": "https://api.example.org/v1",
+        "mode": "cf_tunnel",
+        "has_tunnel_token": True,
+        "last_check": {"ok": True, "latency_ms": 35},
+    }
+    monkeypatch.setattr(
+        supervisor,
+        "_gateway_json",
+        lambda method, path, **kwargs: fd_payload if path == "/__gateway/fixed-domain" else {},
+    )
+    assert supervisor.get_fixed_domain_status() == fd_payload
+
+    def _boom(*_args, **_kwargs):
+        raise RuntimeError("gateway offline")
+
+    monkeypatch.setattr(supervisor, "_gateway_json", _boom)
+    assert supervisor.get_fixed_domain_status() == {}
+    assert supervisor.get_slug_urls() == {"fixed_domain_url": "", "slug_url": ""}
+    assert supervisor.get_fixed_slug_url() == ""
+
+    # 2. get_slug_urls and get_fixed_slug_url prefer fixed_domain_url over legacy slug url.
+    monkeypatch.setattr(
+        supervisor,
+        "_gateway_json",
+        lambda method, path, **kwargs: {
+            "fixed_domain_url": "  https://fixed.example.org/v1  ",
+            "url": "  https://slug.example.org/v1  ",
+        },
+    )
+    assert supervisor.get_slug_urls() == {
+        "fixed_domain_url": "https://fixed.example.org/v1",
+        "slug_url": "https://slug.example.org/v1",
+    }
+    assert supervisor.get_fixed_slug_url() == "https://fixed.example.org/v1"
+
+    # 3. get_fixed_slug_url falls back to url when fixed_domain_url is empty.
+    monkeypatch.setattr(
+        supervisor,
+        "_gateway_json",
+        lambda method, path, **kwargs: {
+            "fixed_domain_url": "",
+            "url": "https://fallback-slug.example.org/v1",
+        },
+    )
+    assert supervisor.get_fixed_slug_url() == "https://fallback-slug.example.org/v1"
+

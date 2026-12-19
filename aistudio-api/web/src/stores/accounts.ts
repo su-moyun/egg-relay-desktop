@@ -161,10 +161,10 @@ export const useAccountsStore = defineStore('accounts', () => {
     try {
       const updated = await accountsApi.activate(id)
       activeAccount.value = updated
-      toast.success(`已成功激活账号: ${updated.name || updated.email || updated.id}`)
+      toast.success(`已重新验证并恢复账号: ${updated.name || updated.email || updated.id}`)
       await fetchAll()
     } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : '激活失败'
+      const msg = err instanceof Error ? err.message : '账号验证失败'
       toast.error(msg)
       await fetchAll()
     } finally {

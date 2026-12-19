@@ -854,10 +854,22 @@ def test_hub_error_log_path_extraction_and_copy_action(hub_env, monkeypatch):
     state = client.get("/api/desktop/state", headers=_AUTH).json()
     assert state["paths"]["logs_dir"] == str(paths.logs_dir)
     assert state["paths"]["quick_gw_log"] == str(paths.cloudflared_dir / "quick-gw.log")
+    assert state["paths"]["named_gw_log"] == str(paths.cloudflared_dir / "named-gw.log")
     assert state["paths"]["gateway_log"] == str(paths.logs_dir / "gateway.log")
     assert state["paths"]["aistudio_log"] == str(paths.logs_dir / "aistudio-api.log")
     assert state["paths"]["desktop_log"] == str(paths.logs_dir / "desktop.log")
     assert state["paths"]["supervisor_log"] == str(paths.logs_dir / "supervisor.log")
+
+    # Named tunnel / fixed-domain errors resolve to named_gw_log ahead of quick_gw_log.
+    for msg in (
+        "named-gw 启动失败",
+        "cf_tunnel 连接超时（隧道）",
+        "POST /__gateway/fixed-domain 失败",
+        "固定域名隧道未注册",
+    ):
+        assert hub_server.resolve_error_log_path(
+            msg, paths, category="tunnel"
+        ) == str(paths.cloudflared_dir / "named-gw.log")
 
     # 3. Error responses embed extracted log_path or fallback log_path.
     def fail_tunnel(*_args, **_kwargs):
@@ -921,6 +933,19 @@ def test_hub_diagnostic_export_sanitization_and_discord_txt(hub_env, tmp_path, m
     )
     gw_log = paths.logs_dir / "gateway.log"
     gw_log.write_text("gateway started ok\n", encoding="utf-8")
+    named_log = paths.cloudflared_dir / "named-gw.log"
+    named_log.write_text(
+        '{"level":"info","message":"named tunnel ready","tunnel_token":"eyJzdXBlci1zZWNyZXQtdG9rZW4ifQ=="}\n'
+        'TUNNEL_TOKEN=cf-env-secret-999 token=cf-kv-secret-888\n',
+        encoding="utf-8",
+    )
+    fake.get_fixed_domain_status = lambda: {
+        "url": "https://api.myfixed.example.com",
+        "api_url": "https://api.myfixed.example.com/v1",
+        "mode": "cf_tunnel",
+        "has_tunnel_token": True,
+        "last_check": {"ok": True, "latency_ms": 42},
+    }
 
     # Outside file must never be read even if passed as log_path.
     outside_secret = tmp_path / "outside-secret.log"
@@ -959,6 +984,12 @@ def test_hub_diagnostic_export_sanitization_and_discord_txt(hub_env, tmp_path, m
     assert exported_text == body["content"]
     assert "Requesting new quick Tunnel on trycloudflare.com" in exported_text
     assert "gateway started ok" in exported_text
+    assert "cloudflared/named-gw.log" in exported_text
+    assert "named tunnel ready" in exported_text
+    assert (
+        "固定域名连接: url=https://api.myfixed.example.com, mode=cf_tunnel, has_token=True, last_check.ok=True"
+        in exported_text
+    )
     # Secrets, cookies, tokens, and outside files must never appear.
     for forbidden in (
         "TOP_SECRET_OUTSIDE_DATA",
@@ -966,6 +997,9 @@ def test_hub_diagnostic_export_sanitization_and_discord_txt(hub_env, tmp_path, m
         "secret-sapi-456",
         "my-secret-bearer-token",
         "bbbbbbbbbbbbbbbb",
+        "eyJzdXBlci1zZWNyZXQtdG9rZW4ifQ==",
+        "cf-env-secret-999",
+        "cf-kv-secret-888",
         "sk-friend-secret-123456",
         "secret-query-val",
         "web-pw",
@@ -1054,3 +1088,222 @@ def test_hub_activate_endpoint_requires_auth_and_triggers_callback(tmp_path):
     finally:
         client.close()
         hub.stop()
+
+
+def test_hub_appearance_api_and_initial_html_sync(hub_env):
+    hub, fake, paths, client, opened = hub_env
+
+    # Initial page includes dark-mode toggle and empty initial appearance.
+    html0 = client.get("/").text
+    assert "btn-hub-theme" in html0
+    assert "window.__INITIAL_APPEARANCE__ = {};" in html0
+
+    # Hub toggle persists dark mode and flags pending sync for /admin.
+    r = client.post(
+        "/api/desktop/appearance",
+        headers=_AUTH,
+        json={"mode": "dark", "source": "hub"},
+    )
+    assert r.status_code == 200
+    assert r.json()["appearance"]["mode"] == "dark"
+    assert fake.settings.appearance["mode"] == "dark"
+    assert fake.settings.appearance["pending_admin_sync"] is True
+
+    state = client.get("/api/desktop/state", headers=_AUTH).json()
+    assert state["appearance"]["mode"] == "dark"
+    assert "pending_admin_sync" not in state["appearance"]
+
+    html_dark = client.get("/").text
+    assert '"mode": "dark"' in html_dark
+
+    # Admin sync clears pending_admin_sync while preserving custom appearance.
+    res_admin = hub.save_appearance(
+        {"mode": "light", "brandColor": "#16a34a", "bgMode": "solid", "bgColor": "#f8fafc"},
+        source="admin",
+    )
+    assert res_admin["appearance"]["mode"] == "light"
+    assert res_admin["appearance"]["brandColor"] == "#16a34a"
+    assert "pending_admin_sync" not in fake.settings.appearance
+
+
+def test_hub_key_metadata_rotate_and_copy_info(hub_env):
+    hub, fake, paths, client, opened = hub_env
+
+    # Extend stub supervisor with copy-info & rotate hooks cleanly for this test.
+    fake.quick_url = "https://demo-quick.trycloudflare.com"
+    fake.get_fixed_slug_url = lambda: "https://fixed-demo.example.com/v1"
+    fake.get_key_quota = lambda k: {
+        "default": 20,
+        "rows": [{"model": "gemini-4-helium", "quota": 50, "used": 2, "personal": True}],
+    }
+
+    def fake_rotate(token_id: int):
+        for item in fake.keys:
+            if int(item["id"]) == int(token_id):
+                item["key"] = f"sk-rotated-{token_id}"
+                return dict(item)
+        raise RuntimeError("密钥不存在")
+
+    fake.rotate_api_key = fake_rotate
+    kid = int(fake.keys[0]["id"])
+
+    # Update existing key with expiry + concurrency/rate limits.
+    r_upd = client.post(
+        "/api/desktop/keys/update",
+        headers=_AUTH,
+        json={
+            "id": kid,
+            "ttl_seconds": 86400,
+            "expire_action": "rotate_key",
+            "max_concurrency": 3,
+            "rate_limit_count": 30,
+            "rate_limit_window": 60,
+            "reset_timer": True,
+        },
+    )
+    assert r_upd.status_code == 200
+    assert r_upd.json()["key"]["ttl_seconds"] == 86400
+    assert r_upd.json()["key"]["expire_action"] == "rotate_key"
+    assert r_upd.json()["key"]["max_concurrency"] == 3
+    assert r_upd.json()["key"]["rate_limit_count"] == 30
+
+    # purpose on update is trimmed/normalized.
+    r_purpose = client.post(
+        "/api/desktop/keys/update",
+        headers=_AUTH,
+        json={"id": kid, "purpose": "  朋友A酒馆专用  "},
+    )
+    assert r_purpose.status_code == 200
+    assert r_purpose.json()["key"]["purpose"] == "朋友A酒馆专用"
+    assert ("update_api_key", kid, {"purpose": "朋友A酒馆专用"}) in fake.calls
+
+    # Copy info merges quick tunnel, fixed slug, local URL, and live quota.
+    r_copy = client.get(
+        "/api/desktop/keys/copy-info?key=sk-test",
+        headers=_AUTH,
+    )
+    assert r_copy.status_code == 200
+    copy_body = r_copy.json()
+    values = [u["value"] for u in copy_body["urls"]]
+    assert values == [
+        "https://fixed-demo.example.com/v1",
+        "https://demo-quick.trycloudflare.com/v1",
+        "http://127.0.0.1:13001/v1",
+    ]
+    assert copy_body["quota"]["default"] == 20
+
+    # When supervisor provides get_slug_urls(), ordering matches Web /admin copy modal:
+    # fixed domain -> quick tunnel -> slug domain (if distinct) -> local gateway.
+    fake.get_slug_urls = lambda: {
+        "fixed_domain_url": "https://own-fixed.example.com/v1",
+        "slug_url": "https://slug-demo.example.com/v1",
+    }
+    r_copy_slugs = client.get(
+        "/api/desktop/keys/copy-info?key=sk-test",
+        headers=_AUTH,
+    )
+    assert r_copy_slugs.status_code == 200
+    slug_urls = r_copy_slugs.json()["urls"]
+    assert [u["value"] for u in slug_urls] == [
+        "https://own-fixed.example.com/v1",
+        "https://demo-quick.trycloudflare.com/v1",
+        "https://slug-demo.example.com/v1",
+        "http://127.0.0.1:13001/v1",
+    ]
+    assert slug_urls[0]["label"].startswith("固定域名地址:")
+    assert slug_urls[1]["label"].startswith("临时隧道地址:")
+    assert slug_urls[2]["label"].startswith("前缀域名地址:")
+    assert slug_urls[3]["label"].startswith("本机地址:")
+
+    # Rotate endpoint updates the key cleanly.
+    r_rot = client.post("/api/desktop/keys/rotate", headers=_AUTH, json={"id": kid})
+    assert r_rot.status_code == 200
+    assert r_rot.json()["key"]["key"] == f"sk-rotated-{kid}"
+
+    # Invalid expire_action rejected with 400.
+    assert (
+        client.post(
+            "/api/desktop/keys/update",
+            headers=_AUTH,
+            json={"id": kid, "expire_action": "bad"},
+        ).status_code
+        == 400
+    )
+
+    html = client.get("/").text
+    assert "hub-copy-modal" in html
+    assert "自助查额度 (/my) 与用法" in html
+    assert "立即换新密钥" in html
+    assert "/api/desktop/keys/copy-info" in html
+    assert "/api/desktop/keys/rotate" in html
+    assert "自有固定域名连接口" in html
+    assert "/__gateway/guide/cf-worker" in html
+    assert "CF_WORKER_FIXED_URL_GUIDE.md" in html
+    assert "固定域名入口" in html
+
+    # Hub HTML includes purpose inputs for create and edit forms.
+    assert 'id="key-purpose"' in html
+    assert "edit-key-purpose-" in html
+
+    # New-key expire action only offers delete / rotate_key (no renew_quota).
+    create_expire_select = re.search(
+        r'<select id="create-key-expire-action">(.*?)</select>', html, re.S
+    )
+    assert create_expire_select is not None
+    create_expire_html = create_expire_select.group(1)
+    assert re.findall(r'value="([^"]+)"', create_expire_html) == [
+        "delete",
+        "rotate_key",
+    ]
+    assert "renew_quota" not in create_expire_html
+
+    # Edit form keeps legacy renew_quota option only for old saved settings.
+    assert re.search(
+        r'\(expAct === "renew_quota" \? \'<option value="renew_quota" selected>兼容旧设置',
+        html,
+    )
+
+    # Copy info includes quota refresh rule and updated /my usage wording.
+    assert re.search(r'"额度刷新: "\s*\+\s*fmtHubRefreshRuleText\(', html)
+    assert "自助查额度与用法:" in html
+
+    # Creating with purpose uses kwargs; legacy name-only signature stays supported.
+    original_create = fake.create_api_key
+
+    def create_with_purpose(name, **kwargs):
+        new_id = max((int(item["id"]) for item in fake.keys), default=0) + 1
+        item = {
+            "id": new_id,
+            "name": name,
+            "key": f"sk-{name}-{new_id}",
+            "status": 1,
+            **kwargs,
+        }
+        fake.keys.append(item)
+        fake.calls.append(("create_api_key", name, dict(kwargs)))
+        return dict(item)
+
+    fake.create_api_key = create_with_purpose
+    try:
+        r_create = client.post(
+            "/api/desktop/keys/create",
+            headers=_AUTH,
+            json={"name": "朋友B", "purpose": "  朋友A酒馆专用  "},
+        )
+        assert r_create.status_code == 200
+        assert r_create.json()["key"]["purpose"] == "朋友A酒馆专用"
+        assert (
+            "create_api_key",
+            "朋友B",
+            {"purpose": "朋友A酒馆专用"},
+        ) in fake.calls
+    finally:
+        fake.create_api_key = original_create
+
+    r_legacy_create = client.post(
+        "/api/desktop/keys/create",
+        headers=_AUTH,
+        json={"name": "旧签名兼容"},
+    )
+    assert r_legacy_create.status_code == 200
+    assert ("create_api_key", "旧签名兼容") in fake.calls

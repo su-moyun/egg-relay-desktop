@@ -173,8 +173,16 @@ def is_model_allowed(tok: dict[str, Any] | None, model: object) -> bool:
     return base.lower() in allowed_low
 
 
+def normalize_purpose(raw: object) -> str:
+    """规范化可选的密钥用途/备注说明（默认空字符串，限制最长 120 字）。"""
+    if raw is None or isinstance(raw, bool):
+        return ""
+    return str(raw).strip()[:120]
+
+
 def _format_token(it: dict[str, Any]) -> dict[str, Any]:
     out = dict(it)
+    out["purpose"] = normalize_purpose(out.get("purpose"))
     out.setdefault("allow_web_search", True)
     out["ttl_seconds"] = _as_optional_int(out.get("ttl_seconds"))
     out["expires_at"] = _as_optional_int(out.get("expires_at"))
@@ -418,6 +426,7 @@ def get(token_id: int, *, now: float | None = None) -> dict[str, Any] | None:
 def create(
     name: str,
     *,
+    purpose: object = "",
     ttl_seconds: object = None,
     expires_at: object = None,
     expire_action: object = "delete",
@@ -441,6 +450,7 @@ def create(
         item = {
             "id": tid,
             "name": clean_name,
+            "purpose": normalize_purpose(purpose),
             "key": secrets.token_hex(24),
             "status": 1,
             "allow_web_search": bool(allow_web_search),
@@ -464,6 +474,7 @@ def update(
     token_id: int,
     *,
     name: object = _UNSET,
+    purpose: object = _UNSET,
     ttl_seconds: object = _UNSET,
     expires_at: object = _UNSET,
     expire_action: object = _UNSET,
@@ -477,7 +488,7 @@ def update(
     reset_timer: bool = False,
     now: float | None = None,
 ) -> dict[str, Any] | None:
-    """更新密钥备注、有效期、到期策略、状态、并发限流或搜索权限。"""
+    """更新密钥备注、用途说明、有效期、到期策略、状态、并发限流或搜索权限。"""
     sweep_expired(now=now)
     cur_ts = int(time.time() if now is None else float(now))
     with _LOCK:
@@ -488,6 +499,8 @@ def update(
                 clean = str(name or "").strip()
                 if clean:
                     it["name"] = clean
+            if purpose is not _UNSET:
+                it["purpose"] = normalize_purpose(purpose)
             if expire_action is not _UNSET:
                 it["expire_action"] = normalize_expire_action(expire_action)
             if allow_web_search is not _UNSET and isinstance(allow_web_search, bool):
@@ -581,6 +594,7 @@ def seed_for_test(
     name: str = "test-key",
     status: int = 1,
     *,
+    purpose: object = "",
     ttl_seconds: int | None = None,
     expires_at: int | None = None,
     expire_action: str = "delete",
@@ -602,6 +616,7 @@ def seed_for_test(
         for it in _TOKENS:
             if it.get("key") == raw:
                 it["name"] = name
+                it["purpose"] = normalize_purpose(purpose)
                 it["status"] = status
                 it["ttl_seconds"] = ttl
                 it["expires_at"] = exp
@@ -618,6 +633,7 @@ def seed_for_test(
         item = {
             "id": tid,
             "name": name,
+            "purpose": normalize_purpose(purpose),
             "key": raw,
             "status": status,
             "allow_web_search": True,
