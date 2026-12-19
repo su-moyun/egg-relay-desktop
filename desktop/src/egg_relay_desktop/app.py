@@ -91,6 +91,7 @@ class EggRelayApp:
             on_login_complete=self._on_login_complete,
             on_open_admin=self._on_open_admin_request,
             on_activate=self.activate_window,
+            on_request_exit=self.request_exit,
         )
         self._single_instance = (
             single_instance

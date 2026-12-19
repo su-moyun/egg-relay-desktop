@@ -11,7 +11,13 @@ from typing import Final
 
 APP_NAME: Final = "Egg Relay"
 APP_SLUG: Final = "egg-relay"
-APP_VERSION: Final = "0.1.3"
+APP_VERSION: Final = "0.1.4"
+
+# In-app updater defaults (public GitHub Releases)
+UPDATE_REPO: Final = "su-moyun/egg-relay-desktop"
+UPDATE_PORTABLE_ASSET: Final = "EggRelay-win-x64-portable.zip"
+UPDATE_INSTALLER_ASSET: Final = "EggRelay-Setup-win-x64.exe"
+UPDATE_CHECKSUMS_ASSET: Final = "SHA256SUMS.txt"
 
 # Data directory resolution
 EGG_RELAY_DATA_DIR_ENV: Final = "EGG_RELAY_DATA_DIR"

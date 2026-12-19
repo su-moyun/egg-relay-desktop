@@ -24,6 +24,7 @@ import subprocess
 import sys
 import threading
 import time
+import webbrowser
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable, Mapping
@@ -45,6 +46,11 @@ from .config_init import (
     save_desktop_settings,
 )
 from .constants import APP_NAME, APP_SLUG, APP_VERSION
+from .updater import (
+    UpdateManager,
+    is_allowed_page_url,
+    normalize_version_label,
+)
 from .cookie_capture import (
     DEFAULT_NAME_PREFIX,
     EdgeCdpCapture,
@@ -561,6 +567,8 @@ class HubServer:
         on_login_complete: Callable[[dict[str, Any]], None] | None = None,
         on_open_admin: Callable[[str], None] | None = None,
         on_activate: Callable[[], None] | None = None,
+        on_request_exit: Callable[[], None] | None = None,
+        updater: UpdateManager | Any | None = None,
         login_poll_interval: float = 2.0,
     ) -> None:
         self.paths = paths or resolve_app_paths()
@@ -576,6 +584,12 @@ class HubServer:
         self.on_login_complete = on_login_complete
         self.on_open_admin = on_open_admin
         self.on_activate = on_activate
+        self.on_request_exit = on_request_exit
+        self._updater = updater or UpdateManager(
+            self.paths,
+            settings_getter=self._current_settings,
+            current_version=APP_VERSION,
+        )
         self.login_poll_interval = float(login_poll_interval)
 
         self._login_gate = threading.Lock()
@@ -853,6 +867,7 @@ class HubServer:
             "start_page": settings.start_page,
             "extension_dir": str(extension_dir) if extension_dir else "",
             "paths": build_desktop_log_paths(self.paths),
+            "update": self._updater.snapshot(),
             "login": self.login_status(),
             "errors": errors,
         }
@@ -1336,6 +1351,54 @@ class HubServer:
             raise LookupError("密钥不存在")
         return {"ok": True, "id": token_id, "message": "密钥已删除"}
 
+    # ------------------------------------------------------------------ updates
+
+    def check_update(self) -> dict[str, Any]:
+        snap = self._updater.check()
+        return {
+            "ok": True,
+            "update": snap,
+            "message": str(snap.get("message") or "检查更新完成"),
+        }
+
+    def apply_update(self) -> dict[str, Any]:
+        snap = self._updater.start_apply(on_request_exit=self.on_request_exit)
+        return {
+            "ok": True,
+            "update": snap,
+            "message": str(snap.get("message") or "已开始下载更新"),
+        }
+
+    def skip_update(self, body: Mapping[str, Any]) -> dict[str, Any]:
+        version = normalize_version_label(str(body.get("version") or ""))
+        if not version:
+            raise ValueError("缺少要跳过的版本号")
+        with self._state_lock:
+            settings = DesktopSettings.from_dict(self._current_settings().to_dict())
+            settings.skipped_update_version = version
+            settings = settings.normalized()
+            save_desktop_settings(self.paths, settings)
+            self._settings = settings
+            sup_settings = getattr(self.supervisor, "settings", None)
+            if isinstance(sup_settings, DesktopSettings):
+                sup_settings.skipped_update_version = version
+        return {
+            "ok": True,
+            "skipped_update_version": version,
+            "message": f"已跳过 v{version}",
+        }
+
+    def open_release_page(self, body: Mapping[str, Any]) -> dict[str, Any]:
+        snap = self._updater.snapshot()
+        info = snap.get("info") if isinstance(snap.get("info"), Mapping) else {}
+        url = str(body.get("url") or info.get("release_url") or "").strip()
+        if not url:
+            url = "https://github.com/su-moyun/egg-relay-desktop/releases"
+        if not is_allowed_page_url(url):
+            raise ValueError("仅允许打开官方 Releases 页面")
+        webbrowser.open(url)
+        return {"ok": True, "url": url, "message": "已在浏览器打开下载页面"}
+
     # ------------------------------------------------------------------ actions
 
     def open_folder(self, target: str) -> dict[str, Any]:
@@ -1561,7 +1624,9 @@ class HubServer:
         @app.get("/")
         async def _index() -> HTMLResponse:
             token = self.ensure_token()
-            html = _HUB_HTML.replace("__HUB_TOKEN__", token)
+            html = _HUB_HTML.replace("__HUB_TOKEN__", token).replace(
+                "__APP_VERSION__", APP_VERSION
+            )
             return HTMLResponse(
                 html,
                 headers={
@@ -1863,6 +1928,59 @@ class HubServer:
                     str(exc), status_code=500, error="activate_error"
                 )
 
+        @app.post("/api/desktop/update/check")
+        async def _update_check() -> Any:
+            try:
+                return await run_in_threadpool(self.check_update)
+            except Exception as exc:  # noqa: BLE001
+                return self._json_error(
+                    str(exc), status_code=500, error="update_check_error"
+                )
+
+        @app.post("/api/desktop/update/apply")
+        async def _update_apply() -> Any:
+            try:
+                return await run_in_threadpool(self.apply_update)
+            except RuntimeError as exc:
+                return self._json_error(str(exc), status_code=400, error="update_apply_error")
+            except Exception as exc:  # noqa: BLE001
+                return self._json_error(
+                    str(exc), status_code=500, error="update_apply_error"
+                )
+
+        @app.post("/api/desktop/update/skip")
+        async def _update_skip(request: Request) -> Any:
+            try:
+                body = await self._read_json(request)
+            except ValueError as exc:
+                return self._json_error(str(exc))
+            try:
+                return await run_in_threadpool(self.skip_update, body)
+            except ValueError as exc:
+                return self._json_error(str(exc))
+            except Exception as exc:  # noqa: BLE001
+                return self._json_error(
+                    str(exc), status_code=500, error="update_skip_error"
+                )
+
+        @app.post("/api/desktop/update/open-release")
+        async def _update_open_release(request: Request) -> Any:
+            raw_body = await request.body()
+            body: dict[str, Any] = {}
+            if raw_body.strip():
+                try:
+                    body = await self._read_json(request)
+                except ValueError as exc:
+                    return self._json_error(str(exc))
+            try:
+                return await run_in_threadpool(self.open_release_page, body)
+            except ValueError as exc:
+                return self._json_error(str(exc))
+            except Exception as exc:  # noqa: BLE001
+                return self._json_error(
+                    str(exc), status_code=500, error="update_open_error"
+                )
+
         return app
 
     # ------------------------------------------------------------------ lifecycle
@@ -2127,6 +2245,16 @@ textarea { resize: vertical; font-family: ui-monospace, Consolas, monospace; }
   .err-mini-btn { background: rgba(15, 23, 42, .6); color: #fecaca; border-color: rgba(248, 113, 113, .4); }
   .err-mini-btn:hover { background: rgba(153, 27, 27, .45); }
 }
+.update-banner {
+  margin-bottom: 18px; padding: 14px 16px; border-radius: var(--radius);
+  border: 1px solid rgba(37, 99, 235, .28); background: rgba(37, 99, 235, .08);
+  box-shadow: var(--shadow);
+}
+.update-banner.err { border-color: rgba(220, 38, 38, .35); background: rgba(220, 38, 38, .08); }
+.update-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
+.update-notes { margin: 8px 0 0; font-size: 12.5px; color: var(--muted); white-space: pre-wrap; max-height: 110px; overflow: auto; }
+.update-bar { height: 6px; border-radius: 999px; background: rgba(37, 99, 235, .18); margin-top: 10px; overflow: hidden; }
+.update-bar > span { display: block; height: 100%; background: var(--primary); transition: width .2s ease; }
 footer { text-align: center; color: var(--muted); font-size: 12px; margin-top: 26px; }
 </style>
 </head>
@@ -2138,10 +2266,13 @@ footer { text-align: center; color: var(--muted); font-size: 12px; margin-top: 2
       <p class="sub">几步完成 Google 账号接入、网络代理设置与朋友密钥分发，无需懂技术。</p>
     </div>
     <div class="hero-actions">
+      <span id="app-ver-pill" class="pill">v__APP_VERSION__</span>
       <span id="svc-pill" class="pill">正在读取状态...</span>
+      <button class="btn ghost" id="btn-check-update" onclick="checkUpdate(true)">检查更新</button>
       <button class="btn ghost" onclick="refreshState()">刷新状态</button>
     </div>
   </header>
+  <section id="update-banner" class="update-banner hidden"></section>
 
   <main class="grid">
     <section class="card span2">
@@ -2237,7 +2368,7 @@ footer { text-align: center; color: var(--muted); font-size: 12px; margin-top: 2
 <div id="toast" class="toast"></div>
 <script>
 const HUB_TOKEN = "__HUB_TOKEN__";
-const pageState = { data: null, login: null, loginTimer: null, loginWasRunning: false, lastSuccessShown: false, editingKeyId: null, confirmDeleteKeyId: null };
+const pageState = { data: null, login: null, loginTimer: null, loginWasRunning: false, lastSuccessShown: false, editingKeyId: null, confirmDeleteKeyId: null, updateTimer: null, forceShowUpdate: false };
 
 function $(id) { return document.getElementById(id); }
 function esc(value) {
@@ -2501,6 +2632,10 @@ async function refreshState() {
 }
 
 function renderState(data) {
+  const appInfo = data.app || {};
+  const verPill = $("app-ver-pill");
+  if (verPill && appInfo.version) { verPill.textContent = "v" + String(appInfo.version); }
+  if (data.update) { renderUpdateBanner(data.update); }
   const svc = data.services || {};
   const pill = $("svc-pill");
   pill.textContent = svc.running ? "服务运行中" : "服务未就绪";
@@ -2985,8 +3120,134 @@ async function openAdmin() {
   }
 }
 
+function formatBytes(bytes) {
+  const n = Number(bytes || 0);
+  if (n <= 0) { return ""; }
+  if (n >= 1048576) { return (n / 1048576).toFixed(1) + " MB"; }
+  if (n >= 1024) { return (n / 1024).toFixed(0) + " KB"; }
+  return n + " B";
+}
+function stopUpdatePolling() {
+  if (pageState.updateTimer) {
+    clearTimeout(pageState.updateTimer);
+    pageState.updateTimer = null;
+  }
+}
+function scheduleUpdatePolling() {
+  stopUpdatePolling();
+  pageState.updateTimer = setTimeout(function () { refreshState(); }, 1000);
+}
+function renderUpdateBanner(upd) {
+  const box = $("update-banner");
+  if (!box || !upd) { return; }
+  const status = String(upd.status || "idle");
+  const info = upd.info || null;
+  const mode = String(upd.install_mode || "source");
+  const modeLabel = mode === "portable" ? "便携版无损替换（保留 EggRelayData）" : (mode === "installer" ? "安装版静默升级" : "源码运行模式（请通过 git pull 更新）");
+  const hasUpdate = Boolean(info && info.has_update);
+  const skipped = Boolean(info && info.skipped);
+
+  if (status === "downloading" || status === "applying") {
+    const pct = Math.max(0, Math.min(100, Number(upd.percent || 0)));
+    box.className = "update-banner";
+    box.innerHTML =
+      '<div class="update-head"><b>' + esc(upd.message || "正在更新...") + '</b>' +
+      '<span class="small">' + esc(modeLabel) + '</span></div>' +
+      '<div class="update-bar"><span style="width:' + pct + '%"></span></div>';
+    scheduleUpdatePolling();
+    return;
+  }
+  stopUpdatePolling();
+
+  if (status === "error" && pageState.forceShowUpdate) {
+    box.className = "update-banner err";
+    box.innerHTML =
+      '<div class="update-head"><b>更新失败：' + esc(upd.error || upd.message || "未知错误") + '</b>' +
+      '<div class="key-actions">' +
+      '<button class="btn sm" onclick="openReleasePage()">打开下载页</button>' +
+      '<button class="btn sm ghost" onclick="hideUpdateBanner()">关闭</button>' +
+      '</div></div>';
+    return;
+  }
+
+  if (!hasUpdate || (skipped && !pageState.forceShowUpdate)) {
+    box.className = "update-banner hidden";
+    box.innerHTML = "";
+    return;
+  }
+
+  const sizeText = formatBytes(info.asset_size);
+  const canApply = mode !== "source" && Boolean(info.download_url) && Boolean(info.checksums_url);
+  box.className = "update-banner";
+  box.innerHTML =
+    '<div class="update-head">' +
+      '<div><b>发现新版本 v' + esc(info.latest_version || "") + '</b>' +
+      ' <span class="small">（当前 v' + esc(info.current_version || upd.current_version || "") + ' · ' + esc(modeLabel) + (sizeText ? " · " + esc(sizeText) : "") + '）</span></div>' +
+      '<div class="key-actions">' +
+        (canApply ? '<button class="btn sm primary" onclick="applyUpdate()">立即更新并重启</button>' : '') +
+        '<button class="btn sm" onclick="openReleasePage()">打开下载页</button>' +
+        '<button class="btn sm ghost" data-ver="' + esc(info.latest_version || "") + '" onclick="skipUpdate(this.dataset.ver)">跳过此版本</button>' +
+      '</div>' +
+    '</div>' +
+    (info.notes ? '<div class="update-notes">' + esc(info.notes) + '</div>' : '');
+}
+function hideUpdateBanner() {
+  pageState.forceShowUpdate = false;
+  const box = $("update-banner");
+  if (box) { box.className = "update-banner hidden"; box.innerHTML = ""; }
+}
+async function checkUpdate(manual) {
+  const btn = $("btn-check-update");
+  if (manual && btn) { btn.disabled = true; btn.textContent = "检查中..."; }
+  try {
+    const result = await api("/api/desktop/update/check", {});
+    const upd = result.update || {};
+    if (manual) { pageState.forceShowUpdate = true; }
+    renderUpdateBanner(upd);
+    if (manual) {
+      toast(result.message || "检查完成", "ok");
+    }
+  } catch (err) {
+    if (manual) {
+      pageState.forceShowUpdate = true;
+      showErrorToast(err, "desktop");
+    }
+  } finally {
+    if (manual && btn) { btn.disabled = false; btn.textContent = "检查更新"; }
+  }
+}
+async function applyUpdate() {
+  pageState.forceShowUpdate = true;
+  try {
+    const result = await api("/api/desktop/update/apply", {});
+    if (result.update) { renderUpdateBanner(result.update); }
+    toast(result.message || "已开始下载更新包并校验 SHA-256", "ok");
+  } catch (err) {
+    showErrorToast(err, "desktop");
+  }
+}
+async function skipUpdate(version) {
+  try {
+    const result = await api("/api/desktop/update/skip", { version: version });
+    pageState.forceShowUpdate = false;
+    hideUpdateBanner();
+    toast(result.message || "已跳过此版本", "ok");
+  } catch (err) {
+    showErrorToast(err, "desktop");
+  }
+}
+async function openReleasePage() {
+  try {
+    const info = pageState.data && pageState.data.update && pageState.data.update.info;
+    await api("/api/desktop/update/open-release", { url: (info && info.release_url) || "" });
+  } catch (err) {
+    showErrorToast(err, "desktop");
+  }
+}
+
 refreshState();
 loadLoginStatus();
+setTimeout(function () { checkUpdate(false); }, 2500);
 setInterval(function () {
   if (!pageState.loginWasRunning) { refreshState(); }
 }, 8000);

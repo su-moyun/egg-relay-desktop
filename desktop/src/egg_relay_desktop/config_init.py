@@ -67,6 +67,7 @@ class DesktopSettings:
     minimize_to_tray: bool = True
     cloudflared_protocol: str = "auto"
     cloudflared_proxy_mode: str = "direct"
+    skipped_update_version: str = ""
 
     def normalized(self) -> DesktopSettings:
         """Return a copy with out-of-range enum values reset to defaults."""
@@ -82,6 +83,7 @@ class DesktopSettings:
             minimize_to_tray=bool(self.minimize_to_tray),
             cloudflared_protocol=protocol,
             cloudflared_proxy_mode=cf_proxy_mode,
+            skipped_update_version=str(self.skipped_update_version or "").strip(),
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -95,6 +97,7 @@ class DesktopSettings:
             "minimize_to_tray": normalized.minimize_to_tray,
             "cloudflared_protocol": normalized.cloudflared_protocol,
             "cloudflared_proxy_mode": normalized.cloudflared_proxy_mode,
+            "skipped_update_version": normalized.skipped_update_version,
         }
 
     @classmethod
@@ -119,6 +122,10 @@ class DesktopSettings:
             cloudflared_proxy_mode=normalize_cloudflared_proxy_mode(
                 data.get("cloudflared_proxy_mode", defaults.cloudflared_proxy_mode)
             ),
+            skipped_update_version=str(
+                data.get("skipped_update_version", defaults.skipped_update_version)
+                or ""
+            ).strip(),
         ).normalized()
 
 
