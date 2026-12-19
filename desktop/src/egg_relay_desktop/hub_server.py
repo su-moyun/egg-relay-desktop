@@ -33,7 +33,7 @@ from urllib.parse import urlsplit
 import httpx
 import uvicorn
 from fastapi import FastAPI, Request
-from fastapi.responses import HTMLResponse, JSONResponse
+from fastapi.responses import HTMLResponse, JSONResponse, Response
 from starlette.concurrency import run_in_threadpool
 
 from .config_init import (
@@ -1639,6 +1639,21 @@ class HubServer:
         async def _health() -> dict[str, Any]:
             return {"ok": True, "app": APP_SLUG}
 
+        @app.get("/icon.png")
+        async def _icon_png() -> Response:
+            icon_path = self.paths.icon_png
+            if icon_path is None:
+                return Response(status_code=404)
+            try:
+                data = Path(icon_path).read_bytes()
+            except OSError:
+                return Response(status_code=404)
+            return Response(
+                content=data,
+                media_type="image/png",
+                headers={"Cache-Control": "public, max-age=3600"},
+            )
+
         @app.get("/api/desktop/state")
         async def _state() -> Any:
             try:
@@ -2080,6 +2095,7 @@ _HUB_HTML = """<!DOCTYPE html>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Egg Relay 快捷助手</title>
+<link rel="icon" type="image/png" href="/icon.png">
 <style>
 :root {
   color-scheme: light dark;
@@ -2122,9 +2138,8 @@ body {
 .hero { display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; margin-bottom: 22px; }
 .brand { display: flex; align-items: center; gap: 12px; }
 .logo {
-  width: 42px; height: 42px; border-radius: 12px; display: grid; place-items: center;
-  background: linear-gradient(135deg, #4f8ef7, #1d4ed8); color: #fff; font-size: 22px;
-  box-shadow: 0 6px 18px rgba(37, 99, 235, .35);
+  width: 42px; height: 42px; border-radius: 11px; display: block; object-fit: cover;
+  box-shadow: 0 6px 18px rgba(37, 99, 235, .28);
 }
 h1 { font-size: 22px; margin: 0; letter-spacing: .3px; }
 .sub { margin: 6px 0 0; color: var(--muted); font-size: 14px; }
@@ -2262,7 +2277,7 @@ footer { text-align: center; color: var(--muted); font-size: 12px; margin-top: 2
 <div class="wrap">
   <header class="hero">
     <div>
-      <div class="brand"><span class="logo">🥚</span><h1>Egg Relay 快捷助手</h1></div>
+      <div class="brand"><img class="logo" src="/icon.png" alt="Egg Relay"><h1>Egg Relay 快捷助手</h1></div>
       <p class="sub">几步完成 Google 账号接入、网络代理设置与朋友密钥分发，无需懂技术。</p>
     </div>
     <div class="hero-actions">

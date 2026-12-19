@@ -487,6 +487,11 @@ def test_hub_keys_tunnel_wizard_and_tool_actions(hub_env, monkeypatch):
     assert "startEditKey(" in html
     assert "askDeleteKey(" in html
     assert "confirmDeleteKey(" in html
+    assert "🥚" not in html
+    assert 'src="/icon.png"' in html
+    icon_resp = client.get("/icon.png")
+    assert icon_resp.status_code == 200
+    assert icon_resp.headers["content-type"].startswith("image/png")
 
     # Tunnel start/stop delegates to supervisor and reflects in state.
     r = client.post("/api/desktop/tunnel/start", headers=_AUTH, json={})
