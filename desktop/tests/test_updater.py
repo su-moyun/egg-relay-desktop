@@ -5,6 +5,10 @@ from __future__ import annotations
 import hashlib
 import io
 import json
+import os
+import subprocess
+import sys
+import time
 import zipfile
 from pathlib import Path
 from typing import Any
@@ -303,6 +307,28 @@ def test_safe_extract_and_stage_portable_and_installer(tmp_path: Path):
         log_path=paths.logs_dir / "updater.log",
     )
     assert "Start-Process -FilePath $targetExe" in port_script
+    assert "Rename-WithRetry" in port_script
+    assert "_PYI_|_MEIPASS" in port_script
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows-only PowerShell spawn check")
+def test_spawn_detached_powershell_executes_script(tmp_path: Path):
+    from egg_relay_desktop.updater import _spawn_detached_powershell
+
+    marker = tmp_path / "spawn_ok.txt"
+    ps1 = tmp_path / "probe.ps1"
+    ps1.write_text(
+        "Start-Sleep -Milliseconds 300\r\n"
+        + f"Set-Content -Path '{str(marker).replace(chr(39), chr(39)*2)}' -Value 'OK' -Encoding UTF8\r\n",
+        encoding="utf-8-sig",
+    )
+    _spawn_detached_powershell(ps1)
+    deadline = time.monotonic() + 10.0
+    while time.monotonic() < deadline:
+        if marker.is_file() and "OK" in marker.read_text(encoding="utf-8-sig"):
+            return
+        time.sleep(0.1)
+    pytest.fail("Detached PowerShell script did not execute and write marker file")
 
 
 def test_hub_update_endpoints_and_ui(tmp_path: Path, monkeypatch):

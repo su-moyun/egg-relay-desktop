@@ -69,6 +69,28 @@ def _ps_quote(value: str | Path) -> str:
     return "'" + str(value).replace("'", "''") + "'"
 
 
+_PYI_ENV_EXACT = frozenset({"_MEIPASS", "_MEIPASS2", "TCL_LIBRARY", "TK_LIBRARY"})
+
+
+def _clean_updater_env() -> dict[str, str]:
+    """Return environment dict stripped of PyInstaller-inherited variables."""
+    cleaned: dict[str, str] = {}
+    for key, value in os.environ.items():
+        upper = key.upper()
+        if upper in _PYI_ENV_EXACT or upper.startswith(("_PYI_", "_MEIPASS")):
+            continue
+        cleaned[key] = value
+    return cleaned
+
+
+def _find_powershell_exe() -> str:
+    sys_root = (os.environ.get("SystemRoot") or r"C:\Windows").strip()
+    candidate = Path(sys_root) / "System32" / "WindowsPowerShell" / "v1.0" / "powershell.exe"
+    if candidate.is_file():
+        return str(candidate)
+    return shutil.which("powershell.exe") or "powershell.exe"
+
+
 def parse_version(raw: str) -> tuple[tuple[int, ...], int, str]:
     """Parse a semver-like string into a comparable tuple.
 
@@ -539,7 +561,16 @@ def build_portable_apply_script(
             "function Write-Log([string]$msg) {",
             "  try { Add-Content -Path $logPath -Value ((Get-Date -Format 'yyyy-MM-dd HH:mm:ss') + ' ' + $msg) -Encoding UTF8 } catch {}",
             "}",
+            "function Rename-WithRetry([string]$srcPath, [string]$newName) {",
+            "  for ($r = 0; $r -lt 10; $r++) {",
+            "    try { Rename-Item -Path $srcPath -NewName $newName -ErrorAction Stop; return } catch {",
+            "      if ($r -eq 9) { throw }",
+            "      Start-Sleep -Milliseconds 350",
+            "    }",
+            "  }",
+            "}",
             "try {",
+            "  Get-ChildItem Env: -ErrorAction SilentlyContinue | Where-Object { $_.Name -match '^(_PYI_|_MEIPASS|TCL_LIBRARY$|TK_LIBRARY$)' } | ForEach-Object { Remove-Item ('Env:' + $_.Name) -ErrorAction SilentlyContinue }",
             "  $logDir = Split-Path -Parent $logPath",
             "  if ($logDir -and -not (Test-Path $logDir)) { New-Item -ItemType Directory -Force -Path $logDir | Out-Null }",
             "  Write-Log ('Updater started: target=' + $target + ' waitPid=' + $waitPid)",
@@ -555,6 +586,8 @@ def build_portable_apply_script(
             "  if ($stillLeft) {",
             "    foreach ($p in $stillLeft) { try { Stop-Process -Id $p.ProcessId -Force -ErrorAction SilentlyContinue } catch {} }",
             "    Start-Sleep -Milliseconds 600",
+            "  } else {",
+            "    Start-Sleep -Milliseconds 300",
             "  }",
             "  $stagedExe = Join-Path $staged $exeName",
             "  $stagedInternal = Join-Path $staged '_internal'",
@@ -568,8 +601,8 @@ def build_portable_apply_script(
             "  if (Test-Path $bakInternal) { Remove-Item -Recurse -Force $bakInternal -ErrorAction SilentlyContinue }",
             "  if (Test-Path $bakExe) { Remove-Item -Force $bakExe -ErrorAction SilentlyContinue }",
             "  try {",
-            "    if (Test-Path $targetInternal) { Rename-Item -Path $targetInternal -NewName '_internal.prev' }",
-            "    if (Test-Path $targetExe) { Rename-Item -Path $targetExe -NewName ($exeName + '.prev') }",
+            "    if (Test-Path $targetInternal) { Rename-WithRetry $targetInternal '_internal.prev' }",
+            "    if (Test-Path $targetExe) { Rename-WithRetry $targetExe ($exeName + '.prev') }",
             "    Copy-Item -Recurse -Force $stagedInternal $targetInternal",
             "    Copy-Item -Force $stagedExe $targetExe",
             "  } catch {",
@@ -582,8 +615,8 @@ def build_portable_apply_script(
             "  }",
             "  Remove-Item -Recurse -Force $bakInternal -ErrorAction SilentlyContinue",
             "  Remove-Item -Force $bakExe -ErrorAction SilentlyContinue",
-            "  Write-Log 'Update applied successfully, relaunching app'",
-            "  Start-Process -FilePath $targetExe -WorkingDirectory $target | Out-Null",
+            "  $relaunched = Start-Process -FilePath $targetExe -WorkingDirectory $target -PassThru",
+            "  Write-Log ('Update applied successfully, relaunched pid=' + $relaunched.Id)",
             "  try { Remove-Item -Recurse -Force $stagingRoot -ErrorAction SilentlyContinue } catch {}",
             "} catch {",
             "  Write-Log ('Updater FAILED: ' + $_.Exception.Message)",
@@ -613,6 +646,7 @@ def build_installer_apply_script(
             "  try { Add-Content -Path $logPath -Value ((Get-Date -Format 'yyyy-MM-dd HH:mm:ss') + ' ' + $msg) -Encoding UTF8 } catch {}",
             "}",
             "try {",
+            "  Get-ChildItem Env: -ErrorAction SilentlyContinue | Where-Object { $_.Name -match '^(_PYI_|_MEIPASS|TCL_LIBRARY$|TK_LIBRARY$)' } | ForEach-Object { Remove-Item ('Env:' + $_.Name) -ErrorAction SilentlyContinue }",
             "  $logDir = Split-Path -Parent $logPath",
             "  if ($logDir -and -not (Test-Path $logDir)) { New-Item -ItemType Directory -Force -Path $logDir | Out-Null }",
             "  Write-Log ('Installer updater started: installer=' + $installer + ' waitPid=' + $waitPid)",
@@ -622,9 +656,11 @@ def build_installer_apply_script(
             "    if (-not $mainAlive) { break }",
             "    Start-Sleep -Milliseconds 500",
             "  }",
+            "  Start-Sleep -Milliseconds 300",
             "  if (-not (Test-Path $installer)) { throw ('Installer missing: ' + $installer) }",
             "  Write-Log 'Launching silent Inno Setup upgrade'",
-            "  Start-Process -FilePath $installer -ArgumentList @('/SILENT', '/CLOSEAPPLICATIONS', '/RESTARTAPPLICATIONS') | Out-Null",
+            "  $setupProc = Start-Process -FilePath $installer -ArgumentList @('/SILENT', '/CLOSEAPPLICATIONS', '/RESTARTAPPLICATIONS') -PassThru",
+            "  Write-Log ('Setup launched pid=' + $setupProc.Id)",
             "} catch {",
             "  Write-Log ('Installer updater FAILED: ' + $_.Exception.Message)",
             "  exit 1",
@@ -635,28 +671,53 @@ def build_installer_apply_script(
 
 
 def _spawn_detached_powershell(script_path: Path) -> None:
-    creationflags = (
-        getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
-        | getattr(subprocess, "DETACHED_PROCESS", 0)
-        | getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    """Spawn PowerShell detached without combining DETACHED_PROCESS + CREATE_NO_WINDOW.
+
+    On Windows, passing ``DETACHED_PROCESS`` together with ``CREATE_NO_WINDOW``
+    causes ``powershell.exe`` to exit silently with code 0 before running
+    ``-File``. We use ``CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW`` instead
+    (trying ``CREATE_BREAKAWAY_FROM_JOB`` first when allowed).
+    """
+    base_flags = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0) | getattr(
+        subprocess, "CREATE_NO_WINDOW", 0
     )
-    subprocess.Popen(
-        [
-            "powershell.exe",
-            "-NoProfile",
-            "-ExecutionPolicy",
-            "Bypass",
-            "-WindowStyle",
-            "Hidden",
-            "-File",
-            str(script_path),
-        ],
-        close_fds=True,
-        creationflags=creationflags,
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-    )
+    breakaway = getattr(subprocess, "CREATE_BREAKAWAY_FROM_JOB", 0x01000000)
+    cmd = [
+        _find_powershell_exe(),
+        "-NoProfile",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-WindowStyle",
+        "Hidden",
+        "-File",
+        str(script_path),
+    ]
+    env = _clean_updater_env()
+    proc: subprocess.Popen[bytes] | None = None
+    for flags in (base_flags | breakaway, base_flags):
+        try:
+            proc = subprocess.Popen(
+                cmd,
+                close_fds=True,
+                creationflags=flags,
+                env=env,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            break
+        except PermissionError:
+            continue
+        except OSError:
+            if flags == base_flags:
+                raise
+            continue
+    if proc is None:
+        raise RuntimeError("无法启动更新辅助进程")
+    time.sleep(0.15)
+    early_rc = proc.poll()
+    if early_rc is not None:
+        raise RuntimeError(f"更新辅助进程提前退出 (code={early_rc})")
 
 
 def stage_and_launch_update(
