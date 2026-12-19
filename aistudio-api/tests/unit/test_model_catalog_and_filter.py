@@ -206,6 +206,10 @@ async def test_bidirectional_starring_and_unstarring_built_in_and_custom(
             assert r_onboard.status_code == 200
             tpl_ids = {t["id"]: t for t in r_onboard.json()["catalog"]["templates"]}
             assert tpl_ids["gemini-5-alpha"]["is_starred"] is True
+            assert "Pro试用:" in tpl_ids["gemini-5-alpha"]["summary"]
+            assert "Ultra:" in tpl_ids["gemini-5-alpha"]["summary"]
+            assert "5X" not in tpl_ids["gemini-5-alpha"]["summary"]
+            assert "20X" not in tpl_ids["gemini-5-alpha"]["summary"]
 
             r_cat_beta = await client.get("/models/catalog/gemini-5-beta")
             assert r_cat_beta.status_code == 200

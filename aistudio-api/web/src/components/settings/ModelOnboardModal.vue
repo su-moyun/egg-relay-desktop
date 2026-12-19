@@ -50,14 +50,16 @@ interface ModelProfile {
   is_configured: boolean
 }
 
-const ALL_TIERS = [
-  { key: 'Free', label: 'Free（免费）' },
-  { key: 'Plus', label: 'Plus' },
-  { key: 'Pro_Trial', label: 'Pro 试用' },
-  { key: 'Pro', label: 'Pro（正式）' },
-  { key: 'Ultra', label: 'Ultra（5X）' },
-  { key: 'Ultra_20X', label: 'Ultra（20X）' },
+// 界面展示层级：Ultra（5X 与 20X 权益一致）合并为单一 Ultra 展示，保存时仍同步写入 Ultra 与 Ultra_20X
+const DISPLAY_TIERS = [
+  { key: 'Free', label: 'Free（免费）', shortLabel: 'Free', mirrorKeys: [] as string[] },
+  { key: 'Plus', label: 'Plus', shortLabel: 'Plus', mirrorKeys: [] as string[] },
+  { key: 'Pro_Trial', label: 'Pro 试用', shortLabel: 'Pro 试用', mirrorKeys: [] as string[] },
+  { key: 'Pro', label: 'Pro（正式）', shortLabel: 'Pro', mirrorKeys: [] as string[] },
+  { key: 'Ultra', label: 'Ultra', shortLabel: 'Ultra', mirrorKeys: ['Ultra_20X'] as string[] },
 ] as const
+
+const ALL_BACKEND_TIERS = ['Free', 'Plus', 'Pro_Trial', 'Pro', 'Ultra', 'Ultra_20X'] as const
 
 const SERIES_OPTIONS = [
   { value: '', label: '自动识别代际（默认）' },
@@ -189,19 +191,29 @@ function parseWanToTokens(raw: string): number | null {
   return Math.max(1, Math.round(num * 10000))
 }
 
+function normalizeAccessTiers(raw: string[] | undefined): string[] {
+  const base = raw?.length ? [...raw] : [...ALL_BACKEND_TIERS]
+  const set = new Set(base)
+  if (set.has('Ultra') || set.has('Ultra_20X')) {
+    set.add('Ultra')
+    set.add('Ultra_20X')
+  }
+  return ALL_BACKEND_TIERS.filter((k) => set.has(k))
+}
+
 function initEmptyQuotas() {
   const next: Record<string, { daily_limit: number; token_wan: string; rule_key: string | null }> = {}
-  for (const t of ALL_TIERS) {
+  for (const t of DISPLAY_TIERS) {
     next[t.key] = { daily_limit: 50, token_wan: '', rule_key: null }
   }
   quotasForm.value = next
 }
 
 function applyProfileQuotasAndAccess(p: ModelProfile, { applyThinking = true } = {}) {
-  accessTiers.value = p.access_tiers?.length ? [...p.access_tiers] : ALL_TIERS.map((t) => t.key)
+  accessTiers.value = normalizeAccessTiers(p.access_tiers)
   const nextQ: Record<string, { daily_limit: number; token_wan: string; rule_key: string | null }> = {}
-  for (const t of ALL_TIERS) {
-    const q = p.quotas?.[t.key]
+  for (const t of DISPLAY_TIERS) {
+    const q = p.quotas?.[t.key] || (t.key === 'Ultra' ? p.quotas?.['Ultra_20X'] : undefined)
     nextQ[t.key] = {
       daily_limit: q?.daily_limit ?? 50,
       token_wan: formatWan(q?.daily_token_limit),
@@ -350,12 +362,18 @@ async function toggleSelectedRefStar() {
 }
 
 function toggleTier(tierKey: string) {
-  const idx = accessTiers.value.indexOf(tierKey)
-  if (idx >= 0) {
-    if (accessTiers.value.length <= 1) return
-    accessTiers.value.splice(idx, 1)
+  const meta = DISPLAY_TIERS.find((t) => t.key === tierKey)
+  const group = meta ? [meta.key, ...meta.mirrorKeys] : [tierKey]
+  const currentlyOn = group.some((k) => accessTiers.value.includes(k))
+  if (currentlyOn) {
+    const remainingDisplay = DISPLAY_TIERS.filter(
+      (t) => t.key !== tierKey && (accessTiers.value.includes(t.key) || t.mirrorKeys.some((mk) => accessTiers.value.includes(mk)))
+    )
+    if (remainingDisplay.length === 0) return
+    accessTiers.value = accessTiers.value.filter((k) => !group.includes(k))
   } else {
-    accessTiers.value.push(tierKey)
+    const set = new Set([...accessTiers.value, ...group])
+    accessTiers.value = ALL_BACKEND_TIERS.filter((k) => set.has(k))
   }
 }
 
@@ -395,14 +413,18 @@ async function handleSave() {
   notice.value = ''
   try {
     const quotasPayload: Record<string, { daily_limit: number; daily_token_limit: number | null }> = {}
-    for (const t of ALL_TIERS) {
+    for (const t of DISPLAY_TIERS) {
       const row = quotasForm.value[t.key] || { daily_limit: 50, token_wan: '', rule_key: null }
-      const d = Math.max(1, Number(row.daily_limit) || 1)
-      quotasPayload[t.key] = {
-        daily_limit: d,
+      const entry = {
+        daily_limit: Math.max(1, Number(row.daily_limit) || 1),
         daily_token_limit: parseWanToTokens(row.token_wan),
       }
+      quotasPayload[t.key] = entry
+      for (const mk of t.mirrorKeys) {
+        quotasPayload[mk] = { ...entry }
+      }
     }
+    const normalizedAccess = normalizeAccessTiers(accessTiers.value)
 
     const resp = await request<{ ok: boolean; profile: ModelProfile; catalog: Record<string, unknown> }>(
       '/models/onboard',
@@ -415,7 +437,7 @@ async function handleSave() {
           released_at: dateInputToUnix(releaseDateStr.value),
           is_custom: props.isNewCreate || isCustomOnly.value,
           add_to_whitelist: addToWhitelist.value,
-          access_tiers: accessTiers.value,
+          access_tiers: normalizedAccess,
           mode: selectedRefId.value ? applyMode.value : 'copy',
           reference_model: selectedRefId.value || null,
           quotas: quotasPayload,
@@ -665,7 +687,7 @@ watch(
 
         <div class="flex flex-wrap gap-1.5">
           <button
-            v-for="t in ALL_TIERS"
+            v-for="t in DISPLAY_TIERS"
             :key="t.key"
             type="button"
             class="px-2.5 py-1 rounded-lg border text-[11px] font-medium cursor-pointer transition-colors flex items-center gap-1"
@@ -686,7 +708,7 @@ watch(
         </div>
       </div>
 
-      <!-- 6 层级每日配额 -->
+      <!-- 订阅层级每日配额（Ultra 5X/20X 合并为 Ultra，保存时同步写入） -->
       <div class="border border-gray-200 rounded-xl overflow-hidden">
         <div class="px-3.5 py-2.5 bg-gray-50 border-b border-gray-200 flex items-center justify-between">
           <span class="font-semibold text-gray-800">各订阅层级每日配额（次数 / 万 Token 任一耗尽即触发调度分流）</span>
@@ -694,13 +716,13 @@ watch(
         </div>
         <div class="divide-y divide-gray-100">
           <div
-            v-for="t in ALL_TIERS"
+            v-for="t in DISPLAY_TIERS"
             :key="t.key"
             class="px-3.5 py-2 grid grid-cols-12 items-center gap-2 transition-opacity"
             :class="accessTiers.includes(t.key) ? '' : 'opacity-45 bg-gray-50/50'"
           >
             <div class="col-span-4 sm:col-span-3 flex items-center gap-1.5">
-              <span class="font-semibold text-gray-800">{{ t.key }}</span>
+              <span class="font-semibold text-gray-800">{{ t.shortLabel }}</span>
               <span
                 v-if="!accessTiers.includes(t.key)"
                 class="text-[10px] px-1 py-0.5 rounded bg-gray-200 text-gray-600"

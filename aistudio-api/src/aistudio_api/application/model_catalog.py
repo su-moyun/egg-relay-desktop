@@ -717,10 +717,26 @@ def list_reference_candidates(
         )
         rel_int = int(rel) if isinstance(rel, (int, float)) and not isinstance(rel, bool) else 0
         from aistudio_api.infrastructure.gateway.model_defaults import resolve_tier_quota_limits
+        from aistudio_api.infrastructure.gateway.model_discovery import model_discovery
 
         free_lim = resolve_tier_quota_limits("Free", mid, config_path=config_path)
+        pro_trial_lim = resolve_tier_quota_limits("Pro_Trial", mid, config_path=config_path)
         pro_lim = resolve_tier_quota_limits("Pro", mid, config_path=config_path)
         ultra_lim = resolve_tier_quota_limits("Ultra", mid, config_path=config_path)
+
+        def _fmt_tier(tier_key: str, label: str, daily_limit: int) -> str:
+            if not model_discovery.is_model_allowed_for_tier(mid, tier_key):
+                return f"{label}:×"
+            return f"{label}:{daily_limit}"
+
+        summary = " · ".join(
+            [
+                _fmt_tier("Free", "Free", free_lim.daily_limit),
+                _fmt_tier("Pro_Trial", "Pro试用", pro_trial_lim.daily_limit),
+                _fmt_tier("Pro", "Pro", pro_lim.daily_limit),
+                _fmt_tier("Ultra", "Ultra", ultra_lim.daily_limit),
+            ]
+        )
         candidates.append(
             {
                 "id": mid,
@@ -730,9 +746,7 @@ def list_reference_candidates(
                 "released_at": rel if rel_int > 0 else None,
                 "major_series": sinfo["series_key"],
                 "series_label": sinfo["series_label"],
-                "summary": (
-                    f"Free:{free_lim.daily_limit} · Pro:{pro_lim.daily_limit} · Ultra:{ultra_lim.daily_limit}"
-                ),
+                "summary": summary,
                 "_sort_key": (
                     0 if is_star else 1,
                     starred_rank.get(low_id, 999999) if is_star else -rel_int,
