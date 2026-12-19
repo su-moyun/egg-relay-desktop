@@ -348,6 +348,17 @@ def _model_of(body: bytes) -> str:
     return ""
 
 
+def _request_model(normalized: str, body: bytes) -> str:
+    """从请求体（OpenAI/Anthropic/Responses）或 Gemini 原生路径提取模型名。"""
+    m = _model_of(body)
+    if m:
+        return m
+    match = re.search(r"(?:^|/)v1beta/models/([^/:?#]+)", normalized, flags=re.IGNORECASE)
+    if match:
+        return match.group(1).strip()
+    return ""
+
+
 def _is_public(request: Request) -> bool:
     """经过 Cloudflare 的请求一定带 CF-Connecting-IP / CF-Ray。"""
     h = request.headers
@@ -764,7 +775,8 @@ async def list_models(request: Request) -> Response:
         return _quick
 
     _key = _api_key(request)
-    if not token_store.verify(_key):
+    _tok = token_store.verify(_key)
+    if not _tok:
         return _oa_error(401, "无效或已禁用的 API 密钥", "authentication_error")
 
     url = _target("v1/models", request)
@@ -800,12 +812,21 @@ async def list_models(request: Request) -> Response:
             headers=_back_headers(resp),
         )
 
-    # 记录真实模型名（用于缓存列表展示）
+    # 记录全量上游真实模型名（供后台配额/模型开关页使用），再按当前 Key 白名单筛选输出
     real_ids = [str(m.get("id")) for m in items if isinstance(m, dict) and m.get("id")]
     _MODELS_CACHE["at"] = time.time()
     _MODELS_CACHE["ids"] = real_ids
 
-    existing = set(real_ids)
+    if token_store.normalize_model_mode(_tok.get("model_mode")) == "whitelist":
+        items = [
+            m
+            for m in items
+            if isinstance(m, dict)
+            and m.get("id")
+            and token_store.is_model_allowed(_tok, str(m.get("id")))
+        ]
+
+    existing = {str(m.get("id")) for m in items if isinstance(m, dict) and m.get("id")}
     extra = []
     for m in items:
         if not isinstance(m, dict):
@@ -1000,6 +1021,11 @@ def _is_portal_login_allowed(request: Request) -> bool:
     if slug and slug != ADMIN_SLUG:
         return False
     return bool(host)
+
+
+@app.get("/favicon.ico", include_in_schema=False)
+async def favicon() -> Response:
+    return Response(status_code=204, headers={"Cache-Control": "public, max-age=86400"})
 
 
 @app.get("/login")
@@ -4293,6 +4319,16 @@ async def cache_clear(
     return {"removed": cache_store.clear(key, model)}
 
 
+@app.get("/__gateway/known-models")
+async def gateway_known_models(request: Request, refresh: bool = False) -> Any:
+    deny = _require_admin_api(request)
+    if deny is not None:
+        return deny
+    if refresh:
+        _MODELS_CACHE["at"] = 0.0
+    return {"success": True, "models": await _fetch_known_models()}
+
+
 @app.get("/api/token/")
 async def api_token_list(request: Request) -> Any:
     deny = _require_admin_api(request)
@@ -4342,6 +4378,8 @@ async def api_token_create(request: Request) -> Any:
         max_concurrency=body_dict.get("max_concurrency"),
         rate_limit_count=body_dict.get("rate_limit_count"),
         rate_limit_window=body_dict.get("rate_limit_window"),
+        model_mode=body_dict.get("model_mode", "all"),
+        allowed_models=body_dict.get("allowed_models"),
     )
     _TOKEN_IDX_CACHE["at"] = 0.0
     return {"success": True, "data": item}
@@ -4370,6 +4408,10 @@ def _apply_token_settings(token_id: int, body: dict[str, Any]) -> dict[str, Any]
         kwargs["rate_limit_count"] = body.get("rate_limit_count")
     if "rate_limit_window" in body:
         kwargs["rate_limit_window"] = body.get("rate_limit_window")
+    if "model_mode" in body:
+        kwargs["model_mode"] = body.get("model_mode")
+    if "allowed_models" in body:
+        kwargs["allowed_models"] = body.get("allowed_models")
     if "reset_timer" in body:
         kwargs["reset_timer"] = bool(body.get("reset_timer"))
     return token_store.update(token_id, **kwargs)
@@ -4435,6 +4477,29 @@ async def api_token_toggle_search(request: Request, token_id: int) -> Any:
     item = token_store.toggle_web_search(token_id)
     if not item:
         return JSONResponse({"success": False, "message": "密钥不存在"}, status_code=404)
+    return {"success": True, "data": item}
+
+
+@app.post("/api/token/{token_id}/models")
+async def api_token_models(request: Request, token_id: int) -> Any:
+    deny = _require_admin_api(request)
+    if deny is not None:
+        return deny
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+    if not isinstance(body, dict):
+        return JSONResponse({"success": False, "message": "请求格式错误"}, status_code=400)
+    kwargs: dict[str, Any] = {}
+    if "model_mode" in body:
+        kwargs["model_mode"] = body.get("model_mode")
+    if "allowed_models" in body:
+        kwargs["allowed_models"] = body.get("allowed_models")
+    item = token_store.update(token_id, **kwargs)
+    if not item:
+        return JSONResponse({"success": False, "message": "密钥不存在或已过期删除"}, status_code=404)
+    _TOKEN_IDX_CACHE["at"] = 0.0
     return {"success": True, "data": item}
 
 
@@ -5048,9 +5113,10 @@ $('f').addEventListener('submit', async (e) => {
     const rlParts = [];
     rlParts.push(rl.max_concurrency > 0 ? `并发 ${rl.inflight ?? 0}/${rl.max_concurrency}` : '并发不限');
     if (rl.rate_limit_count > 0) rlParts.push(`${rl.rate_limit_window || 60}s 内限 ${rl.rate_limit_count} 次 (近窗已用 ${rl.recent_requests ?? 0})`);
+    const scopeText = d.model_mode === 'whitelist' ? `仅限 ${(d.allowed_models || []).length} 个模型` : '全模型可用';
     $('res').innerHTML = `
       <div class="row" style="justify-content:space-between;margin-bottom:10px">
-        <div><b>${esc(d.name)}</b> <span class="tag ${d.allow_web_search ? 'ok' : 'warn'}">${d.allow_web_search ? '允许联网搜索' : '禁止联网搜索'}</span> <span class="tag info">${esc(expText)}</span> <span class="tag muted-badge">${esc(rlParts.join(' · '))}</span></div>
+        <div><b>${esc(d.name)}</b> <span class="tag ${d.model_mode === 'whitelist' ? 'warn' : 'info'}">${esc(scopeText)}</span> <span class="tag ${d.allow_web_search ? 'ok' : 'warn'}">${d.allow_web_search ? '允许联网搜索' : '禁止联网搜索'}</span> <span class="tag info">${esc(expText)}</span> <span class="tag muted-badge">${esc(rlParts.join(' · '))}</span></div>
         <div style="font-size:12px;color:var(--muted)">累计请求 ${esc(st.total ?? 0)} · 成功 ${esc(st.ok ?? 0)} · Token ${esc(st.total_tokens ?? 0)}</div>
       </div>
       <table>
@@ -5117,6 +5183,10 @@ async def my_quota_api(request: Request) -> Response:
         return JSONResponse({"success": False, "message": "密钥无效或已被禁用"}, status_code=401)
     known = await _fetch_known_models()
     summary = quota_store.summary(key, known)
+    if token_store.normalize_model_mode(tok.get("model_mode")) == "whitelist":
+        summary["rows"] = [
+            r for r in (summary.get("rows") or []) if token_store.is_model_allowed(tok, str(r.get("model") or ""))
+        ]
     for m in summary.get("rows") or []:
         m["cooldown_remaining"] = _model_cooldown_remaining(str(m.get("model") or ""))
     kid = quota_store.key_id(key)
@@ -5140,6 +5210,8 @@ async def my_quota_api(request: Request) -> Response:
             "success": True,
             "name": tok.get("name") or "",
             "allow_web_search": bool(tok.get("allow_web_search", True)),
+            "model_mode": token_store.normalize_model_mode(tok.get("model_mode")),
+            "allowed_models": token_store.normalize_allowed_models(tok.get("allowed_models")),
             "expires_at": exp_ts,
             "ttl_seconds": tok.get("ttl_seconds"),
             "expire_action": exp_action,
@@ -5157,10 +5229,17 @@ async def _serve_quota_query_model(
 ) -> Response:
     known = await _fetch_known_models()
     summary = quota_store.summary(api_key, known)
+    is_wl = tok is not None and token_store.normalize_model_mode(tok.get("model_mode")) == "whitelist"
+    if is_wl:
+        summary["rows"] = [
+            r for r in (summary.get("rows") or []) if token_store.is_model_allowed(tok, str(r.get("model") or ""))
+        ]
     kid = quota_store.key_id(api_key)
     st = log_store.stats(kid)
     name = (tok or {}).get("name") or quota_store.key_preview(api_key)
     search_flag = "允许" if (tok or {}).get("allow_web_search", True) else "禁止"
+    allowed_cnt = len(token_store.normalize_allowed_models((tok or {}).get("allowed_models")))
+    scope_flag = f"仅限勾选（{allowed_cnt} 个基础模型）" if is_wl else "全模型放开"
     exp_ts = (tok or {}).get("expires_at")
     exp_action = str((tok or {}).get("expire_action") or "delete")
     act_label = {"delete": "到期删除", "rotate_key": "到期换新密钥", "renew_quota": "到期刷新周期配额"}.get(exp_action, exp_action)
@@ -5180,6 +5259,7 @@ async def _serve_quota_query_model(
     def_text = "不限" if def_q == quota_store.UNLIMITED else f"{def_q} 次"
     lines = [
         f"**密钥：{name}**",
+        f"- 可用模型范围：{scope_flag}",
         f"- 联网搜索权限：{search_flag}",
         f"- 有效期：{exp_line}",
         f"- 并发与频率限制：{conc_txt} · {win_txt}",
@@ -5387,7 +5467,6 @@ async def upstream_subpath_proxy(request: Request, subpath: str) -> Response:
 )
 async def proxy(request: Request, path: str) -> Response:
     assert _client is not None
-    _stats["requests"] += 1
 
     body = await request.body()
     headers = _fwd_headers(request)
@@ -5445,11 +5524,41 @@ async def proxy(request: Request, path: str) -> Response:
         if not _verified_tok:
             return _oa_error(401, "无效或已禁用的 API 密钥", "authentication_error")
 
+    # 仅在确认命中合法 /v1* API 路由并通过基础鉴权后计入总请求，避免 /、/favicon.ico、404、401 虚增
+    if method != "OPTIONS":
+        _stats["requests"] += 1
+
     if is_chat and body and _verified_tok is not None and not _verified_tok.get("allow_web_search", True):
         body = _strip_search_tools_from_body(body)
 
     headers = _upstream_headers(headers)
     model = _model_of(body) if is_chat else ""
+    req_model = _request_model(normalized, body)
+    _t0 = time.time()
+    _kid, _kname = _key_label(api_key) if api_key else ("anonymous", "")
+
+    # ---------- 单 Key 模型白名单开关拦截（未开通的模型连同变体一并禁止） ----------
+    if (
+        method != "OPTIONS"
+        and _verified_tok is not None
+        and req_model
+        and req_model != "查询额度"
+        and not token_store.is_model_allowed(_verified_tok, req_model)
+    ):
+        base_disp = token_store.base_model_name(req_model) or req_model
+        deny_msg = (
+            f"当前密钥未开通模型「{base_disp}」的使用权限，请在管理后台「模型开关」中勾选放行。"
+        )
+        log_store.record(
+            key_id=_kid,
+            key_name=_kname,
+            model=req_model,
+            status=403,
+            duration_ms=(time.time() - _t0) * 1000,
+            error_type="model_not_allowed",
+            error_message=deny_msg,
+        )
+        return _oa_error(403, deny_msg, "permission_error")
 
     # ---------- 非 chat 路径：纯透传（POST 类生成路径同样受单 Key 并发/频率限制保护） ----------
     if not is_chat:
@@ -5479,9 +5588,6 @@ async def proxy(request: Request, path: str) -> Response:
             status_code=resp.status_code,
             headers=_back_headers(resp),
         )
-
-    _t0 = time.time()
-    _kid, _kname = _key_label(api_key) if api_key else ("anonymous", "")
 
     # ---------- 虚拟模型：查询额度（不消耗配额，不打上游） ----------
     if is_chat and model == "查询额度":

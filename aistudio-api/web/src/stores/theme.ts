@@ -83,8 +83,30 @@ function mixHex(a: string, b: string, ratio: number): string {
   return '#' + [r, g, bl].map((n) => n.toString(16).padStart(2, '0')).join('')
 }
 
+function themeSignature(s: ThemeSettings): string {
+  return JSON.stringify([
+    s.mode,
+    normalizeHex(s.brandColor, '#10a37f'),
+    s.bgMode,
+    s.bgColor,
+    s.bgGradientEnd,
+    Number(s.bgGradientAngle) || 135,
+    s.bgImage,
+    Number(s.bgOverlay) || 0,
+    Number(s.cardOpacity) || 0.88,
+    Number(s.cardBlur) || 0,
+    s.textColor.trim().toLowerCase(),
+  ])
+}
+
+let lastDomSig = ''
+
 function applyPaletteToDom(settings: ThemeSettings) {
   if (typeof document === 'undefined') return
+  const sig = themeSignature(settings)
+  if (sig === lastDomSig) return
+  lastDomSig = sig
+
   const root = document.documentElement
   const isDark = settings.mode === 'dark'
 
@@ -159,6 +181,8 @@ export const useThemeStore = defineStore('theme', () => {
   const state = reactive<ThemeSettings>(defaultThemeSettings('light'))
   let initialized = false
   let syncingExternal = false
+  let lastExternalSig = ''
+  let lastPostedSig = ''
 
   function loadSaved(): Partial<ThemeSettings> | null {
     try {
@@ -220,12 +244,15 @@ export const useThemeStore = defineStore('theme', () => {
 
     if (typeof window !== 'undefined') {
       window.addEventListener('message', (ev: MessageEvent) => {
+        if (ev.source === window) return
         if (ev.origin && ev.origin !== window.location.origin) return
         const data = ev.data
         if (data && typeof data === 'object' && data.type === SHARED_CHANNEL && data.theme) {
           syncingExternal = true
           try {
             assignSettings(data.theme as Partial<ThemeSettings>)
+            const nextSig = themeSignature(state)
+            lastExternalSig = nextSig
             applyPaletteToDom(state)
           } finally {
             syncingExternal = false
@@ -239,16 +266,20 @@ export const useThemeStore = defineStore('theme', () => {
     () => ({ ...state }),
     () => {
       applyPaletteToDom(state)
+      if (syncingExternal) return
+      const curSig = themeSignature(state)
       persist()
-      if (!syncingExternal && typeof window !== 'undefined' && window.parent && window.parent !== window) {
+      if (curSig === lastExternalSig || curSig === lastPostedSig) return
+      if (typeof window !== 'undefined' && window.parent && window.parent !== window) {
         try {
+          lastPostedSig = curSig
           window.parent.postMessage({ type: SHARED_CHANNEL, theme: { ...state } }, window.location.origin)
         } catch {
           // ignore cross-origin restrictions
         }
       }
     },
-    { deep: true },
+    { deep: true, flush: 'sync' },
   )
 
   function toggleMode() {

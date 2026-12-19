@@ -5,10 +5,29 @@
     <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='%2310a37f'><rect x='3' y='3' width='18' height='18' rx='4'/></svg>" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
     <title>AI Studio Proxy - 控制台</title>
-    <script type="module" crossorigin src="/assets/index-Dm-jQHzc.js"></script>
+    <script>
+      (function () {
+        try {
+          var raw = localStorage.getItem('egg_aistudio_appearance_v1');
+          var mode = '';
+          if (raw) {
+            var p = JSON.parse(raw);
+            if (p && (p.mode === 'dark' || p.mode === 'light')) mode = p.mode;
+          }
+          if (!mode && window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches) {
+            mode = 'dark';
+          }
+          if (mode === 'dark') {
+            document.documentElement.classList.add('dark');
+            document.documentElement.setAttribute('data-theme', 'dark');
+          }
+        } catch (_) {}
+      })();
+    </script>
+    <script type="module" crossorigin src="/assets/index-Drvio71T.js"></script>
     <link rel="modulepreload" crossorigin href="/assets/vendor-vue-CfHvdDnR.js">
     <link rel="modulepreload" crossorigin href="/assets/vendor-icons-CUo98USP.js">
-    <link rel="stylesheet" crossorigin href="/assets/index-CwSFnNhs.css">
+    <link rel="stylesheet" crossorigin href="/assets/index-C0Yk80z_.css">
   </head>
   <body class="bg-gray-50 text-gray-900 antialiased selection:bg-brand-500 selection:text-white">
     <div id="app"></div>

@@ -3110,6 +3110,205 @@ class TestKeyConcurrencyAndRateLimit(unittest.TestCase):
         self.assertEqual(r_ib_off.status_code, 200)
         self.assertFalse(r_ib_off.json()["enabled"])
 
+    def test_token_model_whitelist_switch_hides_variants_and_ignores_zero_quota(self):
+        orig_client = gateway._client
+        orig_suffix = gateway.DOMAIN_SUFFIX
+        try:
+            gateway.DOMAIN_SUFFIX = ".example.com"
+            gateway.token_store.clear()
+            gateway._MODELS_CACHE["at"] = 0.0
+            gateway._MODELS_CACHE["ids"] = []
+
+            class _ModelsAndChatClient:
+                async def request(self, method, url, headers=None, content=None, timeout=None):
+                    if url.endswith("/v1/models"):
+                        return gateway.httpx.Response(
+                            200,
+                            json={
+                                "object": "list",
+                                "data": [
+                                    {"id": "gemini-4-carbon", "object": "model"},
+                                    {"id": "抗截断-gemini-4-carbon", "object": "model"},
+                                    {"id": "流式扛截断-gemini-4-carbon", "object": "model"},
+                                    {"id": "gemini-4-neon", "object": "model"},
+                                    {"id": "抗截断-gemini-4-neon", "object": "model"},
+                                    {"id": "流式扛截断-gemini-4-neon", "object": "model"},
+                                    {"id": "gemini-4-hydrogen", "object": "model"},
+                                ],
+                            },
+                        )
+                    return gateway.httpx.Response(
+                        200,
+                        json={"choices": [{"message": {"content": "ok"}, "finish_reason": "stop"}]},
+                    )
+
+                async def get(self, url, *args, **kwargs):
+                    return await self.request("GET", url)
+
+            gateway._client = _ModelsAndChatClient()
+            adm = self._admin_client()
+            cli = TestClient(gateway.app, base_url="http://127.0.0.1:3001")
+
+            # 1. 新建 Key 默认「全放开」；即使把某个模型配额设为 0（不联动配额 0），也不会隐藏它
+            r_new = adm.post("/api/token/", json={"name": "friend-model-switch"})
+            self.assertEqual(r_new.status_code, 200)
+            tok = r_new.json()["data"]
+            self.assertEqual(tok["model_mode"], "all")
+            self.assertEqual(tok["allowed_models"], [])
+            full_key = "sk-" + tok["key"]
+            gateway.quota_store.set_model(full_key, "gemini-4-neon", 0)
+            gateway.quota_store.set_model(full_key, "gemini-4-carbon", 0)
+
+            r_list_all = cli.get("/v1/models", headers={"Authorization": f"Bearer {full_key}"})
+            self.assertEqual(r_list_all.status_code, 200)
+            ids_all = [m["id"] for m in r_list_all.json()["data"]]
+            self.assertIn("gemini-4-neon", ids_all)
+            self.assertIn("gemini-4-neon-缓存", ids_all)
+            self.assertIn("gemini-4-carbon", ids_all)
+            self.assertIn("查询额度", ids_all)
+
+            # 2. 切为「仅限指定模型」并仅勾选 gemini-4-carbon：
+            #    未勾选的 neon/hydrogen 连带 -缓存 / 抗截断- / 流式扛截断- 全部隐藏，
+            #    已勾选的 carbon 即使配额为 0 仍可见，且始终保留「查询额度」
+            r_sw = adm.post(
+                f"/api/token/{tok['id']}/models",
+                json={"model_mode": "whitelist", "allowed_models": ["gemini-4-carbon"]},
+            )
+            self.assertEqual(r_sw.status_code, 200)
+            self.assertEqual(r_sw.json()["data"]["model_mode"], "whitelist")
+            self.assertEqual(r_sw.json()["data"]["allowed_models"], ["gemini-4-carbon"])
+
+            r_list_wl = cli.get("/v1/models", headers={"Authorization": f"Bearer {full_key}"})
+            self.assertEqual(r_list_wl.status_code, 200)
+            ids_wl = set(m["id"] for m in r_list_wl.json()["data"])
+            self.assertEqual(
+                ids_wl,
+                {
+                    "gemini-4-carbon",
+                    "抗截断-gemini-4-carbon",
+                    "流式扛截断-gemini-4-carbon",
+                    "gemini-4-carbon-缓存",
+                    "查询额度",
+                },
+            )
+
+            # 3. 后台 /__gateway/known-models 仍保留全量上游模型供配置弹窗使用
+            r_known = adm.get("/__gateway/known-models")
+            self.assertEqual(r_known.status_code, 200)
+            self.assertIn("gemini-4-neon", r_known.json()["models"])
+
+            # 4. 未勾选模型连带变体及 v1beta 原生路径均返回 403；查询额度与已放行模型仍按正常路径执行
+            for bad_model in ("gemini-4-neon", "抗截断-gemini-4-neon", "流式扛截断-gemini-4-neon", "gemini-4-neon-缓存"):
+                r_deny = cli.post(
+                    "/v1/chat/completions",
+                    headers={"Authorization": f"Bearer {full_key}"},
+                    json={"model": bad_model, "messages": [{"role": "user", "content": "hi"}]},
+                )
+                self.assertEqual(r_deny.status_code, 403, msg=bad_model)
+                self.assertIn("未开通模型", r_deny.json()["error"]["message"])
+
+            r_deny_resp = cli.post(
+                "/v1/responses",
+                headers={"Authorization": f"Bearer {full_key}"},
+                json={"model": "gemini-4-neon", "input": "hi"},
+            )
+            self.assertEqual(r_deny_resp.status_code, 403)
+            self.assertIn("未开通模型", r_deny_resp.json()["error"]["message"])
+
+            r_q = cli.post(
+                "/v1/chat/completions",
+                headers={"Authorization": f"Bearer {full_key}"},
+                json={"model": "查询额度", "messages": [{"role": "user", "content": "1"}]},
+            )
+            self.assertEqual(r_q.status_code, 200)
+            q_text = r_q.json()["choices"][0]["message"]["content"]
+            self.assertIn("仅限勾选（1 个基础模型）", q_text)
+            self.assertIn("gemini-4-carbon", q_text)
+            self.assertNotIn("gemini-4-neon", q_text)
+
+            r_my = cli.post("/__gateway/my-quota", json={"key": full_key})
+            self.assertEqual(r_my.status_code, 200)
+            self.assertEqual(r_my.json()["model_mode"], "whitelist")
+            self.assertEqual([r["model"] for r in r_my.json()["rows"]], ["gemini-4-carbon"])
+
+            # 允许调用已放行的模型（恢复 carbon 配额后验证 200）
+            gateway.quota_store.set_model(full_key, "gemini-4-carbon", 5)
+            r_ok = cli.post(
+                "/v1/chat/completions",
+                headers={"Authorization": f"Bearer {full_key}"},
+                json={"model": "流式扛截断-gemini-4-carbon", "messages": [{"role": "user", "content": "hi"}]},
+            )
+            self.assertEqual(r_ok.status_code, 200)
+
+            # 5. 管理台模板包含模型开关控件
+            for marker in ('id="tok-model-mode"', 'id="tok-models-modal"', 'id="btn-tm-save"', 'js-models'):
+                self.assertIn(marker, gateway.admin_ui.ADMIN_HTML)
+        finally:
+            gateway._client = orig_client
+            gateway.DOMAIN_SUFFIX = orig_suffix
+
+    def test_non_api_routes_and_favicon_do_not_inflate_total_requests(self):
+        orig_client = gateway._client
+        orig_stats = dict(gateway._stats)
+        try:
+            gateway._stats["requests"] = 0
+            gateway._stats["passthrough"] = 0
+            gateway.token_store.clear()
+
+            class _OkClient:
+                async def request(self, method, url, headers=None, content=None, timeout=None):
+                    if url.endswith("/v1/models"):
+                        return gateway.httpx.Response(
+                            200,
+                            json={"object": "list", "data": [{"id": "gemini-4-hydrogen", "object": "model"}]},
+                        )
+                    return gateway.httpx.Response(
+                        200,
+                        json={"choices": [{"message": {"content": "ok"}, "finish_reason": "stop"}]},
+                    )
+
+            gateway._client = _OkClient()
+            adm = self._admin_client()
+            tok = adm.post("/api/token/", json={"name": "req-counter"}).json()["data"]
+            full_key = "sk-" + tok["key"]
+
+            # 1. 访问 /、/favicon.ico、未知 404 路径、未鉴权 /v1/*、OPTIONS、以及拉取 /v1/models 均不得计入总请求
+            r_root = adm.get("/", follow_redirects=False)
+            self.assertEqual(r_root.status_code, 302)
+            r_fav = adm.get("/favicon.ico")
+            self.assertEqual(r_fav.status_code, 204)
+            r_404 = adm.get("/robots.txt")
+            self.assertEqual(r_404.status_code, 404)
+
+            anon = TestClient(gateway.app, base_url="http://127.0.0.1:3001")
+            self.assertEqual(anon.get("/favicon.ico").status_code, 204)
+            self.assertEqual(anon.get("/random-nonexistent-path").status_code, 404)
+            self.assertEqual(anon.post("/v1/chat/completions", json={"model": "gemini-4-hydrogen"}).status_code, 401)
+            self.assertEqual(anon.options("/v1/chat/completions").status_code, 200)
+            self.assertEqual(anon.get("/v1/models", headers={"Authorization": f"Bearer {full_key}"}).status_code, 200)
+
+            h0 = adm.get("/__gateway/health").json()
+            self.assertEqual(h0["stats"]["requests"], 0)
+
+            # 2. 只有真实通过鉴权的 /v1/* 调用才计入总请求
+            r_chat = anon.post(
+                "/v1/chat/completions",
+                headers={"Authorization": f"Bearer {full_key}"},
+                json={"model": "gemini-4-hydrogen", "messages": [{"role": "user", "content": "hi"}]},
+            )
+            self.assertEqual(r_chat.status_code, 200)
+            h1 = adm.get("/__gateway/health").json()
+            self.assertEqual(h1["stats"]["requests"], 1)
+
+            # 3. 验证跨帧防死循环与防重复绑定关键守卫
+            self.assertIn("applyAppearance(false, true)", gateway.admin_ui.ADMIN_HTML)
+            self.assertIn("if (_appearanceInitialized) return;", gateway.admin_ui.ADMIN_HTML)
+            self.assertNotIn("if (tab === 'overview') initAppearanceControls();", gateway.admin_ui.ADMIN_HTML)
+            self.assertIn("egg_admin_appearance_v1", gateway.admin_ui.ADMIN_HTML.split("</head>")[0])
+        finally:
+            gateway._client = orig_client
+            gateway._stats.update(orig_stats)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

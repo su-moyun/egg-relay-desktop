@@ -138,6 +138,23 @@ ADMIN_HTML = r"""<!doctype html>
     .up-frame { min-height: 75vh; }
   }
 </style>
+<script>
+  (function () {
+    try {
+      var raw = localStorage.getItem('egg_admin_appearance_v1');
+      var cfg = raw ? JSON.parse(raw) : null;
+      var mode = cfg && (cfg.mode === 'dark' || cfg.mode === 'light') ? cfg.mode : '';
+      if (!mode && window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches) mode = 'dark';
+      if (mode === 'dark') document.documentElement.setAttribute('data-theme', 'dark');
+      if (cfg && cfg.brandColor && /^#[0-9a-fA-F]{3,6}$/.test(cfg.brandColor)) {
+        document.documentElement.style.setProperty('--brand', cfg.brandColor);
+      }
+      if (cfg && cfg.bgMode && cfg.bgMode !== 'default') {
+        document.documentElement.classList.add('has-custom-bg');
+      }
+    } catch (_) {}
+  })();
+</script>
 </head>
 <body>
 <aside>
@@ -227,6 +244,11 @@ ADMIN_HTML = r"""<!doctype html>
           <span style="font-size:12px;color:var(--muted)">次/</span>
           <input id="tok-rate-win" type="number" min="1" placeholder="秒(60)" title="时间窗长度（秒），留空用全局默认(60s)" style="width:76px" />
         </span>
+        <select id="tok-model-mode" title="可用模型白名单范围">
+          <option value="all">模型：全放开（默认）</option>
+          <option value="whitelist">模型：仅限勾选…</option>
+        </select>
+        <button type="button" class="btn hidden" id="btn-tok-create-models">选择模型 (<span id="tok-create-models-cnt">0</span>)</button>
         <button class="btn primary" id="btn-tok-create">新建密钥</button>
         <button class="btn" id="btn-tok-refresh">刷新</button>
       </div>
@@ -440,6 +462,13 @@ ADMIN_HTML = r"""<!doctype html>
         </div>
       </div>
     </div>
+    <div class="field-row row" style="justify-content:space-between;padding:8px 10px;border:1px solid var(--border);border-radius:10px;background:var(--surface-subtle)">
+      <div>
+        <div style="font-size:12px;color:var(--muted)">可用模型白名单开关（不联动配额 0）</div>
+        <div id="set-tok-models-desc" style="font-size:13px;font-weight:600"></div>
+      </div>
+      <button type="button" class="btn" id="btn-set-open-models">配置模型开关…</button>
+    </div>
     <div class="row" style="gap:16px;margin-bottom:8px">
       <label style="display:flex;align-items:center;gap:6px;font-size:13px;cursor:pointer">
         <input type="checkbox" id="set-tok-search" />
@@ -456,6 +485,37 @@ ADMIN_HTML = r"""<!doctype html>
         <button type="button" class="btn" id="btn-set-cancel">取消</button>
         <button type="button" class="btn primary" id="btn-set-save">保存设置</button>
       </div>
+    </div>
+  </div>
+</div>
+<div id="tok-models-modal" class="modal-mask hidden" role="dialog" aria-modal="true">
+  <div class="modal-box" style="width:min(680px,100%)">
+    <div class="modal-hd">
+      <strong id="tm-modal-title">密钥模型开关</strong>
+      <button type="button" class="btn" id="btn-tm-close" style="padding:4px 10px;font-size:12px">关闭</button>
+    </div>
+    <div style="font-size:12px;color:var(--muted);margin-bottom:10px;line-height:1.55">
+      新建密钥默认<b>全放开</b>所有模型。切换为<b>「仅限以下勾选模型」</b>后，未勾选的基础模型会连带它的 <code>-缓存</code> / <code>抗截断-</code> / <code>流式扛截断-</code> 变体一起从 <code>/v1/models</code> 隐藏并在调用时拦截（始终保留 <code>查询额度</code>，且与配额是否为 0 无关）。
+    </div>
+    <div class="row" style="gap:8px;margin-bottom:12px">
+      <button type="button" class="btn" id="btn-tm-mode-all">🔓 全放开（全部模型可用）</button>
+      <button type="button" class="btn" id="btn-tm-mode-wl">🔒 仅限以下勾选模型</button>
+      <span id="tm-summary" style="font-size:12px;color:var(--muted);margin-left:auto"></span>
+    </div>
+    <div class="row" style="gap:8px;margin-bottom:10px">
+      <input id="tm-search" type="text" placeholder="搜索模型名称…" style="flex:1;min-width:160px" />
+      <button type="button" class="btn" id="btn-tm-all">全选</button>
+      <button type="button" class="btn" id="btn-tm-none">清空</button>
+      <button type="button" class="btn" id="btn-tm-refresh">刷新列表</button>
+    </div>
+    <div class="row" style="gap:8px;margin-bottom:10px">
+      <input id="tm-custom-input" type="text" placeholder="可选：手动补充尚未出现在上游列表的基础模型名（回车添加）" style="flex:1;min-width:180px" />
+      <button type="button" class="btn" id="btn-tm-add-custom">+ 添加</button>
+    </div>
+    <div id="tm-grid" class="chk-grid" style="max-height:46vh;overflow-y:auto;padding-right:2px"></div>
+    <div class="modal-ft">
+      <button type="button" class="btn" id="btn-tm-cancel">取消</button>
+      <button type="button" class="btn primary" id="btn-tm-save">保存模型开关</button>
     </div>
   </div>
 </div>
@@ -958,8 +1018,7 @@ function switchTab(tab, upPath) {
   if (mainEl) mainEl.classList.remove('upstream-mode');
   document.querySelectorAll('.nav-btn').forEach(b => b.classList.toggle('active', b.dataset.tab === tab));
   document.querySelectorAll('main > section').forEach(s => s.classList.toggle('hidden', s.id !== 'tab-' + tab));
-  if (tab === 'overview') initAppearanceControls();
-loadOverview().catch(err => showErrorToast(err, 'gateway'));
+  if (tab === 'overview') { loadOverview().catch(err => showErrorToast(err, 'gateway')); return; }
   if (tab === 'tokens') loadTokens();
   if (tab === 'logs') loadLogs();
   if (tab === 'friend') loadFriend();
@@ -1064,6 +1123,8 @@ let _selectedQuotaKey = '';
 let _tokensCache = [];
 let _copyModalCtx = null;
 let _settingsModalTokenId = null;
+let _createModelState = { mode: 'all', allowed: [] };
+let _modelsModalCtx = null;
 
 function expireActionLabel(action) {
   if (action === 'rotate_key') return '到期自动换新密钥';
@@ -1148,16 +1209,21 @@ async function loadTokens() {
     const winTag = eff.rate_limit_count > 0
       ? ` <span class="tag badge-warn">${esc(eff.rate_limit_window || 60)}s内限${esc(eff.rate_limit_count)}次</span>`
       : '';
+    const allowedCnt = Array.isArray(t.allowed_models) ? t.allowed_models.length : 0;
+    const modelTag = t.model_mode === 'whitelist'
+      ? ` <span class="tag ${allowedCnt > 0 ? 'warn' : 'err'}">仅限 ${esc(allowedCnt)} 个模型</span>`
+      : ` <span class="tag badge-muted">全模型可用</span>`;
     return `
     <tr>
       <td><b>${esc(t.name)}</b></td>
       <td class="mono">${esc(fullKey)}</td>
-      <td>${expHtml}<div style="margin-top:4px">${concTag}${winTag}</div></td>
+      <td>${expHtml}<div style="margin-top:4px">${concTag}${winTag}${modelTag}</div></td>
       <td><span class="tag ${t.status === 1 ? 'ok' : 'err'}">${t.status === 1 ? '启用' : '禁用'}</span></td>
       <td class="row">
         <button class="btn js-copy" data-id="${esc(t.id)}" data-key="${esc(fullKey)}">复制</button>
         <button class="btn js-settings" data-id="${esc(t.id)}">设置</button>
         <button class="btn js-quota" data-key="${esc(fullKey)}">配额</button>
+        <button class="btn js-models ${t.model_mode === 'whitelist' ? 'primary' : ''}" data-id="${esc(t.id)}">模型开关</button>
         <button class="btn js-search ${t.allow_web_search !== false ? 'primary' : ''}" data-id="${esc(t.id)}">${t.allow_web_search !== false ? '允许搜索' : '禁止搜索'}</button>
         <button class="btn js-toggle" data-id="${esc(t.id)}">${t.status === 1 ? '禁用' : '启用'}</button>
         <button class="btn danger js-del" data-id="${esc(t.id)}">删除</button>
@@ -1173,6 +1239,9 @@ async function loadTokens() {
   tbody.querySelectorAll('.js-quota').forEach(btn => {
     btn.classList.toggle('primary', (btn.dataset.key || '') === _selectedQuotaKey);
     btn.addEventListener('click', run(() => selectQuotaKey(btn.dataset.key || '')));
+  });
+  tbody.querySelectorAll('.js-models').forEach(btn => {
+    btn.addEventListener('click', run(() => openTokenModelsModal(Number(btn.dataset.id))));
   });
   tbody.querySelectorAll('.js-search').forEach(btn => {
     btn.addEventListener('click', run(() => toggleTokenSearch(btn.dataset.id)));
@@ -1221,7 +1290,10 @@ function buildCopyText() {
     const eff = token.effective_limits || {};
     const concPart = eff.max_concurrency > 0 ? ` · 最大并发: ${eff.max_concurrency}` : '';
     const winPart = eff.rate_limit_count > 0 ? ` · 频率限制: ${eff.rate_limit_window || 60}秒内${eff.rate_limit_count}次` : '';
-    lines.push(`权限与有效期: ${searchStr} · 有效期: ${expStr}${concPart}${winPart}`);
+    const modelPart = token.model_mode === 'whitelist'
+      ? ` · 可用模型: 仅限 ${(token.allowed_models || []).length} 个`
+      : ' · 可用模型: 全放开';
+    lines.push(`权限与有效期: ${searchStr}${modelPart} · 有效期: ${expStr}${concPart}${winPart}`);
   }
   if (includeQuota && quotaSummary) {
     const defVal = quotaSummary.default;
@@ -1320,6 +1392,10 @@ function openTokenSettingsModal(tokenId) {
   if ($('set-tok-max-conc')) $('set-tok-max-conc').value = t.max_concurrency != null ? String(t.max_concurrency) : '';
   if ($('set-tok-rate-cnt')) $('set-tok-rate-cnt').value = t.rate_limit_count != null ? String(t.rate_limit_count) : '';
   if ($('set-tok-rate-win')) $('set-tok-rate-win').value = t.rate_limit_window != null ? String(t.rate_limit_window) : '';
+  if ($('set-tok-models-desc')) {
+    const cnt = Array.isArray(t.allowed_models) ? t.allowed_models.length : 0;
+    $('set-tok-models-desc').textContent = t.model_mode === 'whitelist' ? `仅限 ${cnt} 个已勾选模型` : '全放开（所有模型均可用）';
+  }
   const sel = $('set-tok-ttl');
   if (!t.expires_at && !t.ttl_seconds) {
     sel.value = '';
@@ -1392,6 +1468,264 @@ $('btn-set-rotate-now').addEventListener('click', run(async () => {
   $('tok-settings-modal').classList.add('hidden');
   const newKey = res && res.data && res.data.key ? ('sk-' + res.data.key) : '';
   toast(newKey ? '已换新密钥：' + newKey : '已换新密钥', 'ok');
+  await loadTokens();
+}));
+
+function stripModelDecorators(name) {
+  let s = String(name || '').trim().replace(/^models\//i, '');
+  s = s.replace(/(?:-缓存|-cache)$/i, '').trim();
+  let changed = true;
+  while (changed && s) {
+    changed = false;
+    for (const pfx of ['流式扛截断-', '抗截断-']) {
+      if (s.startsWith(pfx)) {
+        s = s.slice(pfx.length).trim();
+        changed = true;
+      }
+    }
+  }
+  return s;
+}
+
+function updateCreateModelBtnUI() {
+  const modeSel = $('tok-model-mode');
+  const btn = $('btn-tok-create-models');
+  const cntEl = $('tok-create-models-cnt');
+  if (!modeSel || !btn) return;
+  const isWl = modeSel.value === 'whitelist';
+  _createModelState.mode = isWl ? 'whitelist' : 'all';
+  btn.classList.toggle('hidden', !isWl);
+  if (cntEl) cntEl.textContent = String(_createModelState.allowed.length);
+}
+
+if ($('tok-model-mode')) {
+  $('tok-model-mode').addEventListener('change', () => {
+    updateCreateModelBtnUI();
+  });
+}
+if ($('btn-tok-create-models')) {
+  $('btn-tok-create-models').addEventListener('click', run(() => openCreateModelsModal()));
+}
+if ($('btn-set-open-models')) {
+  $('btn-set-open-models').addEventListener('click', run(async () => {
+    if (!_settingsModalTokenId) return;
+    $('tok-settings-modal').classList.add('hidden');
+    await openTokenModelsModal(_settingsModalTokenId);
+  }));
+}
+
+async function fetchModelsForModal(fullKey, forceRefresh = false) {
+  const calls = [api('/__gateway/known-models' + (forceRefresh ? '?refresh=1' : '')).catch(() => ({ models: [] }))];
+  if (fullKey) {
+    calls.push(api('/__gateway/quota?key=' + encodeURIComponent(fullKey)).catch(() => null));
+  }
+  const [kmRes, qRes] = await Promise.all(calls);
+  const quotaMap = {};
+  const listSet = new Set();
+  for (const m of (kmRes && kmRes.models) || []) {
+    const base = stripModelDecorators(m);
+    if (base && base !== '查询额度') listSet.add(base);
+  }
+  if (qRes && Array.isArray(qRes.rows)) {
+    for (const r of qRes.rows) {
+      const base = stripModelDecorators(r.model);
+      if (base && base !== '查询额度') {
+        listSet.add(base);
+        quotaMap[base] = r;
+      }
+    }
+  }
+  return { knownList: Array.from(listSet).sort(), quotaMap };
+}
+
+function renderModelsModal() {
+  if (!_modelsModalCtx) return;
+  const ctx = _modelsModalCtx;
+  const isWl = ctx.mode === 'whitelist';
+  $('btn-tm-mode-all').classList.toggle('primary', !isWl);
+  $('btn-tm-mode-wl').classList.toggle('primary', isWl);
+
+  const kw = ($('tm-search').value || '').trim().toLowerCase();
+  const poolSet = new Set([...ctx.knownList, ...Array.from(ctx.selectedSet)]);
+  const allList = Array.from(poolSet).sort();
+  const shown = kw ? allList.filter(m => m.toLowerCase().includes(kw)) : allList;
+
+  if (!isWl) {
+    $('tm-summary').textContent = `当前为「全放开」（共 ${allList.length} 个基础模型全部可用；取消任一勾选将切为仅限勾选）`;
+  } else {
+    $('tm-summary').textContent = `当前已勾选 ${ctx.selectedSet.size} / ${allList.length} 个基础模型`;
+  }
+
+  $('tm-grid').innerHTML = shown.map((m, idx) => {
+    const checked = !isWl || ctx.selectedSet.has(m);
+    const qInfo = ctx.quotaMap[m];
+    const qBadge = qInfo
+      ? (qInfo.quota === -1 ? '不限' : `配额 ${esc(qInfo.quota ?? 0)}`)
+      : '';
+    return `
+      <label class="chk-item" style="justify-content:space-between;${!isWl ? 'opacity:0.86;' : ''}">
+        <span style="display:flex;align-items:center;gap:7px;min-width:0;flex:1">
+          <input type="checkbox" class="js-tm-chk" data-model="${esc(m)}" ${checked ? 'checked' : ''} />
+          <span class="mono" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${esc(m)}">${esc(m)}</span>
+        </span>
+        ${qBadge ? `<span style="font-size:11px;color:var(--muted);flex:0 0 auto">${qBadge}</span>` : ''}
+      </label>`;
+  }).join('') || '<div style="grid-column:1/-1;color:var(--muted);font-size:12.5px;padding:12px 4px">暂无可选模型（可先点击右上角「刷新列表」或在上方手动添加基础模型名）</div>';
+
+  $('tm-grid').querySelectorAll('.js-tm-chk').forEach(chk => {
+    chk.addEventListener('change', () => {
+      const mod = chk.dataset.model || '';
+      if (!mod) return;
+      if (ctx.mode !== 'whitelist') {
+        ctx.mode = 'whitelist';
+        ctx.selectedSet = new Set(allList);
+        if (!chk.checked) ctx.selectedSet.delete(mod);
+      } else {
+        if (chk.checked) ctx.selectedSet.add(mod);
+        else ctx.selectedSet.delete(mod);
+      }
+      renderModelsModal();
+    });
+  });
+}
+
+async function openTokenModelsModal(tokenId) {
+  const t = _tokensCache.find(item => Number(item.id) === Number(tokenId));
+  if (!t) return;
+  const fullKey = 'sk-' + t.key;
+  $('tm-modal-title').textContent = `密钥模型开关 · ${t.name || ''}`;
+  $('tm-search').value = '';
+  $('tm-custom-input').value = '';
+  const { knownList, quotaMap } = await fetchModelsForModal(fullKey, false);
+  const mode = t.model_mode === 'whitelist' ? 'whitelist' : 'all';
+  const selected = new Set((t.allowed_models || []).map(stripModelDecorators).filter(Boolean));
+  _modelsModalCtx = {
+    isCreate: false,
+    tokenId: Number(t.id),
+    fullKey,
+    mode,
+    selectedSet: selected,
+    knownList,
+    quotaMap,
+  };
+  renderModelsModal();
+  $('tok-models-modal').classList.remove('hidden');
+}
+
+async function openCreateModelsModal() {
+  const name = ($('tok-name').value || '').trim() || '新密钥';
+  $('tm-modal-title').textContent = `新建密钥模型开关 · ${name}`;
+  $('tm-search').value = '';
+  $('tm-custom-input').value = '';
+  const { knownList, quotaMap } = await fetchModelsForModal('', false);
+  const mode = _createModelState.mode === 'whitelist' ? 'whitelist' : 'all';
+  const selected = new Set((_createModelState.allowed || []).map(stripModelDecorators).filter(Boolean));
+  _modelsModalCtx = {
+    isCreate: true,
+    tokenId: null,
+    fullKey: '',
+    mode,
+    selectedSet: selected,
+    knownList,
+    quotaMap,
+  };
+  renderModelsModal();
+  $('tok-models-modal').classList.remove('hidden');
+}
+
+['btn-tm-close', 'btn-tm-cancel'].forEach(id => {
+  $(id).addEventListener('click', () => $('tok-models-modal').classList.add('hidden'));
+});
+$('tok-models-modal').addEventListener('click', (ev) => {
+  if (ev.target === $('tok-models-modal')) $('tok-models-modal').classList.add('hidden');
+});
+$('btn-tm-mode-all').addEventListener('click', () => {
+  if (!_modelsModalCtx) return;
+  _modelsModalCtx.mode = 'all';
+  renderModelsModal();
+});
+$('btn-tm-mode-wl').addEventListener('click', () => {
+  if (!_modelsModalCtx) return;
+  _modelsModalCtx.mode = 'whitelist';
+  renderModelsModal();
+});
+$('tm-search').addEventListener('input', () => renderModelsModal());
+$('btn-tm-all').addEventListener('click', () => {
+  if (!_modelsModalCtx) return;
+  _modelsModalCtx.mode = 'whitelist';
+  const kw = ($('tm-search').value || '').trim().toLowerCase();
+  const pool = Array.from(new Set([..._modelsModalCtx.knownList, ...Array.from(_modelsModalCtx.selectedSet)]));
+  for (const m of pool) {
+    if (!kw || m.toLowerCase().includes(kw)) _modelsModalCtx.selectedSet.add(m);
+  }
+  renderModelsModal();
+});
+$('btn-tm-none').addEventListener('click', () => {
+  if (!_modelsModalCtx) return;
+  _modelsModalCtx.mode = 'whitelist';
+  const kw = ($('tm-search').value || '').trim().toLowerCase();
+  if (!kw) {
+    _modelsModalCtx.selectedSet.clear();
+  } else {
+    for (const m of Array.from(_modelsModalCtx.selectedSet)) {
+      if (m.toLowerCase().includes(kw)) _modelsModalCtx.selectedSet.delete(m);
+    }
+  }
+  renderModelsModal();
+});
+$('btn-tm-refresh').addEventListener('click', run(async () => {
+  if (!_modelsModalCtx) return;
+  const { knownList, quotaMap } = await fetchModelsForModal(_modelsModalCtx.fullKey, true);
+  _modelsModalCtx.knownList = knownList;
+  _modelsModalCtx.quotaMap = quotaMap;
+  renderModelsModal();
+  toast(`已刷新模型列表（共 ${knownList.length} 个基础模型）`, 'ok');
+}));
+const addCustomModelToModal = () => {
+  if (!_modelsModalCtx) return;
+  const raw = ($('tm-custom-input').value || '').trim();
+  const base = stripModelDecorators(raw);
+  if (!base || base === '查询额度') {
+    toast('请输入有效的基础模型名（如 gemini-4-carbon）', 'err');
+    return;
+  }
+  if (!_modelsModalCtx.knownList.includes(base)) {
+    _modelsModalCtx.knownList = [..._modelsModalCtx.knownList, base].sort();
+  }
+  _modelsModalCtx.mode = 'whitelist';
+  _modelsModalCtx.selectedSet.add(base);
+  $('tm-custom-input').value = '';
+  renderModelsModal();
+};
+$('btn-tm-add-custom').addEventListener('click', addCustomModelToModal);
+$('tm-custom-input').addEventListener('keydown', (ev) => {
+  if (ev.key === 'Enter') {
+    ev.preventDefault();
+    addCustomModelToModal();
+  }
+});
+$('btn-tm-save').addEventListener('click', run(async () => {
+  if (!_modelsModalCtx) return;
+  const ctx = _modelsModalCtx;
+  const allowedList = Array.from(ctx.selectedSet).sort();
+  if (ctx.isCreate) {
+    _createModelState = { mode: ctx.mode, allowed: allowedList };
+    if ($('tok-model-mode')) $('tok-model-mode').value = ctx.mode;
+    updateCreateModelBtnUI();
+    $('tok-models-modal').classList.add('hidden');
+    toast(ctx.mode === 'whitelist' ? `已暂存：仅限 ${allowedList.length} 个模型` : '已设置为全放开', 'ok');
+    return;
+  }
+  await api('/api/token/' + encodeURIComponent(ctx.tokenId) + '/models', {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({
+      model_mode: ctx.mode,
+      allowed_models: allowedList,
+    }),
+  });
+  $('tok-models-modal').classList.add('hidden');
+  toast(ctx.mode === 'whitelist' ? `已保存模型开关（仅限 ${allowedList.length} 个基础模型）` : '已切换为全模型放开', 'ok');
   await loadTokens();
 }));
 
@@ -1579,12 +1913,17 @@ async function createToken() {
       max_concurrency: parseCreateNum('tok-max-conc'),
       rate_limit_count: parseCreateNum('tok-rate-cnt'),
       rate_limit_window: parseCreateNum('tok-rate-win'),
+      model_mode: $('tok-model-mode') ? $('tok-model-mode').value : 'all',
+      allowed_models: _createModelState.allowed,
     })
   });
   $('tok-name').value = '';
   if ($('tok-max-conc')) $('tok-max-conc').value = '';
   if ($('tok-rate-cnt')) $('tok-rate-cnt').value = '';
   if ($('tok-rate-win')) $('tok-rate-win').value = '';
+  _createModelState = { mode: 'all', allowed: [] };
+  if ($('tok-model-mode')) $('tok-model-mode').value = 'all';
+  updateCreateModelBtnUI();
   await loadTokens();
   toast('已新建密钥：' + name, 'ok');
 }
@@ -1676,65 +2015,96 @@ function _hexRgb(hex) {
   return [parseInt(f.slice(0, 2), 16), parseInt(f.slice(2, 4), 16), parseInt(f.slice(4, 6), 16)];
 }
 
-function syncUpstreamTheme() {
+let _appearanceInitialized = false;
+let _lastAppearanceDomSig = '';
+let _lastSyncedThemeSig = '';
+
+function _appearanceSig(cfg) {
+  const c = cfg || {};
+  return JSON.stringify([
+    c.mode === 'dark' ? 'dark' : 'light',
+    String(c.brandColor || '#2563eb').toLowerCase(),
+    String(c.bgMode || 'default'),
+    String(c.bgColor || ''),
+    String(c.bgGradientEnd || ''),
+    Number(c.bgGradientAngle ?? 135),
+    String(c.bgImage || ''),
+    Number(c.bgOverlay ?? 0.28),
+    Number(c.cardOpacity ?? 0.88),
+    Number(c.cardBlur ?? 12),
+    String(c.textColor || '').trim().toLowerCase(),
+  ]);
+}
+
+function syncUpstreamTheme(force = false) {
   const frame = $('upstream-frame');
   if (!frame || !frame.contentWindow) return;
+  const sig = _appearanceSig(_appearance);
+  if (!force && sig === _lastSyncedThemeSig) return;
   try {
+    _lastSyncedThemeSig = sig;
     frame.contentWindow.postMessage({type: 'egg-relay-theme', theme: {..._appearance}}, location.origin);
   } catch {}
 }
 
-function applyAppearance(skipSave) {
+function applyAppearance(skipSave, skipSync) {
+  const sig = _appearanceSig(_appearance);
   const root = document.documentElement;
   const isDark = _appearance.mode === 'dark';
-  root.setAttribute('data-theme', _appearance.mode);
 
-  const brand = /^#[0-9a-fA-F]{3,6}$/.test(_appearance.brandColor || '') ? _appearance.brandColor : '#2563eb';
-  const [br, bg, bb] = _hexRgb(brand);
-  root.style.setProperty('--brand', brand);
-  root.style.setProperty('--brand-bg', isDark ? `rgba(${br}, ${bg}, ${bb}, 0.2)` : `rgba(${br}, ${bg}, ${bb}, 0.1)`);
+  if (sig !== _lastAppearanceDomSig) {
+    _lastAppearanceDomSig = sig;
+    root.setAttribute('data-theme', _appearance.mode);
 
-  let bgLayer = 'none';
-  let hasCustom = false;
-  if (_appearance.bgMode === 'solid') {
-    bgLayer = _appearance.bgColor || (isDark ? '#0b1120' : '#f5f7fa');
-    hasCustom = true;
-  } else if (_appearance.bgMode === 'gradient') {
-    const c1 = _appearance.bgColor || (isDark ? '#0b1120' : '#f5f7fa');
-    const c2 = _appearance.bgGradientEnd || (isDark ? '#1e1b4b' : '#dbeafe');
-    const ang = Number(_appearance.bgGradientAngle || 135);
-    bgLayer = `linear-gradient(${ang}deg, ${c1} 0%, ${c2} 100%)`;
-    hasCustom = true;
-  } else if (_appearance.bgMode === 'image' && (_appearance.bgImage || '').trim()) {
-    const safeUrl = _appearance.bgImage.trim().replace(/"/g, '%22').replace(/\)/g, '%29');
-    bgLayer = `url("${safeUrl}")`;
-    hasCustom = true;
+    const brand = /^#[0-9a-fA-F]{3,6}$/.test(_appearance.brandColor || '') ? _appearance.brandColor : '#2563eb';
+    const [br, bg, bb] = _hexRgb(brand);
+    root.style.setProperty('--brand', brand);
+    root.style.setProperty('--brand-bg', isDark ? `rgba(${br}, ${bg}, ${bb}, 0.2)` : `rgba(${br}, ${bg}, ${bb}, 0.1)`);
+
+    let bgLayer = 'none';
+    let hasCustom = false;
+    if (_appearance.bgMode === 'solid') {
+      bgLayer = _appearance.bgColor || (isDark ? '#0b1120' : '#f5f7fa');
+      hasCustom = true;
+    } else if (_appearance.bgMode === 'gradient') {
+      const c1 = _appearance.bgColor || (isDark ? '#0b1120' : '#f5f7fa');
+      const c2 = _appearance.bgGradientEnd || (isDark ? '#1e1b4b' : '#dbeafe');
+      const ang = Number(_appearance.bgGradientAngle || 135);
+      bgLayer = `linear-gradient(${ang}deg, ${c1} 0%, ${c2} 100%)`;
+      hasCustom = true;
+    } else if (_appearance.bgMode === 'image' && (_appearance.bgImage || '').trim()) {
+      const safeUrl = _appearance.bgImage.trim().replace(/"/g, '%22').replace(/\)/g, '%29');
+      bgLayer = `url("${safeUrl}")`;
+      hasCustom = true;
+    }
+    root.classList.toggle('has-custom-bg', hasCustom);
+    root.style.setProperty('--bg-layer', bgLayer);
+    root.style.setProperty('--bg-size', _appearance.bgMode === 'image' && hasCustom ? 'cover' : 'auto');
+    const ov = (_appearance.bgMode === 'image' && hasCustom) ? Math.max(0, Math.min(0.85, Number(_appearance.bgOverlay || 0))) : 0;
+    root.style.setProperty('--bg-overlay', `rgba(${isDark ? '7,11,20' : '255,255,255'}, ${ov})`);
+    root.style.setProperty('--card-alpha', hasCustom ? String(Math.max(0.4, Math.min(1, Number(_appearance.cardOpacity || 0.88)))) : '1');
+    root.style.setProperty('--card-blur', hasCustom ? `${Math.max(0, Math.min(24, Number(_appearance.cardBlur || 0)))}px` : '0px');
+
+    if (_appearance.textColor && /^#[0-9a-fA-F]{3,6}$/.test(_appearance.textColor)) {
+      root.style.setProperty('--text', _appearance.textColor);
+    } else {
+      root.style.removeProperty('--text');
+    }
+
+    const toggleBtn = $('btn-theme-toggle');
+    if (toggleBtn) toggleBtn.textContent = isDark ? '☀️ 白天' : '🌙 暗夜';
+    const btnL = $('btn-th-light');
+    const btnD = $('btn-th-dark');
+    if (btnL) btnL.classList.toggle('primary', !isDark);
+    if (btnD) btnD.classList.toggle('primary', isDark);
   }
-  root.classList.toggle('has-custom-bg', hasCustom);
-  root.style.setProperty('--bg-layer', bgLayer);
-  root.style.setProperty('--bg-size', _appearance.bgMode === 'image' && hasCustom ? 'cover' : 'auto');
-  const ov = (_appearance.bgMode === 'image' && hasCustom) ? Math.max(0, Math.min(0.85, Number(_appearance.bgOverlay || 0))) : 0;
-  root.style.setProperty('--bg-overlay', `rgba(${isDark ? '7,11,20' : '255,255,255'}, ${ov})`);
-  root.style.setProperty('--card-alpha', hasCustom ? String(Math.max(0.4, Math.min(1, Number(_appearance.cardOpacity || 0.88)))) : '1');
-  root.style.setProperty('--card-blur', hasCustom ? `${Math.max(0, Math.min(24, Number(_appearance.cardBlur || 0)))}px` : '0px');
-
-  if (_appearance.textColor && /^#[0-9a-fA-F]{3,6}$/.test(_appearance.textColor)) {
-    root.style.setProperty('--text', _appearance.textColor);
-  } else {
-    root.style.removeProperty('--text');
-  }
-
-  const toggleBtn = $('btn-theme-toggle');
-  if (toggleBtn) toggleBtn.textContent = isDark ? '☀️ 白天' : '🌙 暗夜';
-  const btnL = $('btn-th-light');
-  const btnD = $('btn-th-dark');
-  if (btnL) btnL.classList.toggle('primary', !isDark);
-  if (btnD) btnD.classList.toggle('primary', isDark);
 
   if (!skipSave) {
     try { localStorage.setItem(APPEARANCE_KEY, JSON.stringify(_appearance)); } catch {}
   }
-  syncUpstreamTheme();
+  if (!skipSync) {
+    syncUpstreamTheme(false);
+  }
 }
 
 function renderThemeModalControls() {
@@ -1770,16 +2140,26 @@ function renderThemeModalControls() {
 }
 
 function initAppearanceControls() {
-  applyAppearance(true);
+  applyAppearance(true, true);
   renderThemeModalControls();
+  if (_appearanceInitialized) return;
+  _appearanceInitialized = true;
   const frame = $('upstream-frame');
-  if (frame) frame.addEventListener('load', () => syncUpstreamTheme());
+  if (frame) frame.addEventListener('load', () => syncUpstreamTheme(true));
   window.addEventListener('message', (ev) => {
+    if (ev.source === window) return;
     if (ev.origin !== location.origin) return;
     const d = ev.data;
     if (d && typeof d === 'object' && d.type === 'egg-relay-theme' && d.theme) {
-      _appearance = {..._appearance, ...d.theme};
-      applyAppearance();
+      const next = {..._appearance, ...d.theme};
+      const nextSig = _appearanceSig(next);
+      if (nextSig === _appearanceSig(_appearance)) {
+        _lastSyncedThemeSig = nextSig;
+        return;
+      }
+      _appearance = next;
+      _lastSyncedThemeSig = nextSig;
+      applyAppearance(false, true);
       renderThemeModalControls();
     }
   });

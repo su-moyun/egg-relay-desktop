@@ -107,6 +107,72 @@ def _full_key(raw_key: object) -> str:
     return s if s.startswith("sk-") else f"sk-{s}"
 
 
+def normalize_model_mode(val: object) -> str:
+    raw = str(val or "").strip().lower()
+    if raw in {"whitelist", "only", "allowlist", "limited", "selected"}:
+        return "whitelist"
+    return "all"
+
+
+def base_model_name(model: object) -> str:
+    """规范化模型名：剥离 models/、-缓存/-cache 以及 抗截断-/流式扛截断- 前缀。"""
+    raw = str(model or "").strip()
+    if raw.lower().startswith("models/"):
+        raw = raw[7:].strip()
+    low = raw.lower()
+    for suf in ("-缓存", "-cache"):
+        if low.endswith(suf.lower()):
+            raw = raw[: len(raw) - len(suf)].strip()
+            break
+    changed = True
+    while changed and raw:
+        changed = False
+        for prefix in ("流式扛截断-", "抗截断-"):
+            if raw.startswith(prefix):
+                raw = raw[len(prefix) :].strip()
+                changed = True
+    return raw
+
+
+def normalize_allowed_models(raw: object) -> list[str]:
+    if raw is None:
+        return []
+    if isinstance(raw, str):
+        parts = [p.strip() for p in raw.replace("\n", ",").split(",")]
+    elif isinstance(raw, (list, tuple, set)):
+        parts = [str(p or "").strip() for p in raw]
+    else:
+        return []
+    out: list[str] = []
+    seen: set[str] = set()
+    for p in parts:
+        base = base_model_name(p)
+        if not base or base == "查询额度":
+            continue
+        low = base.lower()
+        if low not in seen:
+            seen.add(low)
+            out.append(base)
+    return out
+
+
+def is_model_allowed(tok: dict[str, Any] | None, model: object) -> bool:
+    """按 Key 级模型白名单判断基础模型（及其 -缓存/抗截断- 变体）是否放行。"""
+    if tok is None:
+        return True
+    base = base_model_name(model)
+    if not base or base == "查询额度":
+        return True
+    if normalize_model_mode(tok.get("model_mode")) != "whitelist":
+        return True
+    allowed_low = {
+        base_model_name(m).lower()
+        for m in (tok.get("allowed_models") or [])
+        if base_model_name(m)
+    }
+    return base.lower() in allowed_low
+
+
 def _format_token(it: dict[str, Any]) -> dict[str, Any]:
     out = dict(it)
     out.setdefault("allow_web_search", True)
@@ -116,6 +182,8 @@ def _format_token(it: dict[str, Any]) -> dict[str, Any]:
     out["max_concurrency"] = _as_optional_limit(out.get("max_concurrency"))
     out["rate_limit_count"] = _as_optional_limit(out.get("rate_limit_count"))
     out["rate_limit_window"] = _as_optional_int(out.get("rate_limit_window"))
+    out["model_mode"] = normalize_model_mode(out.get("model_mode"))
+    out["allowed_models"] = normalize_allowed_models(out.get("allowed_models"))
     last_ref = _as_optional_int(out.get("last_refreshed_at"))
     if last_ref is not None:
         out["last_refreshed_at"] = last_ref
@@ -357,6 +425,8 @@ def create(
     max_concurrency: object = None,
     rate_limit_count: object = None,
     rate_limit_window: object = None,
+    model_mode: object = "all",
+    allowed_models: object = None,
     now: float | None = None,
 ) -> dict[str, Any]:
     load()
@@ -382,6 +452,8 @@ def create(
             "max_concurrency": _as_optional_limit(max_concurrency),
             "rate_limit_count": _as_optional_limit(rate_limit_count),
             "rate_limit_window": _as_optional_int(rate_limit_window),
+            "model_mode": normalize_model_mode(model_mode),
+            "allowed_models": normalize_allowed_models(allowed_models),
         }
         _TOKENS.append(item)
         _persist()
@@ -400,6 +472,8 @@ def update(
     max_concurrency: object = _UNSET,
     rate_limit_count: object = _UNSET,
     rate_limit_window: object = _UNSET,
+    model_mode: object = _UNSET,
+    allowed_models: object = _UNSET,
     reset_timer: bool = False,
     now: float | None = None,
 ) -> dict[str, Any] | None:
@@ -426,6 +500,10 @@ def update(
                 it["rate_limit_count"] = _as_optional_limit(rate_limit_count)
             if rate_limit_window is not _UNSET:
                 it["rate_limit_window"] = _as_optional_int(rate_limit_window)
+            if model_mode is not _UNSET:
+                it["model_mode"] = normalize_model_mode(model_mode)
+            if allowed_models is not _UNSET:
+                it["allowed_models"] = normalize_allowed_models(allowed_models)
 
             old_ttl = _as_optional_int(it.get("ttl_seconds"))
             if ttl_seconds is not _UNSET:
@@ -509,6 +587,8 @@ def seed_for_test(
     max_concurrency: int | None = None,
     rate_limit_count: int | None = None,
     rate_limit_window: int | None = None,
+    model_mode: str = "all",
+    allowed_models: list[str] | None = None,
 ) -> dict[str, Any]:
     load()
     global _NEXT_ID
@@ -529,6 +609,8 @@ def seed_for_test(
                 it["max_concurrency"] = _as_optional_limit(max_concurrency)
                 it["rate_limit_count"] = _as_optional_limit(rate_limit_count)
                 it["rate_limit_window"] = _as_optional_int(rate_limit_window)
+                it["model_mode"] = normalize_model_mode(model_mode)
+                it["allowed_models"] = normalize_allowed_models(allowed_models)
                 _persist()
                 return _format_token(it)
         tid = _NEXT_ID
@@ -547,6 +629,8 @@ def seed_for_test(
             "max_concurrency": _as_optional_limit(max_concurrency),
             "rate_limit_count": _as_optional_limit(rate_limit_count),
             "rate_limit_window": _as_optional_int(rate_limit_window),
+            "model_mode": normalize_model_mode(model_mode),
+            "allowed_models": normalize_allowed_models(allowed_models),
         }
         _TOKENS.append(item)
         _persist()

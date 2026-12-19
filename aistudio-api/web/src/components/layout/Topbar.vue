@@ -21,7 +21,7 @@ const theme = useThemeStore()
 </script>
 
 <template>
-  <header class="h-16 bg-white/80 backdrop-blur-md border-b border-gray-200/80 px-4 sm:px-6 flex items-center justify-between sticky top-0 z-30">
+  <header class="h-16 bg-white border-b border-gray-200/80 px-4 sm:px-6 flex items-center justify-between sticky top-0 z-30">
     <div class="flex items-center gap-3">
       <button
         v-if="!embedded"
@@ -79,7 +79,7 @@ const theme = useThemeStore()
       <button
         type="button"
         :disabled="refreshing"
-        class="p-2 text-gray-500 hover:text-gray-800 hover:bg-gray-100 rounded-xl transition-all cursor-pointer disabled:opacity-50"
+        class="p-2 text-gray-500 hover:text-gray-800 hover:bg-gray-100 rounded-xl transition-colors cursor-pointer disabled:opacity-50"
         title="刷新数据"
         @click="emit('refresh')"
       >
