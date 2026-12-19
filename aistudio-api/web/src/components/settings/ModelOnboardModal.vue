@@ -61,12 +61,16 @@ const DISPLAY_TIERS = [
 
 const ALL_BACKEND_TIERS = ['Free', 'Plus', 'Pro_Trial', 'Pro', 'Ultra', 'Ultra_20X'] as const
 
-const SERIES_OPTIONS = [
-  { value: '', label: '自动识别代际（默认）' },
+const BASE_SERIES_OPTIONS = [
+  { value: '9系', label: '9 系' },
+  { value: '8系', label: '8 系' },
+  { value: '7系', label: '7 系' },
   { value: '6系', label: '6 系' },
   { value: '5系', label: '5 系' },
   { value: '4系', label: '4 系' },
   { value: '3系', label: '3 系' },
+  { value: '2系', label: '2 系' },
+  { value: '1系', label: '1 系' },
   { value: '其他', label: '其他分类' },
 ] as const
 
@@ -84,12 +88,14 @@ interface Props {
   modelId?: string
   isNewCreate?: boolean
   templates?: TemplateCandidate[]
+  customGroups?: string[]
 }
 
 const props = withDefaults(defineProps<Props>(), {
   modelId: '',
   isNewCreate: false,
   templates: () => [],
+  customGroups: () => [],
 })
 
 const emit = defineEmits<{
@@ -125,6 +131,7 @@ const probeResult = ref<{
 const editableId = ref('')
 const displayName = ref('')
 const seriesOverride = ref('')
+const customSeriesInput = ref('')
 const autoSeriesLabel = ref('')
 const releaseDateStr = ref('')
 const thinkingLevel = ref('')
@@ -139,7 +146,24 @@ const accessTiers = ref<string[]>(['Free', 'Plus', 'Pro_Trial', 'Pro', 'Ultra', 
 const quotasForm = ref<Record<string, { daily_limit: number; token_wan: string; rule_key: string | null }>>({})
 
 const localTemplates = ref<TemplateCandidate[]>([])
+const localCustomGroups = ref<string[]>([])
 const selectedRefId = ref('')
+
+const seriesDropdownOptions = computed(() => {
+  const customOpts = localCustomGroups.value
+    .filter((g) => !BASE_SERIES_OPTIONS.some((b) => b.value.toLowerCase() === g.toLowerCase()))
+    .map((g) => ({ value: g, label: `${g}（自建分组）` }))
+  return [
+    { value: '', label: '自动识别代际（默认）' },
+    ...customOpts,
+    ...BASE_SERIES_OPTIONS,
+    { value: '__custom__', label: '新建 / 自定义分组…' },
+  ]
+})
+
+const knownSeriesValues = computed(
+  () => new Set<string>(seriesDropdownOptions.value.map((o) => o.value).filter((v) => v !== '__custom__'))
+)
 const applyMode = ref<'copy' | 'merge_group'>('copy')
 const autoRefHint = ref('')
 
@@ -233,6 +257,7 @@ async function loadInitial() {
   autoRefHint.value = ''
   applyMode.value = 'copy'
   localTemplates.value = [...(props.templates || [])]
+  localCustomGroups.value = [...(props.customGroups || [])]
   initEmptyQuotas()
 
   loadingProfile.value = true
@@ -242,9 +267,13 @@ async function loadInitial() {
       profile: ModelProfile
       templates: TemplateCandidate[]
       suggested_reference: string | null
+      custom_groups?: string[]
     }>(`/models/catalog/${encodeURIComponent(lookupId)}`)
 
     localTemplates.value = data.templates || []
+    if (Array.isArray(data.custom_groups)) {
+      localCustomGroups.value = data.custom_groups
+    }
     const p = data.profile
     thinkingDefault.value = p.thinking_default || 'low'
 
@@ -252,6 +281,7 @@ async function loadInitial() {
       editableId.value = ''
       displayName.value = ''
       seriesOverride.value = ''
+      customSeriesInput.value = ''
       autoSeriesLabel.value = '根据模型名自动判断'
       releaseDateStr.value = todayDateStr()
       addToWhitelist.value = true
@@ -275,7 +305,14 @@ async function loadInitial() {
     } else {
       editableId.value = p.id
       displayName.value = p.displayName === p.id ? '' : p.displayName
-      seriesOverride.value = p.series_override || ''
+      const ov = p.series_override || ''
+      if (knownSeriesValues.value.has(ov)) {
+        seriesOverride.value = ov
+        customSeriesInput.value = ''
+      } else {
+        seriesOverride.value = '__custom__'
+        customSeriesInput.value = ov
+      }
       autoSeriesLabel.value = p.series_label || '自动'
       releaseDateStr.value = unixToDateInput(p.released_at)
       addToWhitelist.value = p.in_whitelist || !p.is_configured
@@ -426,6 +463,11 @@ async function handleSave() {
     }
     const normalizedAccess = normalizeAccessTiers(accessTiers.value)
 
+    const finalSeriesOverride =
+      seriesOverride.value === '__custom__'
+        ? customSeriesInput.value.trim()
+        : seriesOverride.value
+
     const resp = await request<{ ok: boolean; profile: ModelProfile; catalog: Record<string, unknown> }>(
       '/models/onboard',
       {
@@ -433,7 +475,7 @@ async function handleSave() {
         body: JSON.stringify({
           model_id: targetId,
           display_name: displayName.value.trim() || null,
-          series_override: seriesOverride.value || '',
+          series_override: finalSeriesOverride || '',
           released_at: dateInputToUnix(releaseDateStr.value),
           is_custom: props.isNewCreate || isCustomOnly.value,
           add_to_whitelist: addToWhitelist.value,
@@ -620,10 +662,18 @@ watch(
             v-model="seriesOverride"
             class="w-full px-2.5 py-1.5 text-xs bg-white border border-gray-200 rounded-lg outline-none focus:border-brand-500"
           >
-            <option v-for="opt in SERIES_OPTIONS" :key="opt.value" :value="opt.value">
+            <option v-for="opt in seriesDropdownOptions" :key="opt.value" :value="opt.value">
               {{ opt.label }}
             </option>
           </select>
+          <input
+            v-if="seriesOverride === '__custom__'"
+            v-model="customSeriesInput"
+            type="text"
+            maxlength="32"
+            placeholder="输入新分组名（如：主力、生图、10系）"
+            class="mt-1.5 w-full px-2.5 py-1.5 text-xs bg-white border border-gray-200 rounded-lg outline-none focus:border-brand-500"
+          />
         </div>
 
         <div>

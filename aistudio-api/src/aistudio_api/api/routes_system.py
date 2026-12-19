@@ -560,6 +560,8 @@ async def _build_model_filter_catalog_payload(
         session=session, force_refresh=force_refresh
     )
     customs = model_catalog.load_custom_models()
+    custom_groups = model_catalog.load_custom_groups()
+    custom_groups_low = {g.lower() for g in custom_groups}
     starred_low = {m.lower() for m in model_catalog.load_starred_models()}
     new_low = {m.lower() for m in model_catalog.inspect_new_models(discovered)}
 
@@ -628,6 +630,20 @@ async def _build_model_filter_catalog_payload(
     ordered_versions = sorted(ver_groups.items(), key=lambda kv: ver_sort_keys.get(kv[0], (0, (0,))), reverse=True)
     groups = [{"version": v, "models": ms} for v, ms in ordered_versions]
 
+    # 确保新建但暂未归入模型的自建分组也展示在列表中
+    for cg in custom_groups:
+        series_groups_map.setdefault(
+            cg,
+            {
+                "series_key": cg,
+                "label": cg,
+                "wildcard": cg,
+                "sort_key": (2, cg.lower()),
+                "versions": set(),
+                "models": [],
+            },
+        )
+
     series_groups = []
     for sg in sorted(series_groups_map.values(), key=lambda x: x["sort_key"], reverse=True):  # type: ignore[arg-type,return-value]
         series_groups.append(
@@ -635,6 +651,7 @@ async def _build_model_filter_catalog_payload(
                 "series_key": sg["series_key"],
                 "label": sg["label"],
                 "wildcard": sg["wildcard"],
+                "is_custom_group": str(sg["series_key"]).lower() in custom_groups_low,
                 "versions": sorted(sg["versions"], key=lambda v: ver_sort_keys.get(v, (0, (0,))), reverse=True),  # type: ignore[arg-type]
                 "models": sorted(
                     sg["models"],  # type: ignore[arg-type]
@@ -653,6 +670,7 @@ async def _build_model_filter_catalog_payload(
         "config": model_filter.load(),
         "groups": groups,
         "series_groups": series_groups,
+        "custom_groups": custom_groups,
         "models_meta": models_meta,
         "new_models": new_models,
         "templates": templates,
@@ -840,6 +858,10 @@ class ModelStarPayload(BaseModel):
     starred: bool
 
 
+class ModelGroupPayload(BaseModel):
+    name: str
+
+
 class ModelDismissNewPayload(BaseModel):
     model_ids: list[str] = []
 
@@ -876,6 +898,7 @@ async def get_model_catalog_profile(
         "profile": profile,
         "templates": templates,
         "suggested_reference": suggested_ref,
+        "custom_groups": model_catalog.load_custom_groups(),
     }
 
 
@@ -915,6 +938,38 @@ async def post_model_star(
         "starred": starred_list,
         "templates": model_catalog.list_reference_candidates(discovered),
     }
+
+
+@protected_router.post("/models/groups")
+async def post_model_group(
+    req: ModelGroupPayload,
+    runtime_state: RuntimeState = Depends(get_runtime_state),
+) -> dict[str, object]:
+    """新建自建模型分组（如 生图、主力、TTS、10系）。"""
+    from aistudio_api.application import model_catalog
+
+    try:
+        groups = model_catalog.add_custom_group(req.name)
+    except ValueError as exc:
+        raise HTTPException(400, detail=str(exc)) from exc
+    catalog = await _build_model_filter_catalog_payload(runtime_state, force_refresh=False)
+    return {"ok": True, "custom_groups": groups, "catalog": catalog}
+
+
+@protected_router.delete("/models/groups/{group_name:path}")
+async def delete_model_group(
+    group_name: str,
+    runtime_state: RuntimeState = Depends(get_runtime_state),
+) -> dict[str, object]:
+    """删除自建模型分组，并将归属该分组的模型恢复为自动识别代际。"""
+    from aistudio_api.application import model_catalog
+
+    try:
+        groups = model_catalog.remove_custom_group(group_name)
+    except ValueError as exc:
+        raise HTTPException(400, detail=str(exc)) from exc
+    catalog = await _build_model_filter_catalog_payload(runtime_state, force_refresh=False)
+    return {"ok": True, "custom_groups": groups, "catalog": catalog}
 
 
 @protected_router.post("/models/dismiss-new")

@@ -35,6 +35,7 @@ interface SeriesGroup {
   series_key: string
   label: string
   wildcard: string
+  is_custom_group?: boolean
   versions: string[]
   models: string[]
 }
@@ -61,6 +62,7 @@ interface CatalogPayload {
   config: FilterConfig
   groups: Group[]
   series_groups?: SeriesGroup[]
+  custom_groups?: string[]
   models_meta?: ModelMeta[]
   new_models?: ModelMeta[]
   templates?: TemplateCandidate[]
@@ -82,6 +84,9 @@ const applyOrderToV1 = ref(false)
 
 const groups = ref<Group[]>([])
 const seriesGroups = ref<SeriesGroup[]>([])
+const customGroups = ref<string[]>([])
+const newGroupName = ref('')
+const managingGroup = ref(false)
 const modelsMeta = ref<ModelMeta[]>([])
 const newModels = ref<ModelMeta[]>([])
 const templates = ref<TemplateCandidate[]>([])
@@ -197,6 +202,7 @@ function applyCatalogPayload(data: CatalogPayload) {
   applyOrderToV1.value = !!data.config?.apply_order_to_v1
   groups.value = data.groups || []
   seriesGroups.value = data.series_groups || []
+  customGroups.value = data.custom_groups || []
   modelsMeta.value = data.models_meta || []
   newModels.value = data.new_models || []
   templates.value = data.templates || []
@@ -280,6 +286,18 @@ function toggleModel(m: string) {
 function selectOnly(target: string[]) {
   selectedVersions.value = [...target]
   mode.value = 'versions'
+}
+
+function modernSeriesWildcards(minMajor = 4): string[] {
+  const set = new Set<string>()
+  for (const sg of seriesGroups.value) {
+    const m = /^(\d+)系$/.exec(sg.wildcard)
+    if (m && Number(m[1]) >= minMajor) set.add(sg.wildcard)
+  }
+  for (let n = minMajor; n <= 9; n += 1) {
+    set.add(`${n}系`)
+  }
+  return [...set].sort((a, b) => Number(b.replace(/\D/g, '')) - Number(a.replace(/\D/g, '')))
 }
 
 function allowAll() {
@@ -378,6 +396,65 @@ function handleModalDeleted(deletedId: string) {
   setTimeout(() => (notice.value = ''), 3500)
 }
 
+async function createCustomGroup() {
+  const name = newGroupName.value.trim()
+  if (!name) {
+    error.value = '请先输入自建分组名称（如：主力、生图、TTS、10系）'
+    return
+  }
+  managingGroup.value = true
+  error.value = ''
+  try {
+    const resp = await request<{ ok: boolean; custom_groups: string[]; catalog: CatalogPayload }>(
+      '/models/groups',
+      {
+        method: 'POST',
+        body: JSON.stringify({ name }),
+      }
+    )
+    if (resp.catalog) {
+      applyCatalogPayload(resp.catalog)
+    } else {
+      customGroups.value = resp.custom_groups || []
+    }
+    newGroupName.value = ''
+    notice.value = `已创建自建分组「${name}」（点击模型右侧 ⚙ 可将该模型归入此分组）`
+    setTimeout(() => (notice.value = ''), 4500)
+  } catch (err) {
+    error.value = err instanceof Error ? err.message : String(err)
+  } finally {
+    managingGroup.value = false
+  }
+}
+
+async function deleteCustomGroup(groupName: string) {
+  if (!window.confirm(`确认删除自建分组「${groupName}」吗？\n（仅移除分组，原归属此分组的模型将恢复为自动识别代际）`)) {
+    return
+  }
+  managingGroup.value = true
+  error.value = ''
+  try {
+    const resp = await request<{ ok: boolean; custom_groups: string[]; catalog: CatalogPayload }>(
+      `/models/groups/${encodeURIComponent(groupName)}`,
+      { method: 'DELETE' }
+    )
+    if (resp.catalog) {
+      applyCatalogPayload(resp.catalog)
+    } else {
+      customGroups.value = resp.custom_groups || []
+    }
+    selectedVersions.value = selectedVersions.value.filter(
+      (v) => v.toLowerCase() !== groupName.toLowerCase()
+    )
+    notice.value = `已删除自建分组「${groupName}」`
+    setTimeout(() => (notice.value = ''), 3500)
+  } catch (err) {
+    error.value = err instanceof Error ? err.message : String(err)
+  } finally {
+    managingGroup.value = false
+  }
+}
+
 const { collapsed, toggle } = useCollapse('model-filter')
 
 onMounted(() => load(false))
@@ -395,7 +472,7 @@ onMounted(() => load(false))
         <div>
           <h3 class="text-sm font-bold text-gray-900">OpenAI 模型白名单与新模型接入</h3>
           <p class="text-xs text-gray-400 mt-0.5">
-            只有允许的模型会出现在 <code class="text-gray-600">/v1/models</code> 里；支持自动识别 4系/5系 与新模型一键配额接入。当前允许
+            只有允许的模型会出现在 <code class="text-gray-600">/v1/models</code> 里；支持自动识别任意代际（3系～9系及更高）与新模型一键配额接入。当前允许
             <span class="text-brand-600 font-semibold">{{ allowedCount }}</span> / {{ totalModels }} 个。
           </p>
         </div>
@@ -428,6 +505,77 @@ onMounted(() => load(false))
       </div>
 
       <div v-else class="p-5 space-y-4">
+        <!-- 保存（置顶，展开即可直接保存） -->
+        <div class="flex flex-wrap items-center gap-3 pb-3 border-b border-gray-100">
+          <button
+            type="button"
+            class="text-xs px-4 py-2 rounded-lg bg-brand-500 text-white font-medium hover:bg-brand-600 cursor-pointer flex items-center gap-1.5 disabled:opacity-50"
+            :disabled="saving"
+            @click="save"
+          >
+            <Loader2 v-if="saving" class="w-3.5 h-3.5 animate-spin" />
+            <Save v-else class="w-3.5 h-3.5" />
+            {{ saving ? '保存中…' : '保存' }}
+          </button>
+          <span class="text-[11px] text-gray-400">
+            保存后立即生效，不需要重启服务
+          </span>
+        </div>
+
+        <!-- 提示 -->
+        <div v-if="error" class="text-xs text-rose-700 bg-rose-50 border border-rose-200 rounded-lg px-3 py-2">
+          {{ error }}
+        </div>
+        <div v-if="notice" class="text-xs text-emerald-700 bg-emerald-50 border border-emerald-200 rounded-lg px-3 py-2">
+          {{ notice }}
+        </div>
+
+        <!-- 自建分组快捷栏 -->
+        <div class="rounded-xl border border-gray-200/80 bg-gray-50/60 px-3.5 py-2.5 space-y-2">
+          <div class="flex flex-wrap items-center gap-2">
+            <span class="text-[11px] font-semibold text-gray-700 shrink-0">自建分组：</span>
+            <input
+              v-model="newGroupName"
+              type="text"
+              maxlength="32"
+              placeholder="输入新分组名（如：主力、生图、TTS、10系）"
+              class="flex-1 min-w-[12rem] px-2.5 py-1 text-xs bg-white border border-gray-200 rounded-lg outline-none focus:border-brand-500"
+              @keyup.enter="createCustomGroup"
+            />
+            <button
+              type="button"
+              class="text-xs px-2.5 py-1 rounded-lg border border-brand-200 bg-brand-50 text-brand-700 hover:bg-brand-100 cursor-pointer flex items-center gap-1 font-medium disabled:opacity-50 shrink-0"
+              :disabled="managingGroup"
+              @click="createCustomGroup"
+            >
+              <Loader2 v-if="managingGroup" class="w-3 h-3 animate-spin" />
+              <Plus v-else class="w-3.5 h-3.5" />
+              新建分组
+            </button>
+          </div>
+          <div v-if="customGroups.length" class="flex flex-wrap gap-1.5">
+            <span
+              v-for="cg in customGroups"
+              :key="cg"
+              class="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-white border border-brand-200 text-[11px] text-gray-800"
+            >
+              <span>{{ cg }}</span>
+              <button
+                type="button"
+                class="text-gray-400 hover:text-rose-600 cursor-pointer"
+                :disabled="managingGroup"
+                title="删除此自建分组（模型将恢复自动识别代际）"
+                @click="deleteCustomGroup(cg)"
+              >
+                <X class="w-3 h-3" />
+              </button>
+            </span>
+          </div>
+          <div v-else class="text-[11px] text-gray-400">
+            暂未自建分组；新建后可在「按版本」中整组勾选，或在任意模型右侧 ⚙ 归入该分组。
+          </div>
+        </div>
+
         <!-- 发现新模型提示条 -->
         <div
           v-if="newModels.length > 0"
@@ -532,13 +680,13 @@ onMounted(() => load(false))
           <button
             type="button"
             class="px-2 py-1 rounded border border-gray-200 hover:bg-gray-50 cursor-pointer"
-            @click="selectOnly(['5系', '4系', '3.8', '3.6'])"
-          >5系 + 4系 + 3.8 + 3.6</button>
+            @click="selectOnly([...modernSeriesWildcards(4), '3.8', '3.6'])"
+          >4系～9系+ 及 3.8/3.6</button>
           <button
             type="button"
             class="px-2 py-1 rounded border border-gray-200 hover:bg-gray-50 cursor-pointer"
-            @click="selectOnly(['5系', '4系'])"
-          >仅 5系 + 4系（自动含 4.x/5.x）</button>
+            @click="selectOnly(modernSeriesWildcards(4))"
+          >仅 4系+（自动含 4.x～9.x+）</button>
           <button
             type="button"
             class="px-2 py-1 rounded border border-gray-200 hover:bg-gray-50 cursor-pointer"
@@ -550,7 +698,7 @@ onMounted(() => load(false))
         <div v-if="mode === 'versions'" class="space-y-3">
           <div v-if="seriesGroups.length" class="space-y-1.5">
             <div class="text-[11px] font-medium text-gray-500">
-              整系自动通配（勾选整系后，后续新出现的同系子版本如 4.5 / 5.x 将自动加入白名单）：
+              整系自动通配（勾选整系后，后续新出现的同系子版本如 4.x / 5.x / 6.x～9.x+ 将自动加入白名单）：
             </div>
             <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2">
               <button
@@ -577,10 +725,14 @@ onMounted(() => load(false))
                     <Check v-if="selectedVersions.includes(sg.wildcard)" class="w-3 h-3 text-white" />
                   </span>
                   <span class="text-xs font-bold text-gray-900">{{ sg.label }}</span>
+                  <span
+                    v-if="sg.is_custom_group"
+                    class="text-[10px] px-1 py-0.5 rounded bg-brand-50 text-brand-700 border border-brand-200"
+                  >自建</span>
                   <span class="text-[11px] text-gray-400">{{ sg.models.length }} 个</span>
                 </div>
                 <div class="text-[10px] text-gray-400 mt-1 truncate pl-6">
-                  含：{{ sg.models.slice(0, 3).join('、') }}
+                  {{ sg.models.length ? `含：${sg.models.slice(0, 3).join('、')}` : '暂无模型（点右侧 ⚙ 归入）' }}
                 </div>
               </button>
             </div>
@@ -635,7 +787,7 @@ onMounted(() => load(false))
             <input
               v-model="modelSearch"
               type="text"
-              placeholder="搜索模型名、代际或分组（如 helium、5系、flash、其他）..."
+              placeholder="搜索模型名、代际或分组（如 helium、4系、6系、9系、flash、其他）..."
               class="flex-1 min-w-0 px-3 py-1.5 text-xs bg-gray-50 border border-gray-200 rounded-lg outline-none focus:bg-white focus:border-brand-500"
             />
             <div class="flex items-center gap-2 text-[11px] shrink-0">
@@ -850,31 +1002,6 @@ onMounted(() => load(false))
             当前暂无标星模板；可切到「指定模型」点任意模型右侧的 ☆ 或在接入弹窗中设为参考模板。
           </div>
         </div>
-
-        <!-- 提示 -->
-        <div v-if="error" class="text-xs text-rose-700 bg-rose-50 border border-rose-200 rounded-lg px-3 py-2">
-          {{ error }}
-        </div>
-        <div v-if="notice" class="text-xs text-emerald-700 bg-emerald-50 border border-emerald-200 rounded-lg px-3 py-2">
-          {{ notice }}
-        </div>
-
-        <!-- 保存 -->
-        <div class="flex items-center gap-3 pt-1">
-          <button
-            type="button"
-            class="text-xs px-4 py-2 rounded-lg bg-brand-500 text-white font-medium hover:bg-brand-600 cursor-pointer flex items-center gap-1.5 disabled:opacity-50"
-            :disabled="saving"
-            @click="save"
-          >
-            <Loader2 v-if="saving" class="w-3.5 h-3.5 animate-spin" />
-            <Save v-else class="w-3.5 h-3.5" />
-            {{ saving ? '保存中…' : '保存' }}
-          </button>
-          <span class="text-[11px] text-gray-400">
-            保存后立即生效，不需要重启服务
-          </span>
-        </div>
       </div>
     </div>
 
@@ -883,6 +1010,7 @@ onMounted(() => load(false))
       :model-id="modalTargetId"
       :is-new-create="modalCreateMode"
       :templates="templates"
+      :custom-groups="customGroups"
       @saved="handleModalSaved"
       @deleted="handleModalDeleted"
       @starred-changed="syncStarState"

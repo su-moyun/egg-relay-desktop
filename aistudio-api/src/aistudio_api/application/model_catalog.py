@@ -87,12 +87,27 @@ def _parse_version_tuple(version_str: str) -> tuple[int, ...]:
     return tuple(parts)
 
 
+_RESERVED_GROUP_NAMES = {"其他", "other", "__custom__", "自动", "auto"}
+_NUMERIC_SERIES_RE = re.compile(r"^(?:major:)?(\d+)\s*系?$", re.IGNORECASE)
+
+
+def normalize_custom_group_name(name: str | None) -> str:
+    """规范化用户自建分组名，纯数字/N系仍归一为 N系。"""
+    raw = str(name or "").strip()
+    if not raw:
+        return ""
+    m_num = _NUMERIC_SERIES_RE.fullmatch(raw)
+    if m_num:
+        return f"{int(m_num.group(1))}系"
+    return raw
+
+
 def classify_model_version(
     model_id: str,
     *,
     override_series: str | None = None,
 ) -> dict[str, Any]:
-    """解析模型代际与子版本号，剔除 `-MM-YYYY` / `-YYYY-MM-DD` 日期后缀干扰。"""
+    """解析模型代际/自建分组与子版本号，剔除 `-MM-YYYY` / `-YYYY-MM-DD` 日期后缀干扰。"""
     clean = _normalize_id(model_id).lower()
     stripped = re.sub(r"-(?:0[1-9]|1[0-2])-20\d{2}(?=-|$)", "", clean)
     stripped = re.sub(
@@ -106,10 +121,10 @@ def classify_model_version(
     extracted_ver = m.group(1) if m else ""
 
     ov_raw = str(override_series or "").strip()
-    ov_digits = re.search(r"(\d+)", ov_raw) if ov_raw else None
+    ov_numeric = _NUMERIC_SERIES_RE.fullmatch(ov_raw) if ov_raw else None
 
-    if ov_digits:
-        major = ov_digits.group(1)
+    if ov_numeric:
+        major = str(int(ov_numeric.group(1)))
         version = extracted_ver or major
         major_num = int(major)
         series_key = f"{major}系"
@@ -123,6 +138,28 @@ def classify_model_version(
             "series_key": series_key,
             "series_label": series_label,
             "series_sort_key": (1, major_num),
+        }
+
+    if ov_raw and ov_raw.lower() in {"其他", "other"}:
+        return {
+            "version": "其他",
+            "major": "其他",
+            "major_num": -1,
+            "version_sort_key": (0, (0,)),
+            "series_key": "其他",
+            "series_label": "其他",
+            "series_sort_key": (0, -1),
+        }
+
+    if ov_raw:
+        return {
+            "version": ov_raw,
+            "major": ov_raw,
+            "major_num": -1,
+            "version_sort_key": (2, (0,), ov_raw.lower()),
+            "series_key": ov_raw,
+            "series_label": ov_raw,
+            "series_sort_key": (2, ov_raw.lower()),
         }
 
     if extracted_ver:
@@ -369,40 +406,83 @@ def merge_upstream_with_custom(upstream_models: list[dict[str, object]]) -> list
     return merged
 
 
-# ─── 双向可标星 / 取消标星参考模板 (data/model_templates.json) ───
+# ─── 双向可标星模板 & 自建分组 (data/model_templates.json) ───
 
 
-def load_starred_models() -> list[str]:
+def _load_templates_payload() -> dict[str, Any]:
     path = _templates_path()
     path_key = str(path.resolve())
     with _LOCK:
         if _TEMPLATES_CACHE is not None and _TEMPLATES_CACHE[0] == path_key:
-            return list(_TEMPLATES_CACHE[1].get("starred") or [])
+            return {
+                "initialized": True,
+                "starred": list(_TEMPLATES_CACHE[1].get("starred") or []),
+                "custom_groups": list(_TEMPLATES_CACHE[1].get("custom_groups") or []),
+            }
 
     if not path.is_file():
-        initial = {"initialized": True, "starred": list(DEFAULT_STARRED_MODELS)}
+        initial: dict[str, Any] = {
+            "initialized": True,
+            "starred": list(DEFAULT_STARRED_MODELS),
+            "custom_groups": [],
+        }
         try:
             atomic_write_json(path, initial)
         except Exception as exc:  # noqa: BLE001
             logger.debug("初始化 model_templates.json 失败: %s", exc)
         with _LOCK:
             globals()["_TEMPLATES_CACHE"] = (path_key, initial)
-        return list(initial["starred"])
+        return {
+            "initialized": True,
+            "starred": list(initial["starred"]),
+            "custom_groups": [],
+        }
 
     data = _load_json_dict(path)
     raw_starred = data.get("starred")
     starred: list[str] = []
-    seen: set[str] = set()
+    seen_s: set[str] = set()
     if isinstance(raw_starred, list):
         for s in raw_starred:
             mid = _normalize_id(str(s or ""))
-            if mid and mid.lower() not in seen:
-                seen.add(mid.lower())
+            if mid and mid.lower() not in seen_s:
+                seen_s.add(mid.lower())
                 starred.append(mid)
-    payload = {"initialized": True, "starred": starred}
+    raw_groups = data.get("custom_groups")
+    groups: list[str] = []
+    seen_g: set[str] = set()
+    if isinstance(raw_groups, list):
+        for g in raw_groups:
+            gn = normalize_custom_group_name(str(g or ""))
+            if gn and gn.lower() not in _RESERVED_GROUP_NAMES and gn.lower() not in seen_g:
+                seen_g.add(gn.lower())
+                groups.append(gn)
+    payload: dict[str, Any] = {"initialized": True, "starred": starred, "custom_groups": groups}
     with _LOCK:
         globals()["_TEMPLATES_CACHE"] = (path_key, payload)
-    return list(starred)
+    return {
+        "initialized": True,
+        "starred": list(starred),
+        "custom_groups": list(groups),
+    }
+
+
+def _save_templates_payload(starred: list[str], custom_groups: list[str]) -> dict[str, Any]:
+    path = _templates_path()
+    payload: dict[str, Any] = {
+        "initialized": True,
+        "starred": list(starred),
+        "custom_groups": list(custom_groups),
+    }
+    atomic_write_json(path, payload)
+    path_key = str(path.resolve())
+    with _LOCK:
+        globals()["_TEMPLATES_CACHE"] = (path_key, payload)
+    return payload
+
+
+def load_starred_models() -> list[str]:
+    return list(_load_templates_payload()["starred"])
 
 
 def set_starred(model_id: str, starred: bool) -> list[str]:
@@ -410,17 +490,56 @@ def set_starred(model_id: str, starred: bool) -> list[str]:
     clean_id = _normalize_id(model_id)
     if not clean_id:
         raise ValueError("模型 ID 不能为空")
-    current = load_starred_models()
-    filtered = [m for m in current if m.lower() != clean_id.lower()]
+    state = _load_templates_payload()
+    filtered = [m for m in state["starred"] if m.lower() != clean_id.lower()]
     if starred:
         filtered.append(clean_id)
-    path = _templates_path()
-    payload = {"initialized": True, "starred": filtered}
-    atomic_write_json(path, payload)
-    path_key = str(path.resolve())
-    with _LOCK:
-        globals()["_TEMPLATES_CACHE"] = (path_key, payload)
+    _save_templates_payload(filtered, state["custom_groups"])
     return list(filtered)
+
+
+def load_custom_groups() -> list[str]:
+    return list(_load_templates_payload()["custom_groups"])
+
+
+def add_custom_group(name: str) -> list[str]:
+    """新建自定义模型分组（支持任意命名，如 生图、主力、TTS、10系）。"""
+    gn = normalize_custom_group_name(name)
+    if not gn:
+        raise ValueError("分组名称不能为空")
+    if len(gn) > 32:
+        raise ValueError("分组名称最多 32 个字符")
+    if gn.lower() in _RESERVED_GROUP_NAMES:
+        raise ValueError(f"「{gn}」为保留名称，请换一个分组名")
+    state = _load_templates_payload()
+    groups = list(state["custom_groups"])
+    if not any(existing.lower() == gn.lower() for existing in groups):
+        groups.append(gn)
+        _save_templates_payload(state["starred"], groups)
+    return groups
+
+
+def remove_custom_group(name: str) -> list[str]:
+    """删除自定义分组，并将归属该分组的模型重置为自动识别代际。"""
+    gn = normalize_custom_group_name(name)
+    if not gn:
+        raise ValueError("分组名称不能为空")
+    state = _load_templates_payload()
+    groups = [g for g in state["custom_groups"] if g.lower() != gn.lower()]
+    if len(groups) == len(state["custom_groups"]):
+        return groups
+    _save_templates_payload(state["starred"], groups)
+
+    items = load_custom_models()
+    changed = False
+    for entry in items.values():
+        cur_ov = normalize_custom_group_name(str(entry.get("series_override") or ""))
+        if cur_ov.lower() == gn.lower():
+            entry["series_override"] = ""
+            changed = True
+    if changed:
+        _save_custom_models(items)
+    return groups
 
 
 # ─── 新模型雷达比对 (data/known_models.json) ───
@@ -878,6 +997,10 @@ def apply_model_onboarding(
             released_at=int(released_at) if released_at else None,
             is_custom_only=not in_upstream,
         )
+    if series_override and str(series_override).strip():
+        gn = normalize_custom_group_name(str(series_override))
+        if gn and gn.lower() not in _RESERVED_GROUP_NAMES and not _NUMERIC_SERIES_RE.fullmatch(gn):
+            add_custom_group(gn)
 
     # 2. 更新 config.yaml 中的 paid_model_rules & tier_quotas
     cfg_path = resolve_config_file(config_path)

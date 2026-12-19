@@ -168,6 +168,7 @@ def is_allowed(base_model: str) -> bool:
     info = model_catalog.classify_model_version(name, override_series=override_series or None)
     model_ver = str(info["version"]).lower()
     model_major = str(info["major"]).lower()
+    model_series = str(info["series_key"]).lower()
 
     for ver in cfg["versions"]:
         v = ver.strip().lower()
@@ -182,7 +183,7 @@ def is_allowed(base_model: str) -> bool:
             if model_major == m_series.group(1):
                 return True
             continue
-        if model_ver == v:
+        if model_ver == v or model_series == v:
             return True
     return False
 

@@ -158,6 +158,27 @@ onMounted(() => load(false))
     </div>
 
     <div v-else class="p-5 space-y-3">
+      <div class="flex flex-wrap items-center gap-3 pb-3 border-b border-gray-100">
+        <button
+          type="button"
+          class="text-xs px-4 py-2 rounded-lg bg-brand-500 text-white font-medium hover:bg-brand-600 cursor-pointer flex items-center gap-1.5 disabled:opacity-50"
+          :disabled="saving"
+          @click="save"
+        >
+          <Loader2 v-if="saving" class="w-3.5 h-3.5 animate-spin" />
+          <Save v-else class="w-3.5 h-3.5" />
+          {{ saving ? '保存中…' : '保存' }}
+        </button>
+        <span class="text-[11px] text-gray-400">保存后下次派单立即生效</span>
+      </div>
+
+      <div v-if="error" class="text-xs text-rose-700 bg-rose-50 border border-rose-200 rounded-lg px-3 py-2">
+        {{ error }}
+      </div>
+      <div v-if="notice" class="text-xs text-emerald-700 bg-emerald-50 border border-emerald-200 rounded-lg px-3 py-2">
+        {{ notice }}
+      </div>
+
       <div
         v-for="a in accounts"
         :key="a.id"
@@ -228,27 +249,6 @@ onMounted(() => load(false))
             </div>
           </div>
         </div>
-      </div>
-
-      <div v-if="error" class="text-xs text-rose-700 bg-rose-50 border border-rose-200 rounded-lg px-3 py-2">
-        {{ error }}
-      </div>
-      <div v-if="notice" class="text-xs text-emerald-700 bg-emerald-50 border border-emerald-200 rounded-lg px-3 py-2">
-        {{ notice }}
-      </div>
-
-      <div class="flex items-center gap-3 pt-1">
-        <button
-          type="button"
-          class="text-xs px-4 py-2 rounded-lg bg-brand-500 text-white font-medium hover:bg-brand-600 cursor-pointer flex items-center gap-1.5 disabled:opacity-50"
-          :disabled="saving"
-          @click="save"
-        >
-          <Loader2 v-if="saving" class="w-3.5 h-3.5 animate-spin" />
-          <Save v-else class="w-3.5 h-3.5" />
-          {{ saving ? '保存中…' : '保存' }}
-        </button>
-        <span class="text-[11px] text-gray-400">保存后下次派单立即生效</span>
       </div>
     </div>
     </div>

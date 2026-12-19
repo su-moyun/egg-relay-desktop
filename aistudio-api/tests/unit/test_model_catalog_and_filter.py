@@ -211,6 +211,18 @@ async def test_bidirectional_starring_and_unstarring_built_in_and_custom(
             assert "5X" not in tpl_ids["gemini-5-alpha"]["summary"]
             assert "20X" not in tpl_ids["gemini-5-alpha"]["summary"]
 
+            # 自建任意命名分组（含带数字非 N系 名称）与删除联动
+            assert model_catalog.classify_model_version("gemini-3.8-flash", override_series="主力")["series_key"] == "主力"
+            assert model_catalog.classify_model_version("gemini-3.8-flash", override_series="3D实验")["series_key"] == "3D实验"
+            assert model_catalog.classify_model_version("gemini-9-pro")["series_key"] == "9系"
+            assert model_catalog.classify_model_version("gemini-12-flash")["series_key"] == "12系"
+            r_grp_add = await client.post("/models/groups", json={"name": "主力"})
+            assert r_grp_add.status_code == 200
+            assert "主力" in r_grp_add.json()["custom_groups"]
+            r_grp_del = await client.delete("/models/groups/主力")
+            assert r_grp_del.status_code == 200
+            assert "主力" not in r_grp_del.json()["custom_groups"]
+
             r_cat_beta = await client.get("/models/catalog/gemini-5-beta")
             assert r_cat_beta.status_code == 200
             assert r_cat_beta.json()["suggested_reference"] == "gemini-5-alpha"

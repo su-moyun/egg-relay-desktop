@@ -152,6 +152,31 @@ onMounted(() => load(false))
     </div>
 
     <div v-else class="p-5 space-y-4">
+      <!-- 保存（置顶） -->
+      <div class="flex flex-wrap items-center gap-3 pb-3 border-b border-gray-100">
+        <button
+          type="button"
+          class="text-xs px-4 py-2 rounded-lg bg-purple-500 text-white font-medium hover:bg-purple-600 cursor-pointer flex items-center gap-1.5 disabled:opacity-50"
+          :disabled="saving"
+          @click="save"
+        >
+          <Loader2 v-if="saving" class="w-3.5 h-3.5 animate-spin" />
+          <Save v-else class="w-3.5 h-3.5" />
+          {{ saving ? '保存中…' : '保存' }}
+        </button>
+        <span class="text-[11px] text-gray-400">
+          默认：<span class="text-gray-700 font-medium">{{ LABEL[defaultLevel] }}</span>
+          <template v-if="customCount"> · 单独：{{ customCount }} 个模型</template>
+        </span>
+      </div>
+
+      <div v-if="error" class="text-xs text-rose-700 bg-rose-50 border border-rose-200 rounded-lg px-3 py-2">
+        {{ error }}
+      </div>
+      <div v-if="notice" class="text-xs text-emerald-700 bg-emerald-50 border border-emerald-200 rounded-lg px-3 py-2">
+        {{ notice }}
+      </div>
+
       <!-- 默认档位 -->
       <div class="flex items-center gap-2 flex-wrap">
         <span class="text-xs text-gray-500 mr-1">默认档位：</span>
@@ -218,30 +243,6 @@ onMounted(() => load(false))
             </div>
           </div>
         </div>
-      </div>
-
-      <div v-if="error" class="text-xs text-rose-700 bg-rose-50 border border-rose-200 rounded-lg px-3 py-2">
-        {{ error }}
-      </div>
-      <div v-if="notice" class="text-xs text-emerald-700 bg-emerald-50 border border-emerald-200 rounded-lg px-3 py-2">
-        {{ notice }}
-      </div>
-
-      <div class="flex items-center gap-3 pt-1">
-        <button
-          type="button"
-          class="text-xs px-4 py-2 rounded-lg bg-purple-500 text-white font-medium hover:bg-purple-600 cursor-pointer flex items-center gap-1.5 disabled:opacity-50"
-          :disabled="saving"
-          @click="save"
-        >
-          <Loader2 v-if="saving" class="w-3.5 h-3.5 animate-spin" />
-          <Save v-else class="w-3.5 h-3.5" />
-          {{ saving ? '保存中…' : '保存' }}
-        </button>
-        <span class="text-[11px] text-gray-400">
-          默认：<span class="text-gray-700 font-medium">{{ LABEL[defaultLevel] }}</span>
-          <template v-if="customCount"> · 单独：{{ customCount }} 个模型</template>
-        </span>
       </div>
     </div>
     </div>
