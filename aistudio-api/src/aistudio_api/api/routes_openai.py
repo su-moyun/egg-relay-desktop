@@ -61,6 +61,21 @@ def _stream_preflight_seconds() -> float:
         return 8.0
 
 
+def _upstream_model_prefix(is_segmented: bool, mode: str | None) -> str:
+    """独立上游请求要带在模型名前的别名前缀。
+
+    - 分段回复（流式扛截断-）：交给上游自己的「流式扛截断-」模型跑多轮，
+      本地不再注入 final 工具、也不再解包；
+    - 工具包裹（抗截断-）：沿用原来的「抗截断-」透传；
+    - 其余：原样。
+    """
+    if is_segmented:
+        return reply_tool.SEGMENTED_PREFIX
+    if mode == "transport_tool":
+        return "抗截断-"
+    return ""
+
+
 def _extract_sse_error(chunk: str) -> tuple[int, str, str] | None:
     """识别 openai_stream 产出的单帧 SSE error 载荷。"""
     text = chunk.strip()
@@ -284,16 +299,21 @@ async def chat_completions(
 
     segmented_real, is_segmented = reply_tool.split_segmented_model(orig_model)
     segmented_injected = False
+    # 独立上游自带「流式扛截断-」模型（上游内部自己会跑完 final 工具的多轮循环）。
+    # 命中独立上游时不再本地注入/解包单轮工具，直接把「流式扛截断-」前缀透传给上游处理。
+    upstream_handles_segmented = is_segmented and (
+        moon_upstream.match_upstream(split_model_alias(segmented_real)[0]) is not None
+    )
     if is_segmented:
-        raw_bytes = json.dumps(body, ensure_ascii=False).encode("utf-8")
-        injected_bytes, segmented_injected = reply_tool.inject_reply_tool(
-            raw_bytes, real_model=segmented_real
-        )
-        if segmented_injected:
-            body = json.loads(injected_bytes.decode("utf-8"))
-        else:
-            body = dict(body)
-            body["model"] = segmented_real
+        body = dict(body)
+        body["model"] = segmented_real
+        if not upstream_handles_segmented:
+            raw_bytes = json.dumps(body, ensure_ascii=False).encode("utf-8")
+            injected_bytes, segmented_injected = reply_tool.inject_reply_tool(
+                raw_bytes, real_model=segmented_real
+            )
+            if segmented_injected:
+                body = json.loads(injected_bytes.decode("utf-8"))
 
     raw_model = str(body.get("model") or "")
     real_model, mode = split_model_alias(raw_model)
@@ -308,7 +328,7 @@ async def chat_completions(
         from aistudio_api.application import search_settings
 
         up_body = search_settings.strip_search_tools_openai(body, api_key=req_api_key)
-        up_prefix = "抗截断-" if (not is_segmented and mode == "transport_tool") else ""
+        up_prefix = _upstream_model_prefix(is_segmented, mode)
         resp = await moon_upstream.forward_openai_chat(
             up_body, real_model, upstream=matched_upstream, upstream_prefix=up_prefix
         )
@@ -531,22 +551,27 @@ async def list_models(
             }
         )
     seen = {item["id"] for item in items}
+    native_wrapped_ids: set[str] = set()
     for up, moon_id in await moon_upstream.fetch_all_prefixed_models():
         owner = str(up.get("name") or up.get("id") or "upstream")
-        anti_id = f"抗截断-{moon_id}"
-        if anti_id not in seen:
-            seen.add(anti_id)
-            items.append(
-                {
-                    "id": anti_id,
-                    "object": "model",
-                    "created": 0,
-                    "owned_by": owner,
-                    "permission": [],
-                    "root": moon_id,
-                    "parent": moon_id,
-                }
-            )
+        is_native_wrap = moon_upstream.is_native_wrapped_model(moon_id, up)
+        if is_native_wrap:
+            native_wrapped_ids.add(moon_id)
+        else:
+            anti_id = f"抗截断-{moon_id}"
+            if anti_id not in seen:
+                seen.add(anti_id)
+                items.append(
+                    {
+                        "id": anti_id,
+                        "object": "model",
+                        "created": 0,
+                        "owned_by": owner,
+                        "permission": [],
+                        "root": moon_id,
+                        "parent": moon_id,
+                    }
+                )
         if moon_id not in seen:
             seen.add(moon_id)
             items.append(
@@ -563,7 +588,12 @@ async def list_models(
     seg_extra: list[dict[str, Any]] = []
     for item in items:
         mid = str(item.get("id") or "")
-        if not mid or mid.startswith("抗截断-") or mid.startswith(reply_tool.SEGMENTED_PREFIX):
+        if (
+            not mid
+            or mid.startswith("抗截断-")
+            or mid.startswith(reply_tool.SEGMENTED_PREFIX)
+            or mid in native_wrapped_ids
+        ):
             continue
         seg_id = f"{reply_tool.SEGMENTED_PREFIX}{mid}"
         if seg_id in seen:
@@ -590,6 +620,7 @@ async def list_models(
                 or mid.startswith("抗截断-")
                 or mid.startswith(reply_tool.SEGMENTED_PREFIX)
                 or mid.endswith(response_cache.CACHE_SUFFIX)
+                or mid in native_wrapped_ids
             ):
                 continue
             cache_id = f"{mid}{response_cache.CACHE_SUFFIX}"

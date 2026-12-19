@@ -1274,19 +1274,67 @@ class HubServer:
         item = creator(name)
         return {"ok": True, "key": item, "message": f"已创建密钥 {name}"}
 
-    def toggle_key(self, body: Mapping[str, Any]) -> dict[str, Any]:
+    @staticmethod
+    def _parse_key_id(body: Mapping[str, Any]) -> int:
         raw_id = body.get("id")
         if raw_id is None:
             raw_id = body.get("token_id")
+        if isinstance(raw_id, bool):
+            raise ValueError("缺少有效的密钥 ID")
         try:
             token_id = int(raw_id)
         except (TypeError, ValueError) as exc:
             raise ValueError("缺少有效的密钥 ID") from exc
+        if token_id <= 0:
+            raise ValueError("缺少有效的密钥 ID")
+        return token_id
+
+    def toggle_key(self, body: Mapping[str, Any]) -> dict[str, Any]:
+        token_id = self._parse_key_id(body)
         toggler = getattr(self.supervisor, "toggle_api_key", None)
         if not callable(toggler):
             raise RuntimeError("网关服务尚未就绪")
         item = toggler(token_id)
         return {"ok": True, "key": item, "message": "密钥状态已更新"}
+
+    def update_key(self, body: Mapping[str, Any]) -> dict[str, Any]:
+        token_id = self._parse_key_id(body)
+        payload: dict[str, Any] = {}
+        if "name" in body:
+            name = str(body.get("name") or "").strip()
+            if not name:
+                raise ValueError("密钥名称不能为空")
+            payload["name"] = name
+        if "allow_web_search" in body:
+            raw_search = body.get("allow_web_search")
+            if not isinstance(raw_search, bool):
+                raise ValueError("allow_web_search 必须是布尔值")
+            payload["allow_web_search"] = raw_search
+        if "status" in body:
+            raw_status = body.get("status")
+            if (
+                not isinstance(raw_status, int)
+                or isinstance(raw_status, bool)
+                or raw_status not in (1, 2)
+            ):
+                raise ValueError("status 必须是 1（启用）或 2（停用）")
+            payload["status"] = raw_status
+        if not payload:
+            raise ValueError("没有可更新的密钥字段")
+        updater = getattr(self.supervisor, "update_api_key", None)
+        if not callable(updater):
+            raise RuntimeError("网关服务尚未就绪")
+        item = updater(token_id, **payload)
+        return {"ok": True, "key": item, "message": "密钥已更新"}
+
+    def delete_key(self, body: Mapping[str, Any]) -> dict[str, Any]:
+        token_id = self._parse_key_id(body)
+        deleter = getattr(self.supervisor, "delete_api_key", None)
+        if not callable(deleter):
+            raise RuntimeError("网关服务尚未就绪")
+        if not deleter(token_id):
+            raise LookupError("密钥不存在")
+        return {"ok": True, "id": token_id, "message": "密钥已删除"}
 
     # ------------------------------------------------------------------ actions
 
@@ -1692,6 +1740,40 @@ class HubServer:
                     str(exc), status_code=500, error="key_error"
                 )
 
+        @app.post("/api/desktop/keys/update")
+        async def _key_update(request: Request) -> Any:
+            try:
+                body = await self._read_json(request)
+            except ValueError as exc:
+                return self._json_error(str(exc))
+            try:
+                return await run_in_threadpool(self.update_key, body)
+            except ValueError as exc:
+                return self._json_error(str(exc))
+            except Exception as exc:  # noqa: BLE001
+                return self._json_error(
+                    str(exc), status_code=500, error="key_error"
+                )
+
+        @app.post("/api/desktop/keys/delete")
+        async def _key_delete(request: Request) -> Any:
+            try:
+                body = await self._read_json(request)
+            except ValueError as exc:
+                return self._json_error(str(exc))
+            try:
+                return await run_in_threadpool(self.delete_key, body)
+            except ValueError as exc:
+                return self._json_error(str(exc))
+            except LookupError as exc:
+                return self._json_error(
+                    str(exc), status_code=404, error="key_not_found"
+                )
+            except Exception as exc:  # noqa: BLE001
+                return self._json_error(
+                    str(exc), status_code=500, error="key_error"
+                )
+
         @app.post("/api/desktop/actions/open-folder")
         async def _open_folder(request: Request) -> Any:
             try:
@@ -1955,11 +2037,23 @@ h1 { font-size: 22px; margin: 0; letter-spacing: .3px; }
 .btn.primary { background: linear-gradient(135deg, #3b82f6, #1d4ed8); border-color: transparent; color: #fff; }
 .btn.ghost { background: transparent; }
 .btn.danger { color: var(--err); border-color: rgba(220, 38, 38, .35); }
+.btn.danger-fill { background: var(--err); border-color: transparent; color: #fff; }
+.btn.sm { padding: 5px 10px; border-radius: 8px; font-size: 12.5px; white-space: nowrap; }
 .btn:disabled { opacity: .55; cursor: not-allowed; transform: none; }
 .list-item { display: flex; justify-content: space-between; align-items: center; gap: 12px; padding: 10px 12px; border: 1px solid var(--border); border-radius: 10px; margin-bottom: 8px; }
+.list-item.key-item { flex-direction: column; align-items: stretch; gap: 8px; }
+.key-meta { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; min-width: 0; }
+.key-meta b { overflow-wrap: anywhere; }
+.key-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.key-edit-form { display: flex; flex-direction: column; gap: 8px; }
+.key-edit-form label.small { margin-top: 0; }
+.key-edit-form input[type="text"] { margin-top: 0; padding: 7px 10px; }
+.chk-row { display: inline-flex; align-items: center; gap: 6px; font-size: 12.5px; color: var(--muted); cursor: pointer; }
+.chk-row input { width: auto; margin: 0; }
 .list-item .sub-line { display: block; color: var(--muted); font-size: 12px; margin-top: 2px; }
 .tag { font-size: 11.5px; padding: 3px 8px; border-radius: 999px; background: var(--soft); color: var(--muted); white-space: nowrap; }
 .tag.ok { background: rgba(5, 150, 105, .14); color: var(--ok); }
+.tag.warn { background: rgba(217, 119, 6, .14); color: var(--warn); }
 .key-value { font-family: ui-monospace, Consolas, monospace; font-size: 12px; word-break: break-all; }
 .empty { padding: 16px; border: 1px dashed var(--border); border-radius: 10px; color: var(--muted); font-size: 13.5px; text-align: center; }
 .progress { margin-top: 12px; padding: 11px 13px; border-radius: 10px; background: var(--soft); font-size: 13.5px; line-height: 1.5; }
@@ -2069,6 +2163,7 @@ footer { text-align: center; color: var(--muted); font-size: 12px; margin-top: 2
           <option value="follow">跟随桌面网络代理（仅传递给支持的封装层）</option>
         </select>
         <div class="hint">注意：内置 cloudflared 原生不读取 HTTP_PROXY 环境变量，需依赖本机直连或 Clash TUN 路由。若卡在 Requesting new quick Tunnel，请开启 TUN 模式，并检查 Clash 分流规则<b>不要</b>包含 <code>PROCESS-NAME,cloudflared.exe,DIRECT</code>。</div>
+        <div class="hint" style="margin-top:6px">提示：临时隧道重启或换新后会更换域名（频繁建连触发 429/1015 会跳过自动重试）。如需 0 元固定入口（重启不改客户端 URL），请打开统一 Web 控制台查看 <code>/__gateway/guide/cf-worker</code>，或阅读 <a href="https://github.com/su-moyun/egg-relay-desktop/blob/main/docs/CF_WORKER_FIXED_URL_GUIDE.md" target="_blank" rel="noopener noreferrer" style="color:var(--primary);text-decoration:none;font-weight:600">docs/CF_WORKER_FIXED_URL_GUIDE.md ↗</a>。</div>
       </div>
       <div class="row-actions">
         <button class="btn primary" onclick="openAdmin()">打开统一 Web 控制台</button>
@@ -2142,7 +2237,7 @@ footer { text-align: center; color: var(--muted); font-size: 12px; margin-top: 2
 <div id="toast" class="toast"></div>
 <script>
 const HUB_TOKEN = "__HUB_TOKEN__";
-const pageState = { data: null, login: null, loginTimer: null, loginWasRunning: false, lastSuccessShown: false };
+const pageState = { data: null, login: null, loginTimer: null, loginWasRunning: false, lastSuccessShown: false, editingKeyId: null, confirmDeleteKeyId: null };
 
 function $(id) { return document.getElementById(id); }
 function esc(value) {
@@ -2479,18 +2574,7 @@ function renderState(data) {
     : '<div class="empty">还没有导入 Google 账号，请点击下方按钮登录添加。</div>';
 
   const keys = Array.isArray(data.api_keys) ? data.api_keys : [];
-  $("keys-body").innerHTML = keys.length
-    ? keys.map(function (key, index) {
-        const disabled = Number(key.status) === 2;
-        const kid = Number(key.id);
-        return '<div class="list-item"><div><b>' + esc(key.name || "API Key") + '</b>' +
-          '<span class="sub-line key-value">' + esc(key.key || "") + '</span></div>' +
-          '<div class="row-actions" style="margin-top:0">' +
-          '<button class="btn ghost" onclick="copyKey(' + index + ')">复制</button>' +
-          '<button class="btn" onclick="toggleKey(' + kid + ')">' + (disabled ? "启用" : "停用") +
-          '</button></div></div>';
-      }).join("")
-    : '<div class="empty">还没有分发密钥，输入名称后点击“创建密钥”。</div>';
+  renderKeys(keys);
 
   const proxy = data.proxy || {};
   $("proxy-mode").value = proxy.mode || "auto";
@@ -2667,6 +2751,53 @@ async function importJson() {
   }
 }
 
+function formatApiKey(raw) {
+  const value = String(raw || "").trim();
+  if (!value) { return ""; }
+  return value.startsWith("sk-") ? value : ("sk-" + value);
+}
+function renderKeys(keys, force) {
+  const list = Array.isArray(keys) ? keys : [];
+  if (pageState.editingKeyId !== null && !list.some(function (k) { return Number(k.id) === pageState.editingKeyId; })) {
+    pageState.editingKeyId = null;
+  }
+  if (pageState.confirmDeleteKeyId !== null && !list.some(function (k) { return Number(k.id) === pageState.confirmDeleteKeyId; })) {
+    pageState.confirmDeleteKeyId = null;
+  }
+  if (!force && pageState.editingKeyId !== null) { return; }
+  $("keys-body").innerHTML = list.length
+    ? list.map(function (key, index) {
+        const disabled = Number(key.status) === 2;
+        const allowSearch = key.allow_web_search !== false;
+        const kid = Number(key.id);
+        if (pageState.editingKeyId === kid) {
+          return '<div class="list-item key-item">' +
+            '<div class="key-edit-form">' +
+            '<label class="small" for="edit-key-name-' + kid + '">备注名称</label>' +
+            '<input id="edit-key-name-' + kid + '" type="text" value="' + esc(key.name || "") + '" placeholder="备注名称" onkeydown="onEditKeyKeydown(event, ' + kid + ')">' +
+            '<label class="chk-row"><input id="edit-key-search-' + kid + '" type="checkbox"' + (allowSearch ? " checked" : "") + '><span>允许联网搜索</span></label>' +
+            '<div class="key-actions">' +
+            '<button class="btn sm primary" onclick="saveEditKey(' + kid + ')">保存</button>' +
+            '<button class="btn sm ghost" onclick="cancelEditKey()">取消</button>' +
+            '</div></div></div>';
+        }
+        const actionsHtml = pageState.confirmDeleteKeyId === kid
+          ? '<span class="small" style="color:var(--err);font-weight:600">确定删除？</span>' +
+            '<button class="btn sm danger-fill" onclick="confirmDeleteKey(' + kid + ')">确认删除</button>' +
+            '<button class="btn sm ghost" onclick="cancelDeleteKey()">取消</button>'
+          : '<button class="btn sm ghost" onclick="copyKey(' + index + ')">复制</button>' +
+            '<button class="btn sm" onclick="startEditKey(' + kid + ')">编辑</button>' +
+            '<button class="btn sm" onclick="toggleKey(' + kid + ')">' + (disabled ? "启用" : "停用") + '</button>' +
+            '<button class="btn sm danger" onclick="askDeleteKey(' + kid + ')">删除</button>';
+        return '<div class="list-item key-item">' +
+          '<div><div class="key-meta"><b>' + esc(key.name || "API Key") + '</b>' +
+          '<span class="tag ' + (disabled ? "warn" : "ok") + '">' + (disabled ? "已停用" : "已启用") + '</span>' +
+          '<span class="tag ' + (allowSearch ? "" : "warn") + '">' + (allowSearch ? "可联网" : "禁联网") + '</span></div>' +
+          '<span class="sub-line key-value">' + esc(formatApiKey(key.key)) + '</span></div>' +
+          '<div class="key-actions">' + actionsHtml + '</div></div>';
+      }).join("")
+    : '<div class="empty">还没有分发密钥，输入名称后点击“创建密钥”。</div>';
+}
 async function createKey() {
   const input = $("key-name");
   const name = input.value.trim();
@@ -2675,6 +2806,67 @@ async function createKey() {
     const result = await api("/api/desktop/keys/create", { name: name });
     input.value = "";
     toast(result.message || "密钥已创建", "ok");
+    await refreshState();
+  } catch (err) {
+    showErrorToast(err, "gateway");
+  }
+}
+function startEditKey(id) {
+  pageState.confirmDeleteKeyId = null;
+  pageState.editingKeyId = Number(id);
+  const keys = (pageState.data && pageState.data.api_keys) || [];
+  renderKeys(keys, true);
+  const input = $("edit-key-name-" + Number(id));
+  if (input) { input.focus(); input.select(); }
+}
+function cancelEditKey() {
+  pageState.editingKeyId = null;
+  const keys = (pageState.data && pageState.data.api_keys) || [];
+  renderKeys(keys, true);
+}
+function onEditKeyKeydown(event, id) {
+  if (event.key === "Enter") {
+    event.preventDefault();
+    saveEditKey(id);
+  } else if (event.key === "Escape") {
+    event.preventDefault();
+    cancelEditKey();
+  }
+}
+async function saveEditKey(id) {
+  const kid = Number(id);
+  const nameInput = $("edit-key-name-" + kid);
+  const searchInput = $("edit-key-search-" + kid);
+  const name = nameInput ? nameInput.value.trim() : "";
+  if (!name) { toast("请填写密钥名称", "err", { category: "gateway" }); return; }
+  const payload = { id: kid, name: name };
+  if (searchInput) { payload.allow_web_search = Boolean(searchInput.checked); }
+  try {
+    const result = await api("/api/desktop/keys/update", payload);
+    pageState.editingKeyId = null;
+    toast(result.message || "密钥已更新", "ok");
+    await refreshState();
+  } catch (err) {
+    showErrorToast(err, "gateway");
+  }
+}
+function askDeleteKey(id) {
+  pageState.editingKeyId = null;
+  pageState.confirmDeleteKeyId = Number(id);
+  const keys = (pageState.data && pageState.data.api_keys) || [];
+  renderKeys(keys, true);
+}
+function cancelDeleteKey() {
+  pageState.confirmDeleteKeyId = null;
+  const keys = (pageState.data && pageState.data.api_keys) || [];
+  renderKeys(keys, true);
+}
+async function confirmDeleteKey(id) {
+  const kid = Number(id);
+  try {
+    const result = await api("/api/desktop/keys/delete", { id: kid });
+    pageState.confirmDeleteKeyId = null;
+    toast(result.message || "密钥已删除", "ok");
     await refreshState();
   } catch (err) {
     showErrorToast(err, "gateway");
@@ -2692,7 +2884,7 @@ async function toggleKey(id) {
 function copyKey(index) {
   const keys = (pageState.data && pageState.data.api_keys) || [];
   if (!keys[index]) { return; }
-  copyText(keys[index].key || "");
+  copyText(formatApiKey(keys[index].key));
 }
 function fallbackExecCopy(text) {
   try {

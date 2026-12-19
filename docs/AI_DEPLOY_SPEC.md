@@ -193,15 +193,16 @@ ingress:
 
 ---
 
-## 5. InstaBox 免费版固定时间重启与拉起（`keeper/instabox_scheduler.py`）
+## 5. InstaBox 免费版定时重启与拉起（`keeper/instabox_scheduler.py`，默认关闭）
 
-InstaBox 免费实例存在 `autoSuspendAfterSeconds: 1800`（30 分钟无活动休眠）与 `maxRunMinutes: 120` 限制，且服务条款第 `2(e)(ii)` 条禁止人为通过连续保活/Ping 阻止沙盒空闲。调度脚本采用**固定时间重启**策略代替高频保活：
-1. **调度模式（二选一，非执行时段完全静默休眠，零轮询/零 Ping）**：
-   - **每日固定时刻（默认）**：`INSTABOX_RESTART_TIMES=09:00,14:00,20:00`，按本地/指定时区（`INSTABOX_SCHEDULE_TZ`）计算下一次触发时刻后直接 `sleep` 等待；
-   - **固定周期重启（可选）**：设置 `INSTABOX_RESTART_INTERVAL`（如 `4h`、`120m`、`7200s`）时优先按固定间隔重启；
+InstaBox 免费实例存在 `autoSuspendAfterSeconds: 1800`（30 分钟无活动休眠，无冷却）与 `maxRunMinutes: 480`（起步 120 分钟、在用可续期至最高 480 分钟 / 8 小时强制暂停；跑满 `max-run` 后触发第 1 次 5~20 分钟 / 第 2 次 60~75 分钟 / 第 3 次起 120~135 分钟渐进冷却 `409 machine_cooldown`）限制，且服务条款第 `2(e)(ii)` 条禁止人为通过连续保活/Ping 阻止沙盒空闲。调度脚本**默认关闭**（`INSTABOX_SCHEDULER_ENABLED=0`），按需开启时采用**固定时间重启**策略：
+1. **启用与调度模式（默认关闭，非执行时段完全静默休眠，零轮询/零 Ping）**：
+   - **默认关闭**：`INSTABOX_SCHEDULER_ENABLED=0`（在 `.env` 或 `/admin → 入口与朋友地址` 启用后才运行守护）；
+   - **每日固定时刻（开启后默认：每 6 小时四次）**：`INSTABOX_RESTART_TIMES=00:00,06:00,12:00,18:00`（注：免费版单次最多存活 8 小时，可按需自行修改时间），按本地/指定时区（`INSTABOX_SCHEDULE_TZ`）计算下一次触发时刻后直接 `sleep` 等待；
+   - **固定周期重启（可选）**：设置 `INSTABOX_RESTART_INTERVAL`（如 `6h`、`4h`、`120m`、`7200s`）时优先按固定间隔重启；
    - **单次触发模式**：支持 `python keeper/instabox_scheduler.py --once` 供系统 `cron` 或任务计划程序调用。
 2. **重启与拉起动作**：
-   - 到达固定时间时查询一次 `GET /v1/machines/{id}`；若在 `cooldownUntil` 中则等待冷却；
+   - 到达固定时间时查询一次 `GET /v1/machines/{id}`；若在 `cooldownUntil` 中则按冷却截止时间等待（默认最长 `INSTABOX_MAX_COOLDOWN_WAIT=8400` 秒）；
    - 若 `state == "running"`，执行 `POST /pause` → 等待 `paused`/`stopped` → `POST /resume`（若设置 `INSTABOX_RESTART_ACTION=restart` 则优先调 `/restart`，404/405 自动降级 `pause -> resume`）；若为 `paused`/`suspended`/`stopped`/`off` 则直接 `resume`/`start`；
    - 等待 `state == "running"` 且 `runtime.ready == true` 后，执行一次 `exec bash /data/relay/start.sh` 拉起各服务，随后直接休眠至下一个固定时刻。
 

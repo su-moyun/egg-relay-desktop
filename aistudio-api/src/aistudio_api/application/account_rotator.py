@@ -988,6 +988,8 @@ class AccountRotator:
         active_groups: tuple[str, ...] | list[str] | None = None,
         *,
         is_session_expired: bool = False,
+        failed_account_ids: set[str] | list[str] | None = None,
+        respect_capacity: bool = False,
     ) -> AccountMeta | None:
         """通过硬性过滤与软配额打分挑选最佳就绪账号。"""
         async with self._lock:
@@ -999,14 +1001,28 @@ class AccountRotator:
             if not candidates:
                 return None
 
-            # 过滤失败账号
+            excluded = {aid for aid in (failed_account_ids or []) if aid}
+            if failed_account_id:
+                excluded.add(failed_account_id)
+
+            # 过滤失败账号与已占用满并发/超时间窗频率限制的账号
             valid_candidates = [
                 (a, s)
                 for a, s in candidates
-                if not (failed_account_id and a.id == failed_account_id)
+                if a.id not in excluded
             ]
+            if respect_capacity and valid_candidates:
+                from aistudio_api.application.concurrency_limiter import (
+                    is_account_capacity_available,
+                )
+
+                valid_candidates = [
+                    (a, s)
+                    for a, s in valid_candidates
+                    if is_account_capacity_available(a.id)
+                ]
             if not valid_candidates:
-                if is_session_expired:
+                if is_session_expired or respect_capacity:
                     return None
                 # 单账号重置刷新场景
                 if failed_account_id:

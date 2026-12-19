@@ -66,6 +66,8 @@ if ($tsHost -eq '100.x.y.z') {
     Write-Host '[2/3] 未配置 Tailscale，跳过端口转发' -ForegroundColor Yellow
 }
 
+$ibEnabledRaw = [Environment]::GetEnvironmentVariable('INSTABOX_SCHEDULER_ENABLED', 'Process')
+$ibEnabled = @('1', 'true', 'yes', 'on') -contains (($ibEnabledRaw + '').Trim().ToLowerInvariant())
 $ibKey = [Environment]::GetEnvironmentVariable('INSTABOX_API_KEY', 'Process')
 $ibMid = [Environment]::GetEnvironmentVariable('INSTABOX_MACHINE_ID', 'Process')
 
@@ -76,8 +78,14 @@ if ($legacyKeepalive) {
     Write-Host '[3/3] 已停止旧版 instabox_keepalive 进程' -ForegroundColor Yellow
 }
 
-if ([string]::IsNullOrWhiteSpace($ibKey) -or [string]::IsNullOrWhiteSpace($ibMid) -or $ibKey -like 'ibk_your_*' -or $ibMid -like 'm_your_*') {
-    Write-Host '[3/3] 未配置 InstaBox 凭据，跳过 InstaBox 定时重启守护' -ForegroundColor Yellow
+if (-not $ibEnabled) {
+    $oldSched = Get-CimInstance Win32_Process -Filter "Name='python.exe' OR Name='pythonw.exe'" | Where-Object { $_.CommandLine -like '*instabox_scheduler.py*' }
+    if ($oldSched) {
+        $oldSched | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+    }
+    Write-Host '[3/3] InstaBox 自动重启保活默认关闭（INSTABOX_SCHEDULER_ENABLED=0），跳过启动' -ForegroundColor Yellow
+} elseif ([string]::IsNullOrWhiteSpace($ibKey) -or [string]::IsNullOrWhiteSpace($ibMid) -or $ibKey -like 'ibk_your_*' -or $ibMid -like 'm_your_*') {
+    Write-Host '[3/3] 已启用自动重启保活但未配置 InstaBox 凭据，跳过 InstaBox 定时重启守护' -ForegroundColor Yellow
 } else {
     $sched = Get-CimInstance Win32_Process -Filter "Name='python.exe' OR Name='pythonw.exe'" | Where-Object { $_.CommandLine -like '*instabox_scheduler.py*' }
     if (-not $sched) {

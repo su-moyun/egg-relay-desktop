@@ -6,6 +6,7 @@ import asyncio
 import ipaddress
 import json
 import os
+import re
 import socket
 import threading
 import time
@@ -86,10 +87,12 @@ _UPSTREAM_ENDPOINT_SUFFIXES = (
     "/v1/models",
     "/v1",
 )
+_PORTAL_PATH_PREFIX_RE = re.compile(r"^portal-[A-Za-z0-9_-]+(?:/|$)")
+_NATIVE_WRAPPER_PREFIXES = ("流式扛截断-", "抗截断-", "续写-")
 
 
 def _strip_upstream_endpoint_suffix(raw_url: str) -> str:
-    """规范化独立上游 Base URL，去掉末尾多余的 / 与 /v1(/models|/chat/completions)。"""
+    """规范化独立上游 Base URL，去掉末尾多余的 /、/v1(/models|/chat/completions) 与误贴的 /portal-<令牌> 路径。"""
     raw = str(raw_url or "").strip()
     if not raw:
         return ""
@@ -106,7 +109,44 @@ def _strip_upstream_endpoint_suffix(raw_url: str) -> str:
         if not matched:
             break
         path = path[: -len(matched)].rstrip("/")
+    stripped = path.lstrip("/")
+    if _PORTAL_PATH_PREFIX_RE.match(stripped):
+        stripped = _PORTAL_PATH_PREFIX_RE.sub("", stripped, count=1).rstrip("/")
+        path = f"/{stripped}" if stripped else ""
     return urlunsplit((parsed.scheme, parsed.netloc, path, parsed.query, parsed.fragment)).rstrip("/")
+
+
+_normalize_upstream_base_url = _strip_upstream_endpoint_suffix
+
+
+def _describe_upstream_fetch_error(exc: Exception, url: str) -> str:
+    """把上游拉取模型失败异常转成可读、可排查的中文提示。"""
+    if isinstance(exc, httpx.HTTPStatusError):
+        code = exc.response.status_code
+        if code in (520, 521, 522, 523, 524, 525, 526, 530):
+            return (
+                f"HTTP {code}：上游的 Cloudflare 隧道离线或地址已失效（{url}）。"
+                "临时隧道每次重启都会换新地址，请向对方索取当前「临时隧道当前地址」"
+                "（形如 https://xxxx.trycloudflare.com/v1）；Base URL 只填协议+域名（可带 /v1），"
+                "不要填 /portal-<令牌> 管理入口。"
+            )
+        if code in (401, 403):
+            return f"HTTP {code}：API Key 无效、已停用或无权限（{url}）。"
+        if code == 404:
+            return (
+                f"HTTP 404：上游地址路径不对（{url}）。Base URL 只填协议+域名（可带 /v1），"
+                "不要填 /portal-<令牌> 管理入口。"
+            )
+        return f"HTTP {code}：拉取模型失败（{url}）。"
+    if isinstance(exc, httpx.TimeoutException):
+        return f"连接上游超时（{url}），请检查本机网络、代理或隧道状态。"
+    if isinstance(exc, httpx.ConnectError) or "getaddrinfo" in str(exc):
+        return (
+            f"无法连接上游（{url}）：域名解析/连接失败。"
+            "临时隧道可能已离线或换了新地址，请向对方索取当前「临时隧道当前地址」；"
+            "也请检查本机 DNS 与网络。"
+        )
+    return f"拉取模型失败：{exc}（{url}）"
 
 
 def _validate_upstream_url(base_url: str) -> str:
@@ -207,6 +247,7 @@ def _default_moon_entry() -> dict[str, Any]:
         "api_key": os.getenv("AISTUDIO_MOON_API_KEY", DEFAULT_API_KEY).strip(),
         "prefix": os.getenv("AISTUDIO_MOON_PREFIX", DEFAULT_PREFIX),
         "max_concurrency": conc,
+        "expose_native_wrappers": False,
     }
 
 
@@ -226,6 +267,7 @@ def _normalize_entry(raw: dict[str, Any], fallback_id: str | None = None) -> dic
         "api_key": str(raw.get("api_key") or "").strip(),
         "prefix": prefix,
         "max_concurrency": conc,
+        "expose_native_wrappers": bool(raw.get("expose_native_wrappers", False)),
     }
 
 
@@ -352,9 +394,10 @@ async def fetch_upstream_models(
             resp.raise_for_status()
             data = resp.json().get("data") or []
         bases: list[str] = []
+        expose = bool(upstream.get("expose_native_wrappers", False))
         for item in data:
             mid = str(item.get("id") or "").strip() if isinstance(item, dict) else ""
-            if not mid or mid.startswith(("流式扛截断-", "抗截断-", "续写-")):
+            if not mid or (not expose and mid.startswith(_NATIVE_WRAPPER_PREFIXES)):
                 continue
             prefixed = mid if (not prefix or mid.startswith(prefix)) else f"{prefix}{mid}"
             if prefixed not in bases:
@@ -365,7 +408,7 @@ async def fetch_upstream_models(
     except Exception as exc:  # noqa: BLE001
         logger.warning("拉取独立上游 [%s] 模型失败: %s", upstream.get("name"), exc)
         if force:
-            raise
+            raise RuntimeError(_describe_upstream_fetch_error(exc, url)) from exc
 
     if cached:
         return list(cached[1])
@@ -401,6 +444,7 @@ def _to_ui_item(u: dict[str, Any]) -> dict[str, Any]:
         "has_api_key": bool(u["api_key"]),
         "prefix": u["prefix"],
         "max_concurrency": u["max_concurrency"],
+        "expose_native_wrappers": bool(u.get("expose_native_wrappers", False)),
         "models": models,
         "stats": dict(_get_stats(uid)),
     }
@@ -473,6 +517,8 @@ def update_upstream(uid: str, patch: dict[str, Any]) -> dict[str, Any]:
         cur["prefix"] = new_prefix
     if "max_concurrency" in patch and patch["max_concurrency"] is not None:
         cur["max_concurrency"] = max(1, int(patch["max_concurrency"]))
+    if "expose_native_wrappers" in patch and patch["expose_native_wrappers"] is not None:
+        cur["expose_native_wrappers"] = bool(patch["expose_native_wrappers"])
     items[idx] = _normalize_entry(cur, fallback_id=uid)
     _model_cache.pop(uid, None)
     _save_upstreams(items)
@@ -545,6 +591,14 @@ def save_config(patch: dict[str, Any]) -> dict[str, Any]:
     return update_upstream(uid, patch)
 
 
+def is_native_wrapped_model(
+    model: str, upstream: dict[str, Any] | None = None
+) -> bool:
+    """判断独立上游暴露的模型在剥掉上游前缀后是否已自带 抗截断-/流式扛截断-/续写- 包装。"""
+    stripped = strip_prefix(model, upstream)
+    return stripped.startswith(_NATIVE_WRAPPER_PREFIXES)
+
+
 async def forward_openai_chat(
     body: dict[str, Any],
     real_model: str,
@@ -563,7 +617,11 @@ async def forward_openai_chat(
 
     uid = u["id"]
     stats = _get_stats(uid)
-    upstream_model = f"{upstream_prefix}{strip_prefix(real_model, u)}"
+    stripped_model = strip_prefix(real_model, u)
+    if stripped_model.startswith(_NATIVE_WRAPPER_PREFIXES):
+        upstream_model = stripped_model
+    else:
+        upstream_model = f"{upstream_prefix}{stripped_model}"
     payload = dict(body)
     payload["model"] = upstream_model
     stream = bool(payload.get("stream"))

@@ -4,7 +4,7 @@ import type { RotatorConfig } from './types.ts'
 import ConfigSelect from './ConfigSelect.vue'
 import FieldHelpTip from './FieldHelpTip.vue'
 import Button from '@/components/ui/Button.vue'
-import { Repeat, Shield, Timer, Plus, Trash2 } from 'lucide-vue-next'
+import { Repeat, Shield, Timer, Plus, Trash2, Gauge } from 'lucide-vue-next'
 
 const props = defineProps<{
   rotator: RotatorConfig
@@ -32,7 +32,17 @@ function updateField<K extends keyof RotatorConfig>(key: K, value: RotatorConfig
 }
 
 function updateNumericField(
-  key: 'max_retries' | 'stickiness_bonus' | 'stickiness_threshold' | 'drip_penalty',
+  key:
+    | 'max_retries'
+    | 'per_account_max_concurrency'
+    | 'global_max_concurrency'
+    | 'per_account_rate_limit_count'
+    | 'per_account_rate_limit_window'
+    | 'global_rate_limit_count'
+    | 'global_rate_limit_window'
+    | 'stickiness_bonus'
+    | 'stickiness_threshold'
+    | 'drip_penalty',
   raw: string,
   opts: { isInt?: boolean; min?: number; max?: number } = {},
 ) {
@@ -166,6 +176,105 @@ function updateCooldown(key: 'rate_limited_short' | 'rate_limited_drip' | 'rate_
             class="w-full px-3 py-2 bg-white border border-gray-200 rounded-xl text-xs font-mono outline-none focus:border-brand-500 focus:ring-2 focus:ring-brand-500/20"
             @input="updateNumericField('drip_penalty', ($event.target as HTMLInputElement).value, { min: 0 })"
           >
+        </div>
+      </div>
+    </div>
+
+    <!-- Concurrency & Time-Window Rate Limits -->
+    <div class="p-4 bg-white border border-gray-200/90 rounded-2xl space-y-4 shadow-2xs">
+      <div class="flex items-center justify-between border-b border-gray-100 pb-3">
+        <div class="flex items-center gap-2">
+          <Gauge class="w-4 h-4 text-brand-600" />
+          <span class="text-xs font-bold text-gray-900">反代并发控制与时间窗限流（超限快速返回 429）</span>
+        </div>
+        <FieldHelpTip schema-key="rotator.concurrency" />
+      </div>
+
+      <p class="text-[11px] text-gray-500 -mt-1">
+        单号并发/频率打满时优先分流到其他空闲账号；全池满载或触发反代全局上限时立即返回 HTTP 429（流式请求全程占并发槽直至结束）。填 <code class="font-mono text-gray-700">0</code> 表示不限制。
+      </p>
+
+      <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
+        <div class="space-y-1.5">
+          <label class="block text-xs font-semibold text-gray-700">
+            单号最高并发数 (默认 5，可修改)
+          </label>
+          <div class="flex items-center gap-2">
+            <input
+              type="number"
+              min="0"
+              :value="rotator.per_account_max_concurrency ?? 5"
+              class="w-full px-3 py-2 bg-gray-50 border border-gray-200 rounded-xl text-xs font-mono outline-none focus:bg-white focus:border-brand-500"
+              @input="updateNumericField('per_account_max_concurrency', ($event.target as HTMLInputElement).value, { isInt: true, min: 0 })"
+            >
+            <span class="text-xs text-gray-500 shrink-0">路</span>
+          </div>
+        </div>
+
+        <div class="space-y-1.5">
+          <label class="block text-xs font-semibold text-gray-700">
+            反代总并发上限 (0 = 不额外限制)
+          </label>
+          <div class="flex items-center gap-2">
+            <input
+              type="number"
+              min="0"
+              :value="rotator.global_max_concurrency ?? 0"
+              class="w-full px-3 py-2 bg-gray-50 border border-gray-200 rounded-xl text-xs font-mono outline-none focus:bg-white focus:border-brand-500"
+              @input="updateNumericField('global_max_concurrency', ($event.target as HTMLInputElement).value, { isInt: true, min: 0 })"
+            >
+            <span class="text-xs text-gray-500 shrink-0">路</span>
+          </div>
+        </div>
+
+        <div class="space-y-1.5">
+          <label class="block text-xs font-semibold text-gray-700">
+            单号时间窗限流 (次数 / 秒)
+          </label>
+          <div class="flex items-center gap-1.5">
+            <input
+              type="number"
+              min="0"
+              :value="rotator.per_account_rate_limit_count ?? 0"
+              placeholder="0=不限"
+              class="w-1/2 px-2.5 py-2 bg-gray-50 border border-gray-200 rounded-xl text-xs font-mono outline-none focus:bg-white focus:border-brand-500"
+              @input="updateNumericField('per_account_rate_limit_count', ($event.target as HTMLInputElement).value, { isInt: true, min: 0 })"
+            >
+            <span class="text-xs text-gray-400">次/</span>
+            <input
+              type="number"
+              min="1"
+              :value="rotator.per_account_rate_limit_window ?? 60"
+              class="w-1/2 px-2.5 py-2 bg-gray-50 border border-gray-200 rounded-xl text-xs font-mono outline-none focus:bg-white focus:border-brand-500"
+              @input="updateNumericField('per_account_rate_limit_window', ($event.target as HTMLInputElement).value, { isInt: true, min: 1 })"
+            >
+            <span class="text-xs text-gray-500 shrink-0">秒</span>
+          </div>
+        </div>
+
+        <div class="space-y-1.5 sm:col-span-2 lg:col-span-1">
+          <label class="block text-xs font-semibold text-gray-700">
+            反代全局时间窗限流 (次数 / 秒)
+          </label>
+          <div class="flex items-center gap-1.5">
+            <input
+              type="number"
+              min="0"
+              :value="rotator.global_rate_limit_count ?? 0"
+              placeholder="0=不限"
+              class="w-1/2 px-2.5 py-2 bg-gray-50 border border-gray-200 rounded-xl text-xs font-mono outline-none focus:bg-white focus:border-brand-500"
+              @input="updateNumericField('global_rate_limit_count', ($event.target as HTMLInputElement).value, { isInt: true, min: 0 })"
+            >
+            <span class="text-xs text-gray-400">次/</span>
+            <input
+              type="number"
+              min="1"
+              :value="rotator.global_rate_limit_window ?? 60"
+              class="w-1/2 px-2.5 py-2 bg-gray-50 border border-gray-200 rounded-xl text-xs font-mono outline-none focus:bg-white focus:border-brand-500"
+              @input="updateNumericField('global_rate_limit_window', ($event.target as HTMLInputElement).value, { isInt: true, min: 1 })"
+            >
+            <span class="text-xs text-gray-500 shrink-0">秒</span>
+          </div>
         </div>
       </div>
     </div>

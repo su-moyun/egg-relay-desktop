@@ -272,6 +272,21 @@ mkdir -p "$RELAY_DIR/cloudflared"
 QUICK_URL_FILE="${GATEWAY_QUICK_URL_FILE:-$RELAY_DIR/cloudflared/current-url.txt}"
 QUICK_LOG_FILE="${GATEWAY_QUICK_LOG_FILE:-$RELAY_DIR/cloudflared/quick-gw.log}"
 
+sync_cf_kv() {
+  local new_url="$1"
+  if [ -n "${new_url:-}" ] && [ -n "${CF_KV_ACCOUNT_ID:-}" ] && [ -n "${CF_KV_NAMESPACE_ID:-}" ] && [ -n "${CF_KV_API_TOKEN:-}" ] && command -v curl >/dev/null 2>&1; then
+    local kv_key="${CF_KV_KEY_NAME:-ORIGIN_URL}"
+    if curl -fsS -m 10 -X PUT \
+      "https://api.cloudflare.com/client/v4/accounts/${CF_KV_ACCOUNT_ID}/storage/kv/namespaces/${CF_KV_NAMESPACE_ID}/values/${kv_key}" \
+      -H "Authorization: Bearer ${CF_KV_API_TOKEN}" \
+      --data "$new_url" >/dev/null 2>&1; then
+      echo "[start] 已同步最新临时地址到 Cloudflare Worker KV (${kv_key})"
+    else
+      echo "[start] 警告: 同步 Cloudflare Worker KV 失败，请检查 CF_KV_* 参数与网络" >&2
+    fi
+  fi
+}
+
 if ! pgrep -f "$GW_DIR/gateway.py" >/dev/null 2>&1; then
   echo "[start] 正在启动 Egg Relay 网关 (${GW_BIND_HOST}:$GW_PORT -> $GW_UPSTREAM)..."
   cd "$GW_DIR"
@@ -343,6 +358,7 @@ elif [ -n "$CF_BIN" ] && [ "${AUTO_QUICK_TUNNEL:-1}" != "0" ]; then
     done
     if [ "$QUICK_TUNNEL_STATE" = "registered" ] && [ -n "$qurl" ]; then
       printf '%s\n' "$qurl" > "$QUICK_URL_FILE"
+      sync_cf_kv "$qurl"
     fi
     if [ -z "$QUICK_TUNNEL_STATE" ] || [ "$QUICK_TUNNEL_STATE" = "none" ]; then
       QUICK_TUNNEL_STATE="pending"
@@ -353,6 +369,7 @@ elif [ -n "$CF_BIN" ] && [ "${AUTO_QUICK_TUNNEL:-1}" != "0" ]; then
           late_url="$(grep -oE 'https://[a-z0-9-]+\.trycloudflare\.com' "$QUICK_LOG_FILE" 2>/dev/null | head -n1 || true)"
           if [ -n "$late_url" ] && grep -qF 'Registered tunnel connection' "$QUICK_LOG_FILE" 2>/dev/null; then
             printf '%s\n' "$late_url" > "$QUICK_URL_FILE"
+            sync_cf_kv "$late_url"
             break
           fi
           sleep 0.5
@@ -363,6 +380,7 @@ elif [ -n "$CF_BIN" ] && [ "${AUTO_QUICK_TUNNEL:-1}" != "0" ]; then
     qurl="$(grep -oE 'https://[a-z0-9-]+\.trycloudflare\.com' "$QUICK_LOG_FILE" 2>/dev/null | head -n1 || true)"
     if [ -n "$qurl" ] && grep -qF 'Registered tunnel connection' "$QUICK_LOG_FILE" 2>/dev/null; then
       printf '%s\n' "$qurl" > "$QUICK_URL_FILE"
+      sync_cf_kv "$qurl"
       QUICK_TUNNEL_STATE="registered"
     elif grep -qEi "$CF_FAIL_RE" "$QUICK_LOG_FILE" 2>/dev/null; then
       QUICK_TUNNEL_STATE="failed"

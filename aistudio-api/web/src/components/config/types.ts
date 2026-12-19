@@ -102,6 +102,12 @@ export interface RotatorCooldownsConfig {
 export interface RotatorConfig {
   max_retries?: number
   strategy?: 'sticky' | 'round_robin' | string
+  per_account_max_concurrency?: number
+  global_max_concurrency?: number
+  per_account_rate_limit_count?: number
+  per_account_rate_limit_window?: number
+  global_rate_limit_count?: number
+  global_rate_limit_window?: number
   stickiness_bonus?: number
   stickiness_threshold?: number
   drip_penalty?: number

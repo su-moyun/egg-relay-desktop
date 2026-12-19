@@ -976,7 +976,16 @@ class RelaySupervisor:
                 elif "tls handshake with edge error" in combined_low or "eof" in combined_low:
                     suggested = "quic"
 
-            can_fallback = normalized in (None, "auto")
+            is_rate_limited = any(
+                marker in combined_low
+                for marker in (
+                    "429 too many requests",
+                    "error 1015",
+                    "rate limit",
+                    "too many requests",
+                )
+            )
+            can_fallback = normalized in (None, "auto") and not is_rate_limited
             if can_fallback and suggested in ("http2", "quic"):
                 self._log(
                     f"quick tunnel rotate failed under auto; retrying with protocol={suggested} "
@@ -1002,7 +1011,9 @@ class RelaySupervisor:
             hints: list[str] = []
             if local_err and local_err not in err_text:
                 hints.append(f"日志报错：{local_err}")
-            if local_info.get("stalled_at_request"):
+            if is_rate_limited:
+                hints.append("检测到 Cloudflare 429/1015 限流，已跳过自动重试以免加重封禁，请稍后再试")
+            elif local_info.get("stalled_at_request"):
                 hints.append(
                     "停在请求 trycloudflare.com（cloudflared 不读取 HTTP_PROXY 环境变量，"
                     "请检查是否开启 TUN 并确认分流规则未设置 PROCESS-NAME,cloudflared.exe,DIRECT）"
@@ -1045,6 +1056,30 @@ class RelaySupervisor:
     def toggle_api_key(self, token_id: int) -> dict[str, Any]:
         """Enable/disable a gateway API key."""
         data = self._gateway_json("POST", f"/api/token/{int(token_id)}/toggle")
+        item = data.get("data")
+        return item if isinstance(item, dict) else {}
+
+    def update_api_key(
+        self,
+        token_id: int,
+        *,
+        name: str | None = None,
+        allow_web_search: bool | None = None,
+        status: int | None = None,
+    ) -> dict[str, Any]:
+        """Update editable fields on an existing gateway API key."""
+        payload: dict[str, Any] = {}
+        if name is not None:
+            payload["name"] = str(name).strip()
+        if allow_web_search is not None:
+            payload["allow_web_search"] = bool(allow_web_search)
+        if status is not None:
+            payload["status"] = int(status)
+        if not payload:
+            raise ValueError("没有需要更新的密钥字段")
+        data = self._gateway_json(
+            "PUT", f"/api/token/{int(token_id)}", json_body=payload
+        )
         item = data.get("data")
         return item if isinstance(item, dict) else {}
 

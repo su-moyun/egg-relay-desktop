@@ -2,20 +2,24 @@
 import { ref, onMounted } from 'vue'
 import { useRouter, useRoute } from 'vue-router'
 import { useAuthStore } from '@/stores/auth.ts'
+import { useThemeStore } from '@/stores/theme.ts'
 import { useToastStore } from '@/stores/toast.ts'
 import Button from '@/components/ui/Button.vue'
+import ThemeSettingsModal from '@/components/modals/ThemeSettingsModal.vue'
 import ToastContainer from '@/components/ui/ToastContainer.vue'
-import { Lock, Eye, EyeOff, ShieldCheck, AlertCircle } from 'lucide-vue-next'
+import { Lock, Eye, EyeOff, ShieldCheck, AlertCircle, Sun, Moon, Palette } from 'lucide-vue-next'
 
 const router = useRouter()
 const route = useRoute()
 const authStore = useAuthStore()
+const theme = useThemeStore()
 const toast = useToastStore()
 
 const inputToken = ref('')
 const showPassword = ref(false)
 const loading = ref(false)
 const errorMsg = ref('')
+const themeModalOpen = ref(false)
 
 onMounted(async () => {
   // 如果已存在 token，且通过验证，自动跳转
@@ -61,8 +65,28 @@ async function handleLogin() {
 </script>
 
 <template>
-  <div class="min-h-screen bg-gray-100/90 flex flex-col justify-center items-center p-4 sm:p-6">
+  <div class="min-h-screen bg-gray-100/90 flex flex-col justify-center items-center p-4 sm:p-6 relative">
     <ToastContainer />
+    <div class="fixed top-4 right-4 z-30 flex items-center gap-2">
+      <button
+        type="button"
+        class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-white border border-gray-200 text-xs font-medium text-gray-700 shadow-xs hover:bg-gray-50 cursor-pointer"
+        @click="theme.toggleMode()"
+      >
+        <Sun v-if="theme.state.mode === 'dark'" class="w-3.5 h-3.5 text-amber-400" />
+        <Moon v-else class="w-3.5 h-3.5 text-gray-600" />
+        <span>{{ theme.state.mode === 'dark' ? '白天' : '暗夜' }}</span>
+      </button>
+      <button
+        type="button"
+        class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-white border border-gray-200 text-xs font-medium text-gray-700 shadow-xs hover:bg-gray-50 cursor-pointer"
+        @click="themeModalOpen = true"
+      >
+        <Palette class="w-3.5 h-3.5 text-brand-600" />
+        <span>外观</span>
+      </button>
+    </div>
+    <ThemeSettingsModal v-model="themeModalOpen" />
 
     <div class="w-full max-w-md bg-white rounded-3xl shadow-xl border border-gray-100 p-8 sm:p-10 transition-all">
       <!-- Header / Logo -->

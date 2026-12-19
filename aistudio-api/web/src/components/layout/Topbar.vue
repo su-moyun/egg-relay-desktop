@@ -1,6 +1,7 @@
 <script setup lang="ts">
-import { Menu, Key, RefreshCw, ShieldAlert, ShieldCheck } from 'lucide-vue-next'
+import { Menu, Key, RefreshCw, ShieldAlert, ShieldCheck, Sun, Moon, Palette } from 'lucide-vue-next'
 import { useAuthStore } from '@/stores/auth.ts'
+import { useThemeStore } from '@/stores/theme.ts'
 
 defineProps<{
   title: string
@@ -11,10 +12,12 @@ defineProps<{
 const emit = defineEmits<{
   toggleSidebar: []
   openTokenModal: []
+  openThemeModal: []
   refresh: []
 }>()
 
 const authStore = useAuthStore()
+const theme = useThemeStore()
 </script>
 
 <template>
@@ -51,6 +54,27 @@ const authStore = useAuthStore()
         <ShieldCheck class="w-3.5 h-3.5 text-emerald-600 shrink-0" />
         <span>鉴权已启用</span>
       </div>
+
+      <button
+        type="button"
+        class="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium text-gray-700 bg-gray-100 hover:bg-gray-200/80 rounded-xl transition-colors cursor-pointer"
+        :title="theme.state.mode === 'dark' ? '一键切换白天模式' : '一键切换暗夜模式'"
+        @click="theme.toggleMode()"
+      >
+        <Sun v-if="theme.state.mode === 'dark'" class="w-3.5 h-3.5 text-amber-400" />
+        <Moon v-else class="w-3.5 h-3.5 text-gray-600" />
+        <span class="hidden sm:inline">{{ theme.state.mode === 'dark' ? '白天' : '暗夜' }}</span>
+      </button>
+
+      <button
+        type="button"
+        class="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium text-gray-700 bg-gray-100 hover:bg-gray-200/80 rounded-xl transition-colors cursor-pointer"
+        title="自定义背景图片、主题颜色与毛玻璃效果"
+        @click="emit('openThemeModal')"
+      >
+        <Palette class="w-3.5 h-3.5 text-brand-600" />
+        <span class="hidden sm:inline">外观</span>
+      </button>
 
       <button
         type="button"

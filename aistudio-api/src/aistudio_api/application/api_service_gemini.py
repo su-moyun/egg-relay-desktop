@@ -34,6 +34,13 @@ from aistudio_api.api.schemas import (
     GeminiGenerateContentRequest,
 )
 from aistudio_api.api.state import runtime_state
+from aistudio_api.application.concurrency_limiter import (
+    RateLimitExceededError,
+    RequestConcurrencyGuard,
+    acquire_global_guard,
+    reset_current_guard,
+    set_current_guard,
+)
 from aistudio_api.application.account_orchestrator import (
     MAX_RETRIES,
     ensure_active_account,
@@ -848,140 +855,158 @@ async def handle_attempt_exception(
     ) from exc
 
 
+def _acquire_guard_or_429() -> RequestConcurrencyGuard:
+    try:
+        return acquire_global_guard()
+    except RateLimitExceededError as exc:
+        raise HTTPException(
+            status_code=429,
+            detail={"message": exc.message, "type": "rate_limit_error"},
+            headers={"Retry-After": str(exc.retry_after)},
+        ) from exc
+
+
 async def _do_generate_content(
     model_path: str,
     req: GeminiGenerateContentRequest,
     client: AIStudioClient,
 ) -> GeminiGenerateContentResponse:
+    guard = _acquire_guard_or_429()
+    guard_token = set_current_guard(guard)
     last_error: Exception | None = None
     auth_manager = Auth403RetryManager()
     total_attempts = MAX_RETRIES + AUTH_403_MAX_RETRIES
     ordinary_attempt = 0
 
-    for attempt in range(total_attempts):
-        if ordinary_attempt >= MAX_RETRIES:
-            break
-        ensured_ctx = await ensure_active_account(attempt, model=model_path)
-        effective_ctx = auth_manager.pinned_ctx or (
-            ensured_ctx
-            if isinstance(ensured_ctx, SessionContext)
-            else _request_context_snapshot(client)
-        )
-        normalized = None
-        request_ctx: SessionContext = effective_ctx
-        try:
-            normalized = normalize_gemini_request(req, model_path)
-            logger.info(
-                "非流式请求: model=%s, 轮数=%d, 尝试=%d/%d",
-                normalized.model,
-                len(req.contents),
-                attempt + 1,
-                total_attempts,
+    try:
+        for attempt in range(total_attempts):
+            if ordinary_attempt >= MAX_RETRIES:
+                break
+            ensured_ctx = await ensure_active_account(attempt, model=model_path)
+            effective_ctx = auth_manager.pinned_ctx or (
+                ensured_ctx
+                if isinstance(ensured_ctx, SessionContext)
+                else _request_context_snapshot(client)
             )
-            force_recreate = auth_manager.force_recreate_signer
-            auth_manager.force_recreate_signer = False
-            prepared = await _prepare_content_request(
-                client,
-                normalized,
-                auth_manager.current_prepared,
-                force_recreate_signer=force_recreate,
-                ctx=effective_ctx,
-            )
-            request_ctx = prepared.ctx or effective_ctx
-            _bind_request_account_log(request_ctx)
-            auth_manager.current_prepared = prepared
-            output = await client.generate_content(
-                model=normalized.model, prepared=prepared
-            )
-            auth_manager.current_prepared = None
+            normalized = None
+            request_ctx: SessionContext = effective_ctx
+            try:
+                normalized = normalize_gemini_request(req, model_path)
+                logger.info(
+                    "非流式请求: model=%s, 轮数=%d, 尝试=%d/%d",
+                    normalized.model,
+                    len(req.contents),
+                    attempt + 1,
+                    total_attempts,
+                )
+                force_recreate = auth_manager.force_recreate_signer
+                auth_manager.force_recreate_signer = False
+                prepared = await _prepare_content_request(
+                    client,
+                    normalized,
+                    auth_manager.current_prepared,
+                    force_recreate_signer=force_recreate,
+                    ctx=effective_ctx,
+                )
+                request_ctx = prepared.ctx or effective_ctx
+                _bind_request_account_log(request_ctx)
+                auth_manager.current_prepared = prepared
+                output = await client.generate_content(
+                    model=normalized.model, prepared=prepared
+                )
+                auth_manager.current_prepared = None
 
-            final_fr = to_gemini_finish_reason(
-                output.candidates[0].finish_reason if output.candidates else None
-            )
-            _record_request_rotator_event(
-                "success",
-                model=normalized.model,
-                request_ctx=request_ctx,
-                usage=output.usage,
-            )
-            runtime_state.record(
-                normalized.model,
-                "success",
-                usage=output.usage,
-                finish_reason=final_fr,
-            )
-            pt = output.usage.get("prompt_tokens") if output.usage else 0
-            ct = output.usage.get("completion_tokens") if output.usage else 0
-            logger.info(
-                "非流式完成: model=%s, finish=%s, in=%s, out=%s",
-                normalized.model,
-                final_fr,
-                pt,
-                ct,
-            )
-            cand = output.candidates[0] if output.candidates else None
-            return GeminiGenerateContentResponse(
-                candidates=[
-                    GeminiCandidateResponse(
-                        content=GeminiContentResponse(
-                            parts=to_gemini_parts(
-                                output.text,
-                                function_calls=output.function_calls,
-                                function_responses=output.function_responses,
-                                thinking=output.thinking,
-                                images=output.images,
-                                reasoning_images=output.reasoning_images,
-                                thinking_signature=cand.thinking_signature
-                                if cand
-                                else "",
-                                text_signature=cand.text_signature if cand else "",
-                                standalone_signature=(
-                                    cand.standalone_signature if cand else ""
+                final_fr = to_gemini_finish_reason(
+                    output.candidates[0].finish_reason if output.candidates else None
+                )
+                _record_request_rotator_event(
+                    "success",
+                    model=normalized.model,
+                    request_ctx=request_ctx,
+                    usage=output.usage,
+                )
+                runtime_state.record(
+                    normalized.model,
+                    "success",
+                    usage=output.usage,
+                    finish_reason=final_fr,
+                )
+                pt = output.usage.get("prompt_tokens") if output.usage else 0
+                ct = output.usage.get("completion_tokens") if output.usage else 0
+                logger.info(
+                    "非流式完成: model=%s, finish=%s, in=%s, out=%s",
+                    normalized.model,
+                    final_fr,
+                    pt,
+                    ct,
+                )
+                cand = output.candidates[0] if output.candidates else None
+                return GeminiGenerateContentResponse(
+                    candidates=[
+                        GeminiCandidateResponse(
+                            content=GeminiContentResponse(
+                                parts=to_gemini_parts(
+                                    output.text,
+                                    function_calls=output.function_calls,
+                                    function_responses=output.function_responses,
+                                    thinking=output.thinking,
+                                    images=output.images,
+                                    reasoning_images=output.reasoning_images,
+                                    thinking_signature=cand.thinking_signature
+                                    if cand
+                                    else "",
+                                    text_signature=cand.text_signature if cand else "",
+                                    standalone_signature=(
+                                        cand.standalone_signature if cand else ""
+                                    ),
                                 ),
                             ),
-                        ),
-                        finishReason=final_fr,
-                        index=0,
-                    )
-                ],
-                usageMetadata=to_gemini_usage_metadata(output.usage),
-                modelVersion=normalized.model,
-                responseId=output.response_id or None,
-            )
-        except Exception as exc:
-            last_error = exc
-            if isinstance(exc, AuthError) and not isinstance(
-                exc,
-                (
-                    SessionExpiredError,
-                    AccountVerificationRequiredError,
-                    AccountRestrictedError,
-                ),
-            ):
-                target_m = normalized.model if normalized else model_path
-                if await auth_manager.handle_403(
-                    exc, model=target_m, client=client, request_ctx=request_ctx
+                            finishReason=final_fr,
+                            index=0,
+                        )
+                    ],
+                    usageMetadata=to_gemini_usage_metadata(output.usage),
+                    modelVersion=normalized.model,
+                    responseId=output.response_id or None,
+                )
+            except Exception as exc:
+                last_error = exc
+                if isinstance(exc, AuthError) and not isinstance(
+                    exc,
+                    (
+                        SessionExpiredError,
+                        AccountVerificationRequiredError,
+                        AccountRestrictedError,
+                    ),
                 ):
+                    target_m = normalized.model if normalized else model_path
+                    if await auth_manager.handle_403(
+                        exc, model=target_m, client=client, request_ctx=request_ctx
+                    ):
+                        continue
+                    raise
+                if await handle_attempt_exception(
+                    exc,
+                    attempt=ordinary_attempt,
+                    model_path=model_path,
+                    normalized_model=normalized.model if normalized else None,
+                    request_ctx=request_ctx,
+                ):
+                    # 403 单独计数，普通失败不能借用认证重试预算；换号前释放原账号并发槽。
+                    ordinary_attempt += 1
+                    auth_manager.current_prepared = None
+                    auth_manager.pinned_ctx = None
+                    guard.release_account()
                     continue
                 raise
-            if await handle_attempt_exception(
-                exc,
-                attempt=ordinary_attempt,
-                model_path=model_path,
-                normalized_model=normalized.model if normalized else None,
-                request_ctx=request_ctx,
-            ):
-                # 403 单独计数，普通失败不能借用认证重试预算。
-                ordinary_attempt += 1
-                auth_manager.current_prepared = None
-                auth_manager.pinned_ctx = None
-                continue
-            raise
 
-    # 耗尽预算时保留最后一次故障类型，不能统一伪装成配额耗尽。
-    error = last_error or TransportError("Request retry budget exhausted.")
-    status_code, message, _ = classify_gemini_error_payload(error)
-    raise HTTPException(status_code, detail={"message": message}) from error
+        # 耗尽预算时保留最后一次故障类型，不能统一伪装成配额耗尽。
+        error = last_error or TransportError("Request retry budget exhausted.")
+        status_code, message, _ = classify_gemini_error_payload(error)
+        raise HTTPException(status_code, detail={"message": message}) from error
+    finally:
+        reset_current_guard(guard_token)
+        guard.release_all()
 
 
 async def _close_generation_task(
@@ -1003,6 +1028,7 @@ class _RequestStreamingResponse(StreamingResponse):
         *,
         media_type: str,
         generation_task: asyncio.Task[GeminiGenerateContentResponse] | None = None,
+        on_close: Callable[[], None] | None = None,
     ) -> None:
         super().__init__(
             content,
@@ -1011,6 +1037,7 @@ class _RequestStreamingResponse(StreamingResponse):
         )
         self._iterator = content
         self._generation_task = generation_task
+        self._on_close = on_close
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         try:
@@ -1021,8 +1048,12 @@ class _RequestStreamingResponse(StreamingResponse):
                 try:
                     await self._iterator.aclose()
                 finally:
-                    if self._generation_task is not None:
-                        await _close_generation_task(self._generation_task)
+                    try:
+                        if self._generation_task is not None:
+                            await _close_generation_task(self._generation_task)
+                    finally:
+                        if self._on_close is not None:
+                            self._on_close()
 
 
 async def handle_gemini_generate_content(
@@ -1034,9 +1065,27 @@ async def handle_gemini_generate_content(
     post_transform: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
 ):
     if stream:
-        return _build_gemini_streaming_response(
-            client=client, req=req, model_path=model_path
-        )
+        guard = _acquire_guard_or_429()
+        pre_ctx: SessionContext | None = None
+        token = set_current_guard(guard)
+        try:
+            pre_ctx = await ensure_active_account(0, model=model_path)
+        except Exception:
+            guard.release_all()
+            raise
+        finally:
+            reset_current_guard(token)
+        try:
+            return _build_gemini_streaming_response(
+                client=client,
+                req=req,
+                model_path=model_path,
+                preacquired_guard=guard,
+                preacquired_ctx=pre_ctx,
+            )
+        except Exception:
+            guard.release_all()
+            raise
 
     def _apply_transform(res: GeminiGenerateContentResponse) -> GeminiGenerateContentResponse:
         if post_transform is None:
@@ -1216,11 +1265,24 @@ def _build_gemini_streaming_response(
     client: AIStudioClient,
     req: GeminiGenerateContentRequest,
     model_path: str,
+    preacquired_guard: RequestConcurrencyGuard | None = None,
+    preacquired_ctx: SessionContext | None = None,
 ) -> StreamingResponse:
+    guard_holder: dict[str, RequestConcurrencyGuard | None] = {"guard": preacquired_guard}
+
+    def _release_guard() -> None:
+        g = guard_holder.get("guard")
+        if g is not None:
+            g.release_all()
+
     async def stream_with_retries():
         normalized = None
         request_ctx: SessionContext | None = None
         stream_start_time = time.perf_counter()
+        guard = guard_holder["guard"] or _acquire_guard_or_429()
+        guard_holder["guard"] = guard
+        guard_token = set_current_guard(guard)
+        pending_pre_ctx = preacquired_ctx
         try:
             logger.info(
                 "流式请求: model=%s, 轮数=%d",
@@ -1245,9 +1307,13 @@ def _build_gemini_streaming_response(
                 final_finish_reason = "STOP"
                 latest_response_id = None
                 buffered_thought_sig = None
-                ensured_ctx = await ensure_active_account(
-                    stream_attempt, model=model_path
-                )
+                if stream_attempt == 0 and pending_pre_ctx is not None:
+                    ensured_ctx: SessionContext | None = pending_pre_ctx
+                    pending_pre_ctx = None
+                else:
+                    ensured_ctx = await ensure_active_account(
+                        stream_attempt, model=model_path
+                    )
                 effective_ctx = auth_manager.pinned_ctx or (
                     ensured_ctx
                     if isinstance(ensured_ctx, SessionContext)
@@ -1370,6 +1436,7 @@ def _build_gemini_streaming_response(
                         ordinary_attempt += 1
                         auth_manager.current_prepared = None
                         auth_manager.pinned_ctx = None
+                        guard.release_account()
                         continue
                     raise
 
@@ -1409,10 +1476,14 @@ def _build_gemini_streaming_response(
         except Exception as exc:
             logger.warning("流式生成异常: model=%s, error=%s", model_path, exc)
             yield format_sse_error(exc)
+        finally:
+            reset_current_guard(guard_token)
+            _release_guard()
 
     return _RequestStreamingResponse(
         stream_with_retries(),
         media_type="text/event-stream",
+        on_close=_release_guard,
     )
 
 

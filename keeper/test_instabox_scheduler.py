@@ -191,6 +191,71 @@ class TestRestartLifecycle(unittest.TestCase):
     def test_keepalive_shim_exports_scheduler(self):
         self.assertIs(instabox_keepalive.restart_and_boot_relay, instabox_scheduler.restart_and_boot_relay)
 
+    def test_scheduler_disabled_by_default_and_long_cooldown_supported(self):
+        import os
+        from datetime import timedelta
+        from unittest import mock
+
+        self.assertEqual(instabox_scheduler.DEFAULT_RESTART_TIMES, "00:00,06:00,12:00,18:00")
+        self.assertEqual(
+            instabox_scheduler.parse_restart_times(instabox_scheduler.DEFAULT_RESTART_TIMES),
+            [(0, 0), (6, 0), (12, 0), (18, 0)],
+        )
+
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("INSTABOX_SCHEDULER_ENABLED", None)
+            self.assertFalse(instabox_scheduler.is_scheduler_enabled())
+            self.assertTrue(instabox_scheduler.is_scheduler_enabled("1"))
+            self.assertTrue(instabox_scheduler.is_scheduler_enabled("true"))
+            self.assertFalse(instabox_scheduler.is_scheduler_enabled("0"))
+            # 默认关闭时直接退出、不请求 API
+            with mock.patch.object(instabox_scheduler.httpx, "Client") as mock_cli:
+                instabox_scheduler.main([])
+                mock_cli.assert_not_called()
+
+        # 冷却等待覆盖第 2/3 次 60~135 分钟 max-run 冷却（>300s 不再被截断在 300s）
+        slept: list[float] = []
+        orig_sleep = instabox_scheduler.time.sleep
+        instabox_scheduler.time.sleep = lambda s: slept.append(s)
+        calls: list[tuple[str, str]] = []
+        idx = {"i": 0}
+        future_cooldown = (datetime.now(timezone.utc) + timedelta(minutes=70)).isoformat()
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            calls.append((request.method, request.url.path))
+            if request.method == "GET":
+                i = idx["i"]
+                idx["i"] += 1
+                if i == 0:
+                    return httpx.Response(
+                        200,
+                        json={
+                            "machine": {
+                                "state": "suspended",
+                                "cooldownUntil": future_cooldown,
+                                "runtime": {"ready": False},
+                            }
+                        },
+                    )
+                if i == 1:
+                    return httpx.Response(200, json={"machine": {"state": "suspended", "runtime": {"ready": False}}})
+                return httpx.Response(200, json={"machine": {"state": "running", "runtime": {"ready": True}}})
+            if request.url.path.endswith("/exec"):
+                return httpx.Response(200, json={"exitCode": 0, "stdout": "STARTED"})
+            return httpx.Response(200, json={"ok": True})
+
+        try:
+            with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+                instabox_scheduler.restart_and_boot_relay(
+                    client,
+                    api_base="https://api.instabox.sh",
+                    api_key="ibk_real_key",
+                    machine_id="m_test",
+                )
+            self.assertTrue(any(s > 3600 for s in slept), f"expected >3600s sleep for 70m cooldown, got {slept}")
+        finally:
+            instabox_scheduler.time.sleep = orig_sleep
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

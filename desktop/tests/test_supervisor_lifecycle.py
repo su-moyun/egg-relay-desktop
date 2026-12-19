@@ -430,6 +430,11 @@ def test_supervisor_lifecycle_real_workers(tmp_path, monkeypatch):
         assert [item.get("id") for item in listed] == [created["id"]]
         toggled = supervisor.toggle_api_key(int(created["id"]))
         assert toggled.get("status") == 2
+        updated = supervisor.update_api_key(
+            int(created["id"]), name="friend-renamed", allow_web_search=False
+        )
+        assert updated.get("name") == "friend-renamed"
+        assert updated.get("allow_web_search") is False
         assert supervisor.delete_api_key(int(created["id"])) is True
         assert supervisor.list_api_keys() == []
         assert (app_paths.gateway_dir / "tokens.json").is_file()
@@ -667,3 +672,15 @@ def test_quick_tunnel_json_log_inspection_and_auto_http2_fallback(tmp_path, monk
     monkeypatch.setattr(supervisor, "_gateway_json", fail_stalled)
     with pytest.raises(RuntimeError, match="PROCESS-NAME,cloudflared\\.exe,DIRECT"):
         supervisor.rotate_quick_tunnel("auto")
+
+    # Rate-limited (429/1015) error must skip automatic protocol retry.
+    rate_calls: list[dict] = []
+
+    def fail_rate_limit(method, path, **kwargs):
+        rate_calls.append({"method": method, "path": path, **kwargs})
+        raise RuntimeError("gateway POST /__gateway/quick-url/rotate 失败: HTTP 502 error 1015 429 Too Many Requests")
+
+    monkeypatch.setattr(supervisor, "_gateway_json", fail_rate_limit)
+    with pytest.raises(RuntimeError, match="429/1015"):
+        supervisor.rotate_quick_tunnel("auto")
+    assert len(rate_calls) == 1

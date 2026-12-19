@@ -1,4 +1,5 @@
 @import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
 
 @theme {
   --color-brand-50: #ecfdf5;
@@ -15,12 +16,223 @@
 
 :root {
   --color-brand: #10a37f;
+  --ui-bg-layer: none;
+  --ui-bg-size: auto;
+  --ui-overlay-color: transparent;
+  --ui-surface-rgb: 255, 255, 255;
+  --ui-subtle-rgb: 249, 250, 251;
+  --ui-card-alpha: 1;
+  --ui-subtle-alpha: 1;
+  --ui-card-blur: 0px;
 }
 
 body {
   font-family: ui-sans-serif, system-ui, sans-serif;
   background-color: var(--color-gray-50, #f9fafb);
   color: var(--color-gray-900, #111827);
+  min-height: 100vh;
+}
+
+/* 自定义背景与遮罩图层 */
+html.has-custom-bg body {
+  background: transparent !important;
+}
+
+html.has-custom-bg body::before {
+  content: "";
+  position: fixed;
+  inset: 0;
+  z-index: -2;
+  background: var(--ui-bg-layer);
+  background-size: var(--ui-bg-size);
+  background-position: center;
+  background-repeat: no-repeat;
+  pointer-events: none;
+}
+
+html.has-custom-bg body::after {
+  content: "";
+  position: fixed;
+  inset: 0;
+  z-index: -1;
+  background: var(--ui-overlay-color);
+  pointer-events: none;
+}
+
+html.has-custom-bg .min-h-screen.bg-gray-50,
+html.has-custom-bg .min-h-screen.bg-gray-100\/90 {
+  background: transparent !important;
+}
+
+html.has-custom-bg .bg-white,
+html.has-custom-bg .bg-white\/80 {
+  background-color: rgba(var(--ui-surface-rgb), var(--ui-card-alpha)) !important;
+  backdrop-filter: blur(var(--ui-card-blur));
+  -webkit-backdrop-filter: blur(var(--ui-card-blur));
+}
+
+html.has-custom-bg .bg-gray-50 {
+  background-color: rgba(var(--ui-subtle-rgb), var(--ui-subtle-alpha));
+}
+
+/* 暗夜模式基础表面与对比度 */
+html.dark {
+  color-scheme: dark;
+}
+
+html.dark body {
+  background-color: #0b1120;
+  color: #f1f5f9;
+}
+
+html.dark .bg-gray-50 {
+  background-color: #0f172a;
+}
+
+html.dark .bg-gray-50\/80 {
+  background-color: rgba(15, 23, 42, 0.86);
+}
+
+html.dark .bg-gray-100,
+html.dark .bg-gray-100\/80,
+html.dark .bg-gray-100\/90 {
+  background-color: #1e293b;
+}
+
+html.dark .bg-white,
+html.dark .bg-white\/80,
+html.dark .bg-white\/90 {
+  background-color: #111827;
+}
+
+html.dark .bg-slate-50 {
+  background-color: #1e293b;
+}
+
+html.dark .border-gray-100,
+html.dark .border-gray-200,
+html.dark .border-gray-200\/80,
+html.dark .border-gray-300 {
+  border-color: #283548;
+}
+
+html.dark .divide-gray-100 > :not(:last-child),
+html.dark .divide-gray-200 > :not(:last-child) {
+  border-color: #283548;
+}
+
+html.dark .text-gray-900 {
+  color: #f8fafc;
+}
+
+html.dark .text-gray-800 {
+  color: #e2e8f0;
+}
+
+html.dark .text-gray-700 {
+  color: #cbd5e1;
+}
+
+html.dark .text-gray-600 {
+  color: #94a3b8;
+}
+
+html.dark .text-gray-500 {
+  color: #94a3b8;
+}
+
+html.dark .text-gray-400 {
+  color: #64748b;
+}
+
+html.dark .hover\:bg-gray-50:hover {
+  background-color: #1e293b;
+}
+
+html.dark .hover\:bg-gray-100:hover,
+html.dark .hover\:bg-gray-100\/80:hover,
+html.dark .hover\:bg-gray-200\/80:hover {
+  background-color: #293548;
+}
+
+html.dark .hover\:text-gray-900:hover,
+html.dark .hover\:text-gray-800:hover,
+html.dark .hover\:text-gray-700:hover {
+  color: #f8fafc;
+}
+
+html.dark input:not([type="checkbox"]):not([type="radio"]):not([type="color"]):not([type="range"]),
+html.dark select,
+html.dark textarea {
+  background-color: #0f172a;
+  color: #f1f5f9;
+  border-color: #334155;
+}
+
+html.dark input::placeholder,
+html.dark textarea::placeholder {
+  color: #64748b;
+}
+
+html.dark code {
+  background-color: rgba(148, 163, 184, 0.14);
+}
+
+html.dark pre {
+  background-color: #090e1a;
+  border-color: #283548;
+  color: #e2e8f0;
+}
+
+/* 暗夜柔光标签适配 */
+html.dark .bg-emerald-50 { background-color: rgba(16, 185, 129, 0.14); }
+html.dark .border-emerald-200,
+html.dark .border-emerald-200\/70 { border-color: rgba(16, 185, 129, 0.32); }
+html.dark .text-emerald-800,
+html.dark .text-emerald-700 { color: #6ee7b7; }
+
+html.dark .bg-amber-50 { background-color: rgba(245, 158, 11, 0.14); }
+html.dark .border-amber-200,
+html.dark .border-amber-200\/70 { border-color: rgba(245, 158, 11, 0.32); }
+html.dark .text-amber-800,
+html.dark .text-amber-700 { color: #fcd34d; }
+
+html.dark .bg-red-50,
+html.dark .bg-rose-50 { background-color: rgba(239, 68, 68, 0.14); }
+html.dark .border-red-200,
+html.dark .border-rose-200,
+html.dark .border-rose-200\/80 { border-color: rgba(248, 113, 113, 0.35); }
+html.dark .text-red-800,
+html.dark .text-red-700,
+html.dark .text-red-600,
+html.dark .text-rose-800,
+html.dark .text-rose-700 { color: #fca5a5; }
+
+html.dark .bg-blue-50,
+html.dark .bg-sky-50 { background-color: rgba(59, 130, 246, 0.14); }
+html.dark .border-blue-200,
+html.dark .border-sky-200 { border-color: rgba(96, 165, 250, 0.32); }
+html.dark .text-blue-700,
+html.dark .text-blue-800,
+html.dark .text-sky-700 { color: #93c5fd; }
+
+html.dark .bg-brand-50 {
+  background-color: var(--color-brand-50);
+}
+html.dark .text-brand-700,
+html.dark .text-brand-600 {
+  color: var(--color-brand-400);
+}
+
+/* 自定义主文字颜色（保持白色按钮字体不受影响） */
+html.has-custom-text body,
+html.has-custom-text h1,
+html.has-custom-text h2,
+html.has-custom-text h3,
+html.has-custom-text .text-gray-900,
+html.has-custom-text .text-gray-800,
+html.has-custom-text .text-gray-700 {
+  color: var(--ui-custom-text);
 }
 
 /* 优雅的自定义滚动条 */
@@ -40,4 +252,10 @@ body {
 }
 ::-webkit-scrollbar-thumb:hover {
   background-color: #9ca3af;
+}
+html.dark ::-webkit-scrollbar-thumb {
+  background-color: #334155;
+}
+html.dark ::-webkit-scrollbar-thumb:hover {
+  background-color: #475569;
 }

@@ -67,6 +67,21 @@ def _as_optional_int(raw: object) -> int | None:
         return None
 
 
+def _as_optional_limit(raw: object) -> int | None:
+    """解析单 Key 限流覆写值：-1=明确不限，正整数=固定上限，空/0/None=跟随全局默认。"""
+    if raw is None or isinstance(raw, bool):
+        return None
+    if isinstance(raw, str) and not raw.strip():
+        return None
+    try:
+        val = int(float(raw)) if isinstance(raw, (str, float)) else int(raw)
+    except (ValueError, TypeError):
+        return None
+    if val == -1:
+        return -1
+    return val if val > 0 else None
+
+
 def _resolve_initial_expiry(
     ttl_seconds: object = None,
     expires_at: object = None,
@@ -98,6 +113,9 @@ def _format_token(it: dict[str, Any]) -> dict[str, Any]:
     out["ttl_seconds"] = _as_optional_int(out.get("ttl_seconds"))
     out["expires_at"] = _as_optional_int(out.get("expires_at"))
     out["expire_action"] = normalize_expire_action(out.get("expire_action"))
+    out["max_concurrency"] = _as_optional_limit(out.get("max_concurrency"))
+    out["rate_limit_count"] = _as_optional_limit(out.get("rate_limit_count"))
+    out["rate_limit_window"] = _as_optional_int(out.get("rate_limit_window"))
     last_ref = _as_optional_int(out.get("last_refreshed_at"))
     if last_ref is not None:
         out["last_refreshed_at"] = last_ref
@@ -336,6 +354,9 @@ def create(
     expires_at: object = None,
     expire_action: object = "delete",
     allow_web_search: bool = True,
+    max_concurrency: object = None,
+    rate_limit_count: object = None,
+    rate_limit_window: object = None,
     now: float | None = None,
 ) -> dict[str, Any]:
     load()
@@ -358,6 +379,9 @@ def create(
             "expires_at": exp,
             "expire_action": action,
             "last_refreshed_at": None,
+            "max_concurrency": _as_optional_limit(max_concurrency),
+            "rate_limit_count": _as_optional_limit(rate_limit_count),
+            "rate_limit_window": _as_optional_int(rate_limit_window),
         }
         _TOKENS.append(item)
         _persist()
@@ -373,10 +397,13 @@ def update(
     expire_action: object = _UNSET,
     allow_web_search: object = _UNSET,
     status: object = _UNSET,
+    max_concurrency: object = _UNSET,
+    rate_limit_count: object = _UNSET,
+    rate_limit_window: object = _UNSET,
     reset_timer: bool = False,
     now: float | None = None,
 ) -> dict[str, Any] | None:
-    """更新密钥备注、有效期、到期策略、状态或搜索权限。"""
+    """更新密钥备注、有效期、到期策略、状态、并发限流或搜索权限。"""
     sweep_expired(now=now)
     cur_ts = int(time.time() if now is None else float(now))
     with _LOCK:
@@ -393,6 +420,12 @@ def update(
                 it["allow_web_search"] = allow_web_search
             if status is not _UNSET and isinstance(status, int) and status in (1, 2):
                 it["status"] = status
+            if max_concurrency is not _UNSET:
+                it["max_concurrency"] = _as_optional_limit(max_concurrency)
+            if rate_limit_count is not _UNSET:
+                it["rate_limit_count"] = _as_optional_limit(rate_limit_count)
+            if rate_limit_window is not _UNSET:
+                it["rate_limit_window"] = _as_optional_int(rate_limit_window)
 
             old_ttl = _as_optional_int(it.get("ttl_seconds"))
             if ttl_seconds is not _UNSET:
@@ -473,6 +506,9 @@ def seed_for_test(
     ttl_seconds: int | None = None,
     expires_at: int | None = None,
     expire_action: str = "delete",
+    max_concurrency: int | None = None,
+    rate_limit_count: int | None = None,
+    rate_limit_window: int | None = None,
 ) -> dict[str, Any]:
     load()
     global _NEXT_ID
@@ -490,6 +526,9 @@ def seed_for_test(
                 it["ttl_seconds"] = ttl
                 it["expires_at"] = exp
                 it["expire_action"] = action
+                it["max_concurrency"] = _as_optional_limit(max_concurrency)
+                it["rate_limit_count"] = _as_optional_limit(rate_limit_count)
+                it["rate_limit_window"] = _as_optional_int(rate_limit_window)
                 _persist()
                 return _format_token(it)
         tid = _NEXT_ID
@@ -505,6 +544,9 @@ def seed_for_test(
             "expires_at": exp,
             "expire_action": action,
             "last_refreshed_at": None,
+            "max_concurrency": _as_optional_limit(max_concurrency),
+            "rate_limit_count": _as_optional_limit(rate_limit_count),
+            "rate_limit_window": _as_optional_int(rate_limit_window),
         }
         _TOKENS.append(item)
         _persist()

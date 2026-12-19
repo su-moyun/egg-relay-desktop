@@ -84,12 +84,13 @@ cd egg-relay
    - **Linux / macOS / Termux**：运行 `bash start.sh`（若使用本仓库根级一体化脚本 `bash scripts/linux/start.sh`，脚本会自动导出 `AISTUDIO_DATA_DIR` / `AISTUDIO_CONFIG_FILE` 并将 `.gateway_api_key` 同步写入 `aistudio-api/data/config.yaml`，避免读写到根目录空配置导致内部鉴权 `401`）
    > 说明：`aistudio-api` 运行 AI Studio 请求需要本地编译的 `waa-signer` 签名器。上述一键脚本会自动安装 Python/`uv`/Go/Zig 并完成编译；如需手工安装，请先执行 `pip install -e .` 后再运行 `waa-signer\build.ps1`（Windows）或 `bash waa-signer/build.sh`（Linux/macOS）。
 3. 打开 `http://127.0.0.1:8080`，使用上面设置的密码登录控制台：
-   - **账号管理（Cookie 获取与导入）**：支持 **Edge 扩展自动同步（推荐）** 与 **手动导入** 两种方式，系统会自动识别 `Free / Plus / Pro_Trial / Pro / Ultra` 等级（其中 `Pro_Trial` 与正式 `Pro` 权益一致，仅自动排除 `gemini-4-neon` 等试用禁用模型），详见下方「Cookie 获取与账号导入详解」。
+   - **账号管理（Cookie 获取与导入）**：支持 **Edge 扩展自动同步（推荐）** 与 **手动导入** 两种方式，系统会自动识别 `Free / Plus / Pro_Trial / Pro / Ultra / Ultra_20X` 等级（其中 `Pro_Trial` 与正式 `Pro` 权益一致，仅自动排除 `gemini-4-neon` 等试用禁用模型；`gemini-4-helium` 额度与 `4h` 对齐），详见下方「Cookie 获取与账号导入详解」。
    - **系统与模型配置**：
      - 在 **API 密钥管理** 中新建至少 1 个上游密钥（供云端网关调用），可按密钥单独开关 **允许搜索 / 禁止搜索**。
-     - 按需调整 **模型白名单**（默认已包含 `gemini-3.1-flash-lite`、`gemini-3.8-flash`、`gemini-4-carbon`、`gemini-4-hydrogen`、`gemini-4-neon`、`gemini-helium`；若看不到新模型，点击「重新读取」即可强制刷新上游模型清单并在下方搜索或滚动「其他」分组勾选）、**思考深度**、**联网搜索总开关**。
+     - **OpenAI 模型白名单与新模型自助接入**：支持 **`4系` / `5系` 等整系通配与自动归类**（自动剥离 `-09-2026` 等日期后缀不再误分入单独数字组）、**按模型出场时间倒序排列**，并支持勾选 **「同步排序到 `/v1/models`」**；若上游出现新模型或需提前登记灰度模型，可通过顶部的 **「发现新上游模型 → 一键接入」** 或 **「+ 手动新增模型」** 打开一体化配置弹窗：选择已标星参考模板（如 `4h`/`4n`/`4c` 及后加入的任意已标星模型；内置与后加入模型的标星均可随时取消而不删既有配额）或直接自定义 **6 层级每日次数/Token**、**订阅准入层级**、**归属代际**、**出场日期**、**默认思考深度** 与是否加入白名单，且支持现场 **「试发探测 (`hi`)」** 验证实际可用状态。
+     - 按需调整 **调度并发与时间窗限流**（单号默认最高 `5` 并发、反代总并发上限与单号/全局窗口限流；支持任意自定义或 `0` 不限；单号满载自动分流至其他空闲账号，全池满载/超频快速返回 `429`）、**思考深度** 与 **联网搜索总开关**；右上角支持 **暗夜/白天一键切换** 与 **外观自定义（主题色/背景图/渐变/毛玻璃）**。
    - **模型额度总量**：左侧可查看所有已启用账号汇总后的每个模型每日总量与剩余次数/Token（北京时间 16:00 重置）。
-   - **独立上游**（可选）：可接入其他 OpenAI 兼容中转站，按前缀路由并严格限制并发数。
+   - **独立上游**（可选）：可接入其他 OpenAI 兼容中转站，按前缀路由并独立限制并发数（填写 Base URL 时自动剥离多余 `/v1` 与误贴的 `/portal-<令牌>`，拉取前自动保存未保存草稿；命中独立上游的 `流式扛截断-` 会直接透传原生前缀交给上游多轮处理，并支持勾选 **「展开上游自带的扛截断/续写模型 (`expose_native_wrappers`)」**）。
 
 #### Cookie 获取与账号导入详解（本地反代必看）
 
@@ -165,23 +166,25 @@ InstaBox 支持两种部署方式：
 - **方式 A（混合模式，推荐抗风控）**：`aistudio-api` 跑在本地电脑（住宅 IP），InstaBox 只跑 `gateway` + `cloudflared`，通过 Tailscale 互通。
 - **方式 B（纯 InstaBox 一体模式）**：把 `aistudio-api`、`gateway`（`GATEWAY_UPSTREAM=http://127.0.0.1:8080`）和 `cloudflared` 全放进 InstaBox `/data/relay/` 启动；Cookie 可通过 Edge `extension/edge-cookie-sync` 扩展点「复制 Cookie JSON」，再登录统一控制台「本地反代 (`aistudio-api`) → 账号池与 Cookie」粘贴导入（若已开放 Tailscale `:8080` 也可扩展自动同步）。
 
-> **关于 InstaBox 免费套餐规则的说明（重要）**：
-> InstaBox 免费沙盒有 `30 分钟无活动休眠` 与 `单次最长运行 120 分钟` 限制，且服务条款第 `2(e)(ii)` 条**禁止运行持续保活脚本/定时 Ping 人为阻止沙盒进入空闲**（触发后平台会发邮件警告并在 24 小时后自动暂停沙箱）。
-> 因此本仓库已全面移除定时 Ping 探活与连续轮询续命，改用 **`keeper/instabox_scheduler.py` 固定时间重启沙箱**：仅在设定的固定时间点唤醒/重启一次沙盒并执行 `/data/relay/start.sh`，其余时段零轮询、零 Ping，允许沙盒自然空闲休眠。如需 7×24 小时不间断在线，建议使用自有 VPS 或 InstaBox 付费套餐。
+> **关于 InstaBox 免费套餐规则与默认开关说明（重要）**：
+> InstaBox 免费沙盒实测机制为：`30 分钟无活动休眠`（无冷却），`单次起步 120 分钟、在用可自动续期至最高 480 分钟（8 小时）` 强制暂停；若连续跑满 `max-run`，平台会触发渐进冷却（第 1 次 5~20 分钟、第 2 次 60~75 分钟、第 3 次起 120~135 分钟，`409 machine_cooldown`），且服务条款第 `2(e)(ii)` 条**禁止运行持续保活脚本/定时 Ping 人为阻止沙盒进入空闲**。
+> 因此本仓库已全面移除定时 Ping 探活与连续轮询续命，改提供**默认关闭**的 **`keeper/instabox_scheduler.py` 自动重启保活项目**（可在 `.env` 或 `/admin → 入口与朋友地址` 开启，开启后默认**每 6 小时、每日固定时间重启四次** `00:00,06:00,12:00,18:00`，可按需自行修改时刻或间隔）。如需 7×24 小时不间断在线，建议使用自有 VPS 或 InstaBox 付费套餐。
 
-按下面配置即可全自动按固定时间运行：
+按下面配置即可在需要时启用：
 
 1. **InstaBox 持久化目录（`/data/relay/`）**：
    - 将仓库中的 `gateway/`（`gateway.py`、`admin_ui.py`、`token_store.py`、`cache_store.py`、`quota_store.py`、`log_store.py`）、`requirements.txt` 与 `scripts/linux/start.sh`（放置为 `/data/relay/start.sh`），连同 `cloudflared/` 与 `tailscale-state/` 放在 `/data/relay/` 下（InstaBox 重启/休眠恢复后 `/data` 数据不丢失）。
    - 确保沙盒内**未运行**任何定时 `keep-alive` / `curl` 循环保活脚本；执行 `bash /data/relay/start.sh` 只会按顺序幂等拉起业务进程：`tailscaled` → `aistudio-api`（如存在）→ `gateway/gateway.py`（无 `config.yml` 时自动监听 `0.0.0.0:3001`）→ 有 `config.yml` 则启动命名隧道，无 `config.yml` 则自动拉起 Cloudflare Quick Tunnel，并在终端末尾直接打印 **Tailscale 管理入口**、**私密 `/portal-<令牌>` 公网入口**、**朋友 `/v1` 地址** 以及 **`.admin_password` 文件路径**。
-2. **本地定时重启配置（`.env`）**：
-   在仓库根目录 `.env` 中填入：
+2. **本地定时重启配置（`.env`，默认关闭）**：
+   如确需开启定时拉起，在仓库根目录 `.env` 中填入：
    ```env
+   # 默认 0 关闭；设为 1 开启自动重启保活
+   INSTABOX_SCHEDULER_ENABLED=0
    INSTABOX_API_KEY=<你的 InstaBox API Key (ibk_...)>
    INSTABOX_MACHINE_ID=<你的实例 ID (m_...)>
-   # 模式 1（默认推荐）：每日固定时刻重启并拉起服务（24 小时制，其余时间允许自然休眠）
-   INSTABOX_RESTART_TIMES=09:00,14:00,20:00
-   # 模式 2（可选）：按固定间隔重启（例如 4h、120m、7200s；填写后覆盖上面的时刻表）
+   # 模式 1（开启后默认推荐）：每 6 小时、每日固定重启四次（注：免费版单次最多存活 8 小时，可自由改时间）
+   INSTABOX_RESTART_TIMES=00:00,06:00,12:00,18:00
+   # 模式 2（可选）：按固定间隔重启（例如 6h、4h、120m、7200s；填写后覆盖上面的时刻表）
    INSTABOX_RESTART_INTERVAL=
    RELAY_PROXY_URL=http://127.0.0.1:7897   # 可选，访问 InstaBox API 用本地代理
    ```
@@ -191,8 +194,8 @@ InstaBox 支持两种部署方式：
    - 运行后会无窗口后台拉起（并自动清理可能残留的旧版 `instabox_keepalive.py` 进程）：
      1. **Tailscale**；
      2. **`keeper/ts_forward.py`**：把 Tailscale IP 的 `8080` 端口转发到本机 `127.0.0.1:8080`（让云端能连上本机 `aistudio-api`）；
-     3. **`keeper/instabox_scheduler.py`**：
-        - 仅在到达 `INSTABOX_RESTART_TIMES`（或每隔 `INSTABOX_RESTART_INTERVAL`）时调用一次 InstaBox API：`running` 执行重启（`pause -> resume` 或 `restart`），`paused`/`stopped` 执行恢复启动，就绪后执行一次 `/data/relay/start.sh`；
+     3. **`keeper/instabox_scheduler.py`**（仅当 `INSTABOX_SCHEDULER_ENABLED=1` 时启动，默认关闭）：
+        - 仅在到达 `INSTABOX_RESTART_TIMES`（或每隔 `INSTABOX_RESTART_INTERVAL`）时调用一次 InstaBox API：`running` 执行重启（`pause -> resume` 或 `restart`），`paused`/`stopped` 执行恢复启动（遇到 `cooldownUntil` 自动完整等待至多 `INSTABOX_MAX_COOLDOWN_WAIT=8400` 秒覆盖 135m 冷却），就绪后执行一次 `/data/relay/start.sh`；
         - 两次固定时间之间完全休眠等待，**不发任何公网 Ping、不轮询机器状态、不在沙盒内执行周期性探测命令**。
 
 ### 6. 管理面板访问方式与 Cloudflare Tunnel（可选公网入口）
@@ -200,8 +203,8 @@ InstaBox 支持两种部署方式：
 #### 方式一：放进 InstaBox / 不用 Cloudflare 域名进入统一管理面板（推荐）
 - **私密临时公网入口（InstaBox 自动就绪）**：无 `cloudflared/config.yml` 时，`bash scripts/linux/start.sh` 会默认监听 `0.0.0.0:3001` 并自动拉起 Cloudflare Quick Tunnel，结束时在终端打印：
   - **私密公网管理入口**：`https://xxx.trycloudflare.com/portal-<令牌>`（由 `GATEWAY_ADMIN_PORTAL_TOKEN` 或自动生成的 `gateway/cache/.admin_portal_token` 控制；仅知晓该私密路径的管理员可登录并获取管理 Cookie，朋友直接访问 `/login`、`/admin` 或 `/upstream` 仍返回 `404`；如需关闭自动拉起临时隧道可设 `AUTO_QUICK_TUNNEL=0`）。
-  - **Quick Tunnel 协议切换与排障（Clash Verge TUN / 卡在 Requesting new quick Tunnel 等）**：`cloudflared` 原生支持 `--protocol auto|quic|http2`。可在 `.env` 设置 `GATEWAY_CLOUDFLARED_PROTOCOL=auto|quic|http2`（兼容旧变量 `CLOUDFLARED_PROTOCOL`；`scripts/linux/start.sh` 与 Docker Compose 均已透传），默认 `auto`（先尝试 QUIC，失败回落 HTTP/2）。`start.sh` 与网关均会在日志同时出现 `trycloudflare.com` 地址与 `Registered tunnel connection` 后才认定隧道就绪；若出现 TLS/连接失败（尤其是开启 **Clash Verge TUN** / 虚拟网卡代理后常见的 HTTP/2 `TLS handshake timeout`、`EOF`、`failed to connect`），请改用 `CLOUDFLARED_PROTOCOL=quic`（或 `GATEWAY_CLOUDFLARED_PROTOCOL=quic`）并确认网络允许 UDP 443 出站。
-  - **超时与卡在 `Requesting new quick Tunnel on trycloudflare.com...`**：实测 `cloudflared` 原生不读取 `HTTP_PROXY` / `HTTPS_PROXY` 环境变量，直接通过网卡出站；若未开启 **TUN（虚拟网卡）模式**，或代理软件配置了 `PROCESS-NAME,cloudflared.exe,DIRECT` / 直连 `trycloudflare.com` 分流，会导致本机直连 `api.trycloudflare.com` 超时并报 `HTTP 504`（错误已在 `stderr` 中捕获写入日志）。排障建议：**① 开启代理软件 TUN 模式**；**② 确认规则中未配置 `PROCESS-NAME,cloudflared.exe,DIRECT` 且未将 `trycloudflare.com` / `argotunnel.com` 设为直连**；**③ 在 `auto` 模式下如 QUIC 阻断，网关会在首轮 precheck 提示 `http2` 或两次 QUIC 拨号超时后自动提前切 `--protocol http2` 重试**。
+  - **Quick Tunnel 协议切换与排障（Clash Verge TUN / 卡在 Requesting new quick Tunnel 等）**：`cloudflared` 原生支持 `--protocol auto|quic|http2`。可在 `.env` 设置 `GATEWAY_CLOUDFLARED_PROTOCOL=auto|quic|http2`（兼容旧变量 `CLOUDFLARED_PROTOCOL`；`scripts/linux/start.sh` 与 Docker Compose 均已透传），默认 `auto`：`gateway.py` 会直接解析 `--logfile` 输出的 JSON 行（识别 `level=="error"`、`UDP Connectivity fail + TCP Connectivity pass`、`suggested_protocol=="http2"` 及两次 QUIC 拨号超时），首轮（最长 15 秒）发现 QUIC 不通时**自动提前切换 `--protocol http2` 重试**（总耗时约 35~40 秒内）。若 `auto` 仍遇到 HTTP/2 `TLS handshake timeout` 或 `EOF`，也可直接在 `/admin` 下拉切换为 **`quic`**（确认允许 UDP 443 出站）。
+  - **超时与卡在 `Requesting new quick Tunnel on trycloudflare.com...`**：实测 `cloudflared` 原生不读取 `HTTP_PROXY` / `HTTPS_PROXY` 环境变量，直接通过网卡出站；且网关已捕获进程 `stderr`（即使 `api.trycloudflare.com` 超时报错未写进 `--logfile`，也会自动写入日志并展示在错误框中）。若未开启 **TUN（虚拟网卡）模式**，或代理软件配置了 `PROCESS-NAME,cloudflared.exe,DIRECT` / 直连 `trycloudflare.com` 分流，会导致直连 `api.trycloudflare.com` 超时并报 `HTTP 504`。排障建议：**① 开启代理软件 TUN 模式**；**② 确认规则中未配置 `PROCESS-NAME,cloudflared.exe,DIRECT` 且未将 `trycloudflare.com` / `argotunnel.com` 设为直连**；**③ 必要时也可在 `/admin` 切换 `quic` / `http2` 或通过「导出脱敏诊断报告」发群排查**。
   - **报错路径复制与一键脱敏诊断**：在 `/admin` 控制台遇到接口报错时，点击红色报错提示或隧道错误框即可直接复制对应日志路径（自动提取并规范化 Windows/Linux 日志路径）；也可在报错条、「系统概览」或「入口与朋友地址」排障区点击 **「导出脱敏诊断报告 (.txt)」**（下载 `egg-relay-diagnostic-YYYYMMDD-HHMMSS.txt`）或 **「复制脱敏日志」**（已自动屏蔽 Cookie、Bearer、管理密码、`/portal-` 令牌、`sk-` 密钥与邮箱前缀），直接粘贴发群排障。桌面端同样支持在「快捷助手 → 临时公网隧道协议」切换协议并导出脱敏诊断报告。
   - **密码提示**：首次运行会在 `gateway/cache/.admin_password` 生成随机密码，终端会打印文件路径。
 - **Tailscale / 局域网 / VPS IP 直连**：启用 Tailscale 或使用服务器 IP 时，直接通过 `http://<Tailscale IP 或 服务器 IP>:3001/admin` 登录（控制台「入口与朋友地址」页会自动列出本机检测到的全部直连地址及当前私密公网入口；Docker 部署如需开放外网 IP，在 `.env` 设 `GATEWAY_BIND_HOST=0.0.0.0`）。
@@ -218,15 +221,18 @@ InstaBox 支持两种部署方式：
 
 ## 三、日常管理指南（`/admin` 统一控制台）
 
-登录 `/admin` 后可一站式管理中转站与本地反代：
+登录 `/admin` 后可一站式管理中转站与本地反代，侧栏顶部提供 **暗夜/白天一键切换** 与 **「外观」自定义弹窗**（支持主题强调色、纯色/双色渐变/自定义图片背景、遮罩浓度与卡片毛玻璃透明/模糊度，切换时会同步到右侧内嵌面板）：
 
 1. **概览**：查看中转总请求数、保活次数、缓存条目与重放次数、最近总 Token，以及**本地反代 `aistudio-api` 在线状态与账号池健康汇总**。
 2. **密钥与配额**：
-   - **新建 / 复制 / 禁用 / 删除** 分发给朋友的 `sk-...` 密钥。
+   - **新建 / 复制 / 设置 / 禁用 / 删除** 分发给朋友的 `sk-...` 密钥。
+   - **单密钥并发与时间窗限流**：新建或后期点「设置」均支持单独限定该密钥的 **最大并发数** 与 **N 秒内最多请求次数**（留空跟随下方「全局新密钥默认并发与时间窗限流」，`-1` 表示明确不限，超限请求会立即快速返回 `429` + `Retry-After`；表格实时显示 `并发 X/Y`）。
+   - **复制多选项弹窗**：点击任意密钥行的「复制」会弹出可编辑的快捷复制窗，默认全选勾选 **`API 密钥`**、**`API 地址 URL`**、**`模型配额与限制`**、**`有效期与搜索权限`**、**`自助查额 /my 与用法`**（支持一键「仅复制密钥」或微调文案后复制给朋友）。
+   - **有效期与到期策略**：创建密钥及后期点击「设置」均支持选择有效期（`永久 / 1小时 / 6小时 / 1天 / 3天 / 7天 / 30天 / 自定义时长`），并可配置 3 种到期处理方式——**`到期直接删除`**、**`自动换新密钥`**（旧密钥失效并自动生成新 `sk-...` 继承配额规则）、**`自动刷新周期配额`**（原 `sk-...` 保持不变，周期到期自动清零已用次数并顺延下一周期）；「设置」内也支持随时点击「立即换新密钥」。
    - **允许搜索 / 禁止搜索**：按每个密钥独立控制是否允许触发 Google 联网搜索（默认开启）。
-   - **配额**：点击任意密钥行的「配额」按钮，可单独设置该密钥的「默认每模型上限」（支持设为 `-1` 表示「不限」，留空则跟随全局默认）及每个模型的调用次数上限、清零已用次数；下方「全局新密钥默认配额」可设置新建密钥的兜底上限与各模型默认上限（支持批量保存）。
+   - **配额**：点击任意密钥行的「配额」按钮，可单独设置该密钥的「默认每模型上限」（支持设为 `-1` 表示「不限」，留空则跟随全局默认）及每个模型的调用次数上限、清零已用次数；下方「全局新密钥默认配额」与「全局新密钥默认并发与时间窗限流」可批量控制新密钥默认模板。
 3. **调用日志**：按密钥、模型、周期（北京时间 16:00 分界，保留最近 7 天）和失败状态筛选查看 Token 消耗与错误详情。
-4. **入口与朋友地址**：一键复制无域名直连后台地址与私密公网入口；查看当前固定域名入口与临时隧道地址，支持切换临时隧道协议（`auto`/`quic`/`http2`）、查看 `Registered tunnel connection` 注册状态与 `last_error`、一键停止临时隧道、切换随机前缀或生成 `*.trycloudflare.com` 临时地址（在临时隧道页面内触发切换时会保留几秒宽限并自动弹出/跳转新私密入口，避免把自己踢出）。
+4. **入口与朋友地址**：一键复制无域名直连后台地址与私密公网入口（附可点击切换显示/隐藏的防误发提醒）；查看当前固定域名入口、Cloudflare Worker 固定入口与临时隧道地址，支持切换临时隧道协议（`auto`/`quic`/`http2`）、查看 `Registered tunnel connection` 注册状态与 `last_error`（触发 Cloudflare 429/1015 限流时自动跳过盲目重试并给出冷却提示）、一键停止临时隧道、切换随机前缀或生成 `*.trycloudflare.com` 临时地址；可在 `.env` 配置 `CF_KV_ACCOUNT_ID` / `CF_KV_NAMESPACE_ID` / `CF_KV_API_TOKEN` 让重启/轮换自动同步 KV（详见 [Cloudflare Worker / 免费域名 0 元固定入口教程](CF_WORKER_FIXED_URL_GUIDE.md)）。下方另提供 **「InstaBox 自动重启保活（默认关闭）」** 开关卡片（内置上述固定入口教程链接，且开启保活或带保活建立临时隧道前会弹出利害确认提示；开启后默认每 6 小时四次，免费版最多存活 8 小时，可自由修改时间）。
 5. **响应缓存**：查看每个 `(密钥, 模型)` 自动保存的最新一次成功回复，支持单条删除或清空全部缓存。
 6. **本地反代 (`aistudio-api`)**：直接在左侧菜单切换 **上游控制面板 / 账号池与 Cookie / 上游额度总量 / 模型与系统配置 / 独立上游 / 上游请求明细**，由网关 `/upstream/*` 安全反代并自动注入上游凭据，无需开放或记忆两套管理端口；独立打开 `:8080` 时侧栏底部也提供一键跳转回 `:3001/admin` 的链接。
 

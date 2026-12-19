@@ -7,6 +7,12 @@ logging:
 rotator:
   max_retries: 2
   strategy: round_robin
+  per_account_max_concurrency: 5
+  global_max_concurrency: 0
+  per_account_rate_limit_count: 0
+  per_account_rate_limit_window: 60
+  global_rate_limit_count: 0
+  global_rate_limit_window: 60
   stickiness_bonus: 400
   stickiness_threshold: 0.8
   drip_penalty: 500

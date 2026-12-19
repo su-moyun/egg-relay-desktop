@@ -132,6 +132,22 @@ class FakeSupervisor:
                 return dict(item)
         raise RuntimeError("密钥不存在")
 
+    def update_api_key(self, token_id: int, **kwargs):
+        for item in self.keys:
+            if int(item["id"]) == int(token_id):
+                item.update(kwargs)
+                self.calls.append(("update_api_key", int(token_id), dict(kwargs)))
+                return dict(item)
+        raise RuntimeError("密钥不存在")
+
+    def delete_api_key(self, token_id: int) -> bool:
+        for idx, item in enumerate(self.keys):
+            if int(item["id"]) == int(token_id):
+                del self.keys[idx]
+                self.calls.append(("delete_api_key", int(token_id)))
+                return True
+        return False
+
     def rotate_quick_tunnel(self, protocol=None):
         self.quick_url = "https://demo-quick.trycloudflare.com"
         self.quick_registered = True
@@ -416,6 +432,61 @@ def test_hub_keys_tunnel_wizard_and_tool_actions(hub_env, monkeypatch):
     assert client.post(
         "/api/desktop/keys/toggle", headers=_AUTH, json={"id": "bad"}
     ).status_code == 400
+    assert client.post(
+        "/api/desktop/keys/toggle", headers=_AUTH, json={"id": True}
+    ).status_code == 400
+
+    r = client.post(
+        "/api/desktop/keys/update",
+        headers=_AUTH,
+        json={"id": created["id"], "name": "小红", "allow_web_search": False},
+    )
+    assert r.status_code == 200
+    assert r.json()["key"]["name"] == "小红"
+    assert r.json()["key"]["allow_web_search"] is False
+    assert (
+        "update_api_key",
+        int(created["id"]),
+        {"name": "小红", "allow_web_search": False},
+    ) in fake.calls
+    assert client.post(
+        "/api/desktop/keys/update", headers=_AUTH, json={"id": created["id"], "name": "  "}
+    ).status_code == 400
+    assert client.post(
+        "/api/desktop/keys/update", headers=_AUTH, json={"id": created["id"]}
+    ).status_code == 400
+    assert client.post(
+        "/api/desktop/keys/update",
+        headers=_AUTH,
+        json={"id": created["id"], "allow_web_search": "yes"},
+    ).status_code == 400
+    assert client.post(
+        "/api/desktop/keys/update",
+        headers=_AUTH,
+        json={"id": created["id"], "status": True},
+    ).status_code == 400
+
+    r = client.post(
+        "/api/desktop/keys/delete", headers=_AUTH, json={"id": created["id"]}
+    )
+    assert r.status_code == 200
+    assert r.json()["id"] == int(created["id"])
+    assert ("delete_api_key", int(created["id"])) in fake.calls
+    assert client.post(
+        "/api/desktop/keys/delete", headers=_AUTH, json={"id": created["id"]}
+    ).status_code == 404
+    assert client.post(
+        "/api/desktop/keys/delete", headers=_AUTH, json={"id": 0}
+    ).status_code == 400
+
+    # Hub HTML exposes inline edit/delete controls and sk- prefix formatting.
+    html = client.get("/").text
+    assert "/api/desktop/keys/update" in html
+    assert "/api/desktop/keys/delete" in html
+    assert "function formatApiKey(" in html
+    assert "startEditKey(" in html
+    assert "askDeleteKey(" in html
+    assert "confirmDeleteKey(" in html
 
     # Tunnel start/stop delegates to supervisor and reflects in state.
     r = client.post("/api/desktop/tunnel/start", headers=_AUTH, json={})

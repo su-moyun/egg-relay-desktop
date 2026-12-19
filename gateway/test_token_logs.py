@@ -2771,6 +2771,345 @@ class TestQuickTunnelJsonAndStderrFix(unittest.TestCase):
             gateway._QUICK_PROC = orig_proc
             gateway._ACTIVE_QUICK_PROTOCOL = orig_proto
 
+    def test_quick_tunnel_429_skips_protocol_fallback_and_explains(self):
+        from unittest import mock
+
+        orig_url_file = gateway.QUICK_URL_FILE
+        orig_log_file = gateway.QUICK_LOG_FILE
+        orig_active_log = gateway._ACTIVE_QUICK_LOG
+        orig_proc = gateway._QUICK_PROC
+        orig_proto = gateway._ACTIVE_QUICK_PROTOCOL
+        orig_cfg_proto = os.environ.get("GATEWAY_CLOUDFLARED_PROTOCOL")
+        log_file = _tmp_path("cf429.log")
+        gateway.QUICK_URL_FILE = _tmp_path("cf429-url.txt")
+        gateway.QUICK_LOG_FILE = log_file
+        gateway._ACTIVE_QUICK_LOG = log_file
+        os.environ["GATEWAY_CLOUDFLARED_PROTOCOL"] = "auto"
+
+        starts: list[str] = []
+
+        class _Proc:
+            pid = 99999
+
+            def poll(self):
+                return 1
+
+        def _fake_start(target_log, protocol=None):
+            starts.append(protocol or "auto")
+            target_log.write_text(
+                '{"level":"error","error":"failed to unmarshal quick Tunnel: quick tunnel provisioning failed with status 429 (errorCode 1015)","message":"failed to request quick Tunnel"}\n',
+                encoding="utf-8",
+            )
+            gateway._QUICK_PROC = _Proc()
+            gateway._ACTIVE_QUICK_PROTOCOL = protocol or "quic"
+            return True, "", target_log
+
+        try:
+            with (
+                mock.patch.object(gateway, "_stop_quick_tunnels"),
+                mock.patch.object(gateway, "_start_quick_tunnel", side_effect=_fake_start),
+                mock.patch.object(gateway, "_wait_quick_url", return_value=""),
+                mock.patch.object(gateway, "_terminate_proc"),
+            ):
+                url, err = gateway._rotate_quick_tunnel(delay_stop=0.0)
+            self.assertEqual(url, "")
+            self.assertEqual(len(starts), 1)
+            self.assertIn("429", err)
+            self.assertIn("切勿连点", err)
+        finally:
+            gateway.QUICK_URL_FILE = orig_url_file
+            gateway.QUICK_LOG_FILE = orig_log_file
+            gateway._ACTIVE_QUICK_LOG = orig_active_log
+            gateway._QUICK_PROC = orig_proc
+            gateway._ACTIVE_QUICK_PROTOCOL = orig_proto
+            if orig_cfg_proto is None:
+                os.environ.pop("GATEWAY_CLOUDFLARED_PROTOCOL", None)
+            else:
+                os.environ["GATEWAY_CLOUDFLARED_PROTOCOL"] = orig_cfg_proto
+
+
+class TestKeyConcurrencyAndRateLimit(unittest.TestCase):
+    """验证单 Key 最大并发、时间窗限流、全局默认流控、流式持槽释放与 UI 控件。"""
+
+    def setUp(self):
+        self._orig_tok_file = gateway.token_store.storage_path
+        self._orig_quota_file = gateway.quota_store.storage_path
+        self._orig_client = gateway._client
+        self._tok_file = _tmp_path("rl-tokens.json")
+        self._quota_file = _tmp_path("rl-quotas.json")
+        for f in (self._tok_file, self._quota_file):
+            if f.exists():
+                f.unlink()
+        os.environ["GATEWAY_TOKENS_FILE"] = str(self._tok_file)
+        os.environ["GATEWAY_QUOTA_FILE"] = str(self._quota_file)
+        gateway.token_store.clear()
+        gateway.quota_store.load()
+        with gateway.quota_store._LOCK:
+            gateway.quota_store._DATA.clear()
+            gateway.quota_store._LOADED = True
+        gateway._reset_key_limits_for_test()
+        gateway._ADMIN_SESSIONS.clear()
+
+    def tearDown(self):
+        gateway.token_store.clear()
+        gateway._reset_key_limits_for_test()
+        gateway._client = self._orig_client
+        os.environ.pop("GATEWAY_TOKENS_FILE", None)
+        os.environ.pop("GATEWAY_QUOTA_FILE", None)
+
+    def _admin_client(self) -> TestClient:
+        cli = TestClient(gateway.app, base_url=ADMIN_HOST)
+        gateway._ADMIN_SESSIONS["ut-rl-admin"] = time.time() + 3600
+        cli.cookies.set(gateway._ADMIN_COOKIE, "ut-rl-admin", domain="admin.example.com")
+        return cli
+
+    def test_global_defaults_and_per_key_override_precedence(self):
+        adm = self._admin_client()
+        # 1. 设置全局默认：最大并发 2，60 秒内最多 5 次
+        r_def = adm.post(
+            "/__gateway/token-rate-defaults",
+            json={"max_concurrency": 2, "rate_limit_count": 5, "rate_limit_window": 60},
+        )
+        self.assertEqual(r_def.status_code, 200)
+        self.assertEqual(r_def.json()["max_concurrency"], 2)
+
+        # 2. 创建未单独指定限流的 key（继承全局），与明确 -1 不限的 VIP key，以及单独改小为 1 的 key
+        r_k1 = adm.post("/api/token/", json={"name": "inherit-key"})
+        r_k2 = adm.post(
+            "/api/token/",
+            json={"name": "vip-unlimited", "max_concurrency": -1, "rate_limit_count": -1},
+        )
+        r_k3 = adm.post(
+            "/api/token/",
+            json={"name": "strict-key", "max_concurrency": 1, "rate_limit_count": 2, "rate_limit_window": 30},
+        )
+        self.assertEqual(r_k1.status_code, 200)
+        self.assertEqual(r_k2.status_code, 200)
+        self.assertEqual(r_k3.status_code, 200)
+
+        items = {x["name"]: x for x in adm.get("/api/token/").json()["data"]["items"]}
+        self.assertEqual(items["inherit-key"]["effective_limits"]["max_concurrency"], 2)
+        self.assertEqual(items["inherit-key"]["effective_limits"]["rate_limit_count"], 5)
+        self.assertEqual(items["vip-unlimited"]["effective_limits"]["max_concurrency"], 0)
+        self.assertEqual(items["vip-unlimited"]["effective_limits"]["rate_limit_count"], 0)
+        self.assertEqual(items["strict-key"]["effective_limits"]["max_concurrency"], 1)
+        self.assertEqual(items["strict-key"]["effective_limits"]["rate_limit_count"], 2)
+        self.assertEqual(items["strict-key"]["effective_limits"]["rate_limit_window"], 30)
+
+        # 后期设置接口也能改动并发与时间窗限制
+        strict_id = items["strict-key"]["id"]
+        r_upd = adm.post(
+            f"/api/token/{strict_id}/settings",
+            json={"max_concurrency": 4, "rate_limit_count": 10, "rate_limit_window": 45},
+        )
+        self.assertEqual(r_upd.status_code, 200)
+        self.assertEqual(r_upd.json()["data"]["max_concurrency"], 4)
+        self.assertEqual(r_upd.json()["data"]["rate_limit_count"], 10)
+        self.assertEqual(r_upd.json()["data"]["rate_limit_window"], 45)
+
+    def test_key_concurrency_and_window_rate_limit_fast_429_and_stream_release(self):
+        tok_conc = gateway.token_store.create(
+            "conc-1", max_concurrency=1, rate_limit_count=100, rate_limit_window=60
+        )
+        k_conc = "sk-" + tok_conc["key"]
+        tok_rpm = gateway.token_store.create(
+            "rpm-2", max_concurrency=-1, rate_limit_count=2, rate_limit_window=60
+        )
+        k_rpm = "sk-" + tok_rpm["key"]
+
+        # 1. 原语级并发与流式占槽验证（模拟第 1 路在途时第 2 路立刻快速返回 429，结束后立即恢复放行）
+        ok1, msg1, _ = gateway._try_acquire_key_limit(k_conc, tok_conc, now=100.0)
+        self.assertTrue(ok1, msg1)
+        ok2, msg2, ra2 = gateway._try_acquire_key_limit(k_conc, tok_conc, now=100.1)
+        self.assertFalse(ok2)
+        self.assertEqual(ra2, 1)
+        self.assertIn("并发已达上限（1/1）", msg2)
+        gateway._release_key_concurrency(k_conc)
+        ok3, _, _ = gateway._try_acquire_key_limit(k_conc, tok_conc, now=100.2)
+        self.assertTrue(ok3)
+        gateway._release_key_concurrency(k_conc)
+
+        # 2. HTTP /v1/chat/completions 在第 1 个请求未释放并发时第 2 个并发直接返回 429
+        class _HoldingClient:
+            def __init__(self):
+                self.entered = asyncio.Event()
+                self.allow_finish = asyncio.Event()
+
+            async def request(self, method, url, headers=None, content=None, timeout=None):
+                self.entered.set()
+                await self.allow_finish.wait()
+                return gateway.httpx.Response(
+                    200,
+                    json={"choices": [{"message": {"content": "ok"}, "finish_reason": "stop"}]},
+                )
+
+            async def get(self, *args, **kwargs):
+                return gateway.httpx.Response(200, json={"data": [{"id": "gemini-4-hydrogen"}]})
+
+        hc = _HoldingClient()
+        gateway._client = hc
+        gateway._MODELS_CACHE["ids"] = ["gemini-4-hydrogen"]
+        gateway._MODELS_CACHE["at"] = time.time()
+
+        async def _run_concurrent_http():
+            async with gateway.httpx.AsyncClient(
+                transport=gateway.httpx.ASGITransport(app=gateway.app),
+                base_url="http://127.0.0.1:3001",
+            ) as client:
+                t1 = asyncio.create_task(
+                    client.post(
+                        "/v1/chat/completions",
+                        headers={"Authorization": f"Bearer {k_conc}"},
+                        json={"model": "gemini-4-hydrogen", "messages": [{"role": "user", "content": "hi"}]},
+                    )
+                )
+                await asyncio.wait_for(hc.entered.wait(), timeout=3.0)
+                r2 = await client.post(
+                    "/v1/chat/completions",
+                    headers={"Authorization": f"Bearer {k_conc}"},
+                    json={"model": "gemini-4-hydrogen", "messages": [{"role": "user", "content": "hi"}]},
+                )
+                # /my-quota 和「查询额度」不占并发、仍可查
+                r_my = await client.post("/__gateway/my-quota", json={"key": k_conc})
+                hc.allow_finish.set()
+                r1 = await t1
+                return r1, r2, r_my
+
+        r1, r2, r_my = asyncio.run(_run_concurrent_http())
+        self.assertEqual(r1.status_code, 200)
+        self.assertEqual(r2.status_code, 429)
+        self.assertIn("并发已达上限", r2.json()["error"]["message"])
+        self.assertEqual(r_my.status_code, 200)
+        self.assertEqual(r_my.json()["rate_limits"]["max_concurrency"], 1)
+
+        # 3. 时间窗限流：60 秒内第 1/2 次放行，第 3 次立刻 429，且查询额度不占时间窗次数
+        class _FastClient:
+            async def request(self, method, url, headers=None, content=None, timeout=None):
+                return gateway.httpx.Response(
+                    200,
+                    json={"choices": [{"message": {"content": "ok"}, "finish_reason": "stop"}]},
+                )
+
+            async def get(self, *args, **kwargs):
+                return gateway.httpx.Response(200, json={"data": [{"id": "gemini-4-hydrogen"}]})
+
+        gateway._client = _FastClient()
+        cli = TestClient(gateway.app, base_url="http://127.0.0.1:3001")
+        for _ in range(2):
+            ok_resp = cli.post(
+                "/v1/chat/completions",
+                headers={"Authorization": f"Bearer {k_rpm}"},
+                json={"model": "gemini-4-hydrogen", "messages": [{"role": "user", "content": "hi"}]},
+            )
+            self.assertEqual(ok_resp.status_code, 200)
+        block_resp = cli.post(
+            "/v1/chat/completions",
+            headers={"Authorization": f"Bearer {k_rpm}"},
+            json={"model": "gemini-4-hydrogen", "messages": [{"role": "user", "content": "hi"}]},
+        )
+        self.assertEqual(block_resp.status_code, 429)
+        self.assertIn("请求过于频繁", block_resp.json()["error"]["message"])
+        self.assertIn("Retry-After", block_resp.headers)
+
+        q_resp = cli.post(
+            "/v1/chat/completions",
+            headers={"Authorization": f"Bearer {k_rpm}"},
+            json={"model": "查询额度", "messages": [{"role": "user", "content": "1"}]},
+        )
+        self.assertEqual(q_resp.status_code, 200)
+        self.assertIn("并发与频率限制", q_resp.json()["choices"][0]["message"]["content"])
+
+        for marker in (
+            'id="tok-max-conc"',
+            'id="tok-rate-cnt"',
+            'id="tok-rate-win"',
+            'id="set-tok-max-conc"',
+            'id="set-tok-rate-cnt"',
+            'id="set-tok-rate-win"',
+            'id="def-key-max-conc"',
+            'id="def-key-rate-cnt"',
+            'id="def-key-rate-win"',
+            'id="btn-def-key-rates"',
+            'id="btn-theme-toggle"',
+            'id="theme-modal"',
+            'id="tradeoff-modal"',
+            'id="masked-hint"',
+            'id="instabox-box"',
+            '/__gateway/guide/cf-worker',
+            '执意开启自动重启保活',
+            '执意建立临时隧道',
+        ):
+            self.assertIn(marker, gateway.admin_ui.ADMIN_HTML)
+        self.assertIn('id="btn-my-theme"', gateway.MY_QUOTA_HTML)
+
+        # 未登录禁止访问内置教程页（公网回退 /login，且带管理 Cookie 后返回完整 Worker+KV & 免费域名指南）
+        adm = self._admin_client()
+        anon = TestClient(gateway.app, base_url=ADMIN_HOST)
+        r_anon = anon.get("/__gateway/guide/cf-worker", follow_redirects=False)
+        self.assertEqual(r_anon.status_code, 302)
+        r_guide = adm.get("/__gateway/guide/cf-worker")
+        self.assertEqual(r_guide.status_code, 200)
+        self.assertIn("RELAY_KV", r_guide.text)
+        self.assertIn("免费域名绑定 Cloudflare", r_guide.text)
+
+        # KV 自动同步逻辑测试（stub httpx.Client）
+        from unittest import mock
+
+        kv_calls: list[tuple[str, dict, bytes]] = []
+
+        class _MockKVClient:
+            def __init__(self, *args, **kwargs):
+                pass
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def put(self, url, headers=None, content=b""):
+                kv_calls.append((url, dict(headers or {}), content))
+                return gateway.httpx.Response(200, json={"success": True})
+
+        with mock.patch.dict(
+            os.environ,
+            {
+                "CF_KV_ACCOUNT_ID": "acc123",
+                "CF_KV_NAMESPACE_ID": "ns456",
+                "CF_KV_API_TOKEN": "tok789",
+                "CF_KV_KEY_NAME": "ORIGIN_URL",
+                "CF_WORKER_PUBLIC_URL": "https://egg.demo.workers.dev",
+            },
+            clear=False,
+        ), mock.patch.object(gateway.httpx, "Client", _MockKVClient):
+            ok_kv, msg_kv = gateway._sync_cf_worker_kv("https://abc-xyz.trycloudflare.com/")
+            self.assertTrue(ok_kv)
+            self.assertIn("ORIGIN_URL", msg_kv)
+            self.assertEqual(
+                kv_calls[0][0],
+                "https://api.cloudflare.com/client/v4/accounts/acc123/storage/kv/namespaces/ns456/values/ORIGIN_URL",
+            )
+            self.assertEqual(kv_calls[0][1]["Authorization"], "Bearer tok789")
+            self.assertEqual(kv_calls[0][2], b"https://abc-xyz.trycloudflare.com")
+
+        # 默认关闭的 InstaBox 自动重启保活项目（开启后默认每 6 小时 00:00,06:00,12:00,18:00 四次）
+        r_ib0 = adm.get("/__gateway/instabox-scheduler")
+        self.assertEqual(r_ib0.status_code, 200)
+        self.assertFalse(r_ib0.json()["enabled"])
+        self.assertEqual(r_ib0.json()["restart_times"], "00:00,06:00,12:00,18:00")
+        r_ib_bad = adm.post("/__gateway/instabox-scheduler", json={"restart_times": "99:00"})
+        self.assertEqual(r_ib_bad.status_code, 400)
+        r_ib_on = adm.post(
+            "/__gateway/instabox-scheduler",
+            json={"enabled": True, "mode": "times", "restart_times": "0:00,6:00,12:00,18:00"},
+        )
+        self.assertEqual(r_ib_on.status_code, 200)
+        self.assertTrue(r_ib_on.json()["enabled"])
+        self.assertEqual(r_ib_on.json()["restart_times"], "00:00,06:00,12:00,18:00")
+        r_ib_off = adm.post("/__gateway/instabox-scheduler", json={"enabled": False})
+        self.assertEqual(r_ib_off.status_code, 200)
+        self.assertFalse(r_ib_off.json()["enabled"])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

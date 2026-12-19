@@ -10,18 +10,48 @@ ADMIN_HTML = r"""<!doctype html>
 <title>Egg Relay 控制台</title>
 <style>
   :root {
-    --bg: #f5f7fa; --card: #ffffff; --border: #e5e7eb; --text: #111827;
+    --bg: #f5f7fa; --card: #ffffff; --card-rgb: 255, 255, 255; --card-alpha: 1; --card-blur: 0px;
+    --surface-subtle: #f8fafc; --hover-bg: #f3f4f6; --input-bg: #ffffff;
+    --border: #e5e7eb; --text: #111827; --nav-text: #374151;
     --muted: #6b7280; --brand: #2563eb; --brand-bg: #eff6ff;
-    --ok: #16a34a; --err: #dc2626; --warn: #d97706;
+    --ok: #16a34a; --ok-bg: #dcfce7; --ok-text: #166534;
+    --err: #dc2626; --err-bg: #fef2f2; --err-hover: #fee2e2; --err-border: #fecaca; --err-border-strong: #fca5a5; --err-text: #991b1b;
+    --warn: #d97706; --warn-bg: #fef3c7; --warn-text: #92400e;
+    --info-bg: #eff6ff; --info-border: #bfdbfe; --info-text: #1d4ed8;
+    --badge-muted-bg: #f3f4f6; --badge-muted-text: #4b5563;
+    --bg-layer: none; --bg-size: auto; --bg-overlay: transparent;
+  }
+  :root[data-theme="dark"] {
+    color-scheme: dark;
+    --bg: #0b1120; --card: #111827; --card-rgb: 17, 24, 39;
+    --surface-subtle: #1e293b; --hover-bg: #1e293b; --input-bg: #0f172a;
+    --border: #283548; --text: #f1f5f9; --nav-text: #cbd5e1;
+    --muted: #94a3b8; --brand-bg: rgba(37, 99, 235, .18);
+    --ok: #34d399; --ok-bg: rgba(16, 185, 129, .16); --ok-text: #6ee7b7;
+    --err: #f87171; --err-bg: rgba(239, 68, 68, .15); --err-hover: rgba(239, 68, 68, .25); --err-border: rgba(248, 113, 113, .36); --err-border-strong: rgba(248, 113, 113, .55); --err-text: #fca5a5;
+    --warn: #fbbf24; --warn-bg: rgba(245, 158, 11, .16); --warn-text: #fcd34d;
+    --info-bg: rgba(59, 130, 246, .16); --info-border: rgba(96, 165, 250, .35); --info-text: #93c5fd;
+    --badge-muted-bg: #1e293b; --badge-muted-text: #94a3b8;
   }
   * { box-sizing: border-box; }
   body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background: var(--bg); color: var(--text); display: flex; min-height: 100vh; }
-  aside { width: 224px; background: var(--card); border-right: 1px solid var(--border); display: flex; flex-direction: column; padding: 16px 12px; position: fixed; top: 0; bottom: 0; left: 0; }
-  .logo { display: flex; align-items: center; gap: 10px; padding: 6px 10px 18px; border-bottom: 1px solid var(--border); margin-bottom: 12px; font-weight: 700; font-size: 15px; }
+  html.has-custom-bg body { background: transparent; }
+  html.has-custom-bg body::before { content: ""; position: fixed; inset: 0; z-index: -2; background: var(--bg-layer); background-size: var(--bg-size); background-position: center; background-repeat: no-repeat; pointer-events: none; }
+  html.has-custom-bg body::after { content: ""; position: fixed; inset: 0; z-index: -1; background: var(--bg-overlay); pointer-events: none; }
+  aside { width: 224px; background: var(--card); border-right: 1px solid var(--border); display: flex; flex-direction: column; padding: 16px 12px; position: fixed; top: 0; bottom: 0; left: 0; z-index: 20; }
+  html.has-custom-bg aside, html.has-custom-bg .card, html.has-custom-bg .up-bar, html.has-custom-bg .modal-box {
+    background: rgba(var(--card-rgb), var(--card-alpha));
+    backdrop-filter: blur(var(--card-blur));
+    -webkit-backdrop-filter: blur(var(--card-blur));
+  }
+  .logo { display: flex; align-items: center; gap: 10px; padding: 6px 10px 14px; border-bottom: 1px solid var(--border); margin-bottom: 10px; font-weight: 700; font-size: 15px; }
   .logo-badge { width: 30px; height: 30px; border-radius: 9px; background: var(--brand); color: #fff; display: grid; place-items: center; font-size: 13px; }
+  .theme-bar { display: flex; gap: 6px; padding: 0 2px 10px; margin-bottom: 4px; border-bottom: 1px solid var(--border); }
+  .theme-chip { flex: 1; border: 1px solid var(--border); background: var(--surface-subtle); color: var(--text); border-radius: 8px; padding: 5px 8px; font-size: 12px; font-weight: 500; cursor: pointer; text-align: center; transition: background .15s ease, border-color .15s ease; }
+  .theme-chip:hover { background: var(--hover-bg); border-color: var(--brand); }
   .nav-group { font-size: 11px; color: var(--muted); padding: 10px 10px 4px; font-weight: 600; letter-spacing: .04em; }
-  .nav-btn { width: 100%; border: 0; background: transparent; text-align: left; padding: 9px 12px; border-radius: 10px; font-size: 14px; color: #374151; cursor: pointer; display: flex; align-items: center; gap: 9px; margin-bottom: 2px; }
-  .nav-btn:hover { background: #f3f4f6; }
+  .nav-btn { width: 100%; border: 0; background: transparent; text-align: left; padding: 9px 12px; border-radius: 10px; font-size: 14px; color: var(--nav-text); cursor: pointer; display: flex; align-items: center; gap: 9px; margin-bottom: 2px; }
+  .nav-btn:hover { background: var(--hover-bg); }
   .nav-btn.active { background: var(--brand-bg); color: var(--brand); font-weight: 600; }
   .nav-foot { margin-top: auto; padding-top: 12px; border-top: 1px solid var(--border); font-size: 12px; color: var(--muted); }
   main { margin-left: 224px; flex: 1; padding: 24px 28px; max-width: 1280px; }
@@ -32,32 +62,38 @@ ADMIN_HTML = r"""<!doctype html>
   .stat-k { font-size: 12px; color: var(--muted); }
   .stat-v { font-size: 24px; font-weight: 700; margin-top: 6px; }
   .row { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; }
-  input, select { padding: 8px 11px; border: 1px solid var(--border); border-radius: 9px; font-size: 13px; background: #fff; }
-  .btn { padding: 8px 14px; border-radius: 9px; border: 1px solid var(--border); background: #fff; font-size: 13px; cursor: pointer; font-weight: 500; }
-  .btn:hover { background: #f9fafb; }
+  input, select, textarea { padding: 8px 11px; border: 1px solid var(--border); border-radius: 9px; font-size: 13px; background: var(--input-bg); color: var(--text); }
+  input[type="checkbox"], input[type="radio"], input[type="color"], input[type="range"] { padding: 0; border-radius: 4px; background: transparent; }
+  .btn { padding: 8px 14px; border-radius: 9px; border: 1px solid var(--border); background: var(--input-bg); color: var(--text); font-size: 13px; cursor: pointer; font-weight: 500; }
+  .btn:hover { background: var(--hover-bg); }
   .btn.primary { background: var(--brand); color: #fff; border-color: var(--brand); }
   .btn.primary:hover { filter: brightness(.95); }
-  .btn.danger { color: var(--err); border-color: #fecaca; }
+  .btn.warn-solid { background: #d97706; color: #fff; border-color: #d97706; }
+  .btn.warn-solid:hover { filter: brightness(.95); }
+  .btn.danger { color: var(--err); border-color: var(--err-border); }
   table { width: 100%; border-collapse: collapse; font-size: 13px; }
   th, td { padding: 9px 10px; border-bottom: 1px solid var(--border); text-align: left; }
   th { color: var(--muted); font-weight: 600; font-size: 12px; }
   .tag { display: inline-block; padding: 2px 8px; border-radius: 6px; font-size: 12px; font-weight: 600; }
-  .tag.ok { background: #dcfce7; color: #166534; }
-  .tag.err { background: #fee2e2; color: #991b1b; }
+  .tag.ok { background: var(--ok-bg); color: var(--ok-text); }
+  .tag.err { background: var(--err-bg); color: var(--err-text); }
   .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; }
   .hidden { display: none !important; }
-  .tag.warn { background: #fef3c7; color: #92400e; }
+  .tag.warn { background: var(--warn-bg); color: var(--warn-text); }
   main.upstream-mode { padding: 0; max-width: none; display: flex; flex-direction: column; height: 100vh; }
   #tab-upstream { flex: 1; display: flex; flex-direction: column; min-height: 0; }
   .up-bar { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 10px 18px; background: var(--card); border-bottom: 1px solid var(--border); font-size: 13px; }
   .up-frame { flex: 1; width: 100%; border: 0; background: var(--bg); min-height: calc(100vh - 48px); }
-  .err-box { margin-top: 10px; padding: 10px 12px; border-radius: 10px; background: #fef2f2; border: 1px solid #fecaca; color: #991b1b; font-size: 12.5px; line-height: 1.5; }
+  .err-box { margin-top: 10px; padding: 10px 12px; border-radius: 10px; background: var(--err-bg); border: 1px solid var(--err-border); color: var(--err-text); font-size: 12.5px; line-height: 1.5; }
   .err-copyable { cursor: pointer; transition: background .15s ease, border-color .15s ease; }
-  .err-copyable:hover { background: #fee2e2; border-color: #fca5a5; }
+  .err-copyable:hover { background: var(--err-hover); border-color: var(--err-border-strong); }
   .err-copy-hint { display: block; margin-top: 4px; font-size: 11.5px; font-weight: 600; color: var(--err); }
   .err-mini-actions { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
-  .err-mini-btn { padding: 4px 10px; border-radius: 999px; border: 1px solid #fca5a5; background: #fff; color: #991b1b; font-size: 11.5px; font-weight: 600; cursor: pointer; }
-  .err-mini-btn:hover { background: #fee2e2; }
+  .err-mini-btn { padding: 4px 10px; border-radius: 999px; border: 1px solid var(--err-border-strong); background: var(--input-bg); color: var(--err-text); font-size: 11.5px; font-weight: 600; cursor: pointer; }
+  .err-mini-btn:hover { background: var(--err-hover); }
+  .masked-hint { display: inline-block; margin-bottom: 10px; font-size: 12px; color: var(--muted); cursor: pointer; user-select: none; filter: blur(4.5px); transition: filter .18s ease, color .18s ease; }
+  .masked-hint:hover { color: var(--text); }
+  .masked-hint.revealed { filter: none; cursor: pointer; }
   .diag-bar { margin-top: 12px; padding-top: 12px; border-top: 1px dashed var(--border); display: flex; flex-wrap: wrap; gap: 8px; align-items: center; justify-content: space-between; }
   .toast {
     position: fixed; left: 50%; bottom: 24px; transform: translate(-50%, 18px);
@@ -85,13 +121,16 @@ ADMIN_HTML = r"""<!doctype html>
   .modal-hd { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding-bottom: 10px; border-bottom: 1px solid var(--border); margin-bottom: 14px; }
   .modal-ft { display: flex; flex-wrap: wrap; gap: 8px; justify-content: flex-end; padding-top: 12px; border-top: 1px solid var(--border); margin-top: 14px; }
   .chk-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 8px; margin-bottom: 12px; }
-  .chk-item { display: flex; align-items: center; gap: 7px; font-size: 13px; padding: 7px 10px; border: 1px solid var(--border); border-radius: 9px; background: #f9fafb; cursor: pointer; user-select: none; }
+  .chk-item { display: flex; align-items: center; gap: 7px; font-size: 13px; padding: 7px 10px; border: 1px solid var(--border); border-radius: 9px; background: var(--surface-subtle); cursor: pointer; user-select: none; }
   .chk-item input { margin: 0; padding: 0; }
-  .copy-preview { width: 100%; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; line-height: 1.5; padding: 10px 12px; border: 1px solid var(--border); border-radius: 10px; background: #f8fafc; color: var(--text); resize: vertical; }
+  .copy-preview { width: 100%; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; line-height: 1.5; padding: 10px 12px; border: 1px solid var(--border); border-radius: 10px; background: var(--surface-subtle); color: var(--text); resize: vertical; }
   .field-row { margin-bottom: 12px; }
   .field-lbl { display: block; font-size: 12px; color: var(--muted); font-weight: 600; margin-bottom: 5px; }
-  .badge-muted { background: #f3f4f6; color: #4b5563; }
-  .badge-info { background: #eff6ff; color: #1d4ed8; }
+  .badge-muted { background: var(--badge-muted-bg); color: var(--badge-muted-text); }
+  .badge-info { background: var(--info-bg); color: var(--info-text); }
+  .swatch-btn { display: inline-flex; align-items: center; gap: 6px; padding: 5px 10px; border: 1px solid var(--border); border-radius: 9px; background: var(--surface-subtle); color: var(--text); font-size: 12px; cursor: pointer; }
+  .swatch-btn.active { border-color: var(--brand); background: var(--brand-bg); color: var(--brand); font-weight: 600; }
+  .swatch-dot { width: 12px; height: 12px; border-radius: 999px; border: 1px solid rgba(0,0,0,.15); display: inline-block; }
   @media (max-width: 768px) {
     aside { position: static; width: 100%; flex-direction: row; flex-wrap: wrap; }
     main { margin-left: 0; padding: 16px; }
@@ -105,6 +144,10 @@ ADMIN_HTML = r"""<!doctype html>
   <div class="logo">
     <div class="logo-badge">ER</div>
     <span>Egg Relay</span>
+  </div>
+  <div class="theme-bar">
+    <button type="button" class="theme-chip" id="btn-theme-toggle" title="一键切换暗夜 / 白天模式">🌙 暗夜</button>
+    <button type="button" class="theme-chip" id="btn-theme-custom" title="自定义背景图、渐变与主题颜色">🎨 外观</button>
   </div>
   <div class="nav-group">中转管理</div>
   <button class="nav-btn active" data-tab="overview">概览</button>
@@ -178,16 +221,22 @@ ADMIN_HTML = r"""<!doctype html>
           <option value="rotate_key">到期：自动换新密钥</option>
           <option value="renew_quota">到期：自动刷新周期配额</option>
         </select>
+        <input id="tok-max-conc" type="number" min="-1" placeholder="并发(默认/0)" title="单密钥最大并发数：留空跟随全局默认，-1明确不限" style="width:118px" />
+        <span class="row" style="gap:4px">
+          <input id="tok-rate-cnt" type="number" min="-1" placeholder="窗限次" title="时间窗内最多请求次数：留空跟随全局，-1明确不限" style="width:82px" />
+          <span style="font-size:12px;color:var(--muted)">次/</span>
+          <input id="tok-rate-win" type="number" min="1" placeholder="秒(60)" title="时间窗长度（秒），留空用全局默认(60s)" style="width:76px" />
+        </span>
         <button class="btn primary" id="btn-tok-create">新建密钥</button>
         <button class="btn" id="btn-tok-refresh">刷新</button>
       </div>
       <div id="tok-ttl-hint" style="font-size:12px;color:var(--muted);margin-top:8px">
-        支持按周期自动刷新（更换新 sk- 密钥 或 原密钥自动重置周期配额）或到期直接删除；复制时可按需勾选连同入口地址、配额一起分享。
+        支持按周期自动刷新（更换新 sk- 密钥 或 原密钥自动重置周期配额）、到期删除，以及单密钥并发数 / 时间窗限流（留空继承全局默认，-1 表示明确不限，超限快速返回 429）。
       </div>
     </div>
     <div class="card" style="overflow-x:auto">
       <table>
-        <thead><tr><th>名称</th><th>密钥</th><th>有效期 / 到期策略</th><th>状态</th><th>操作</th></tr></thead>
+        <thead><tr><th>名称</th><th>密钥</th><th>有效期 / 并发与限流</th><th>状态</th><th>操作</th></tr></thead>
         <tbody id="tok-body"></tbody>
       </table>
     </div>
@@ -219,6 +268,24 @@ ADMIN_HTML = r"""<!doctype html>
         </div>
       </div>
       <div id="qd-models-box" style="overflow-x:auto">加载中...</div>
+      <div style="border-top:1px solid var(--border);margin-top:14px;padding-top:12px">
+        <div class="row" style="justify-content:space-between">
+          <div>
+            <strong>全局新密钥默认并发与时间窗限流</strong>
+            <span style="font-size:12px;color:var(--muted);margin-left:8px">单密钥未单独覆盖时生效（0 表示不限，超限快速返回 429）</span>
+          </div>
+          <div class="row">
+            <span style="font-size:12px;color:var(--muted)">默认最大并发</span>
+            <input id="def-key-max-conc" type="number" min="0" value="0" style="width:76px" />
+            <span style="font-size:12px;color:var(--muted)">默认时间窗限流</span>
+            <input id="def-key-rate-cnt" type="number" min="0" value="0" style="width:76px" />
+            <span style="font-size:12px;color:var(--muted)">次 /</span>
+            <input id="def-key-rate-win" type="number" min="1" value="60" style="width:76px" />
+            <span style="font-size:12px;color:var(--muted)">秒</span>
+            <button class="btn primary" id="btn-def-key-rates">保存默认流控</button>
+          </div>
+        </div>
+      </div>
     </div>
   </section>
 
@@ -252,6 +319,7 @@ ADMIN_HTML = r"""<!doctype html>
     <div class="sub">无需 Cloudflare 域名也可直接访问管理控制台；下方可配置对外分发给朋友的 API 入口</div>
     <div class="card" id="admin-access-box">加载管理入口中...</div>
     <div class="card" id="friend-box">加载中...</div>
+    <div class="card" id="instabox-box">加载 InstaBox 自动重启保活配置中...</div>
   </section>
 
   <!-- 响应缓存 -->
@@ -359,6 +427,19 @@ ADMIN_HTML = r"""<!doctype html>
         <option value="renew_quota">自动刷新：原密钥顺延下一周期并清零已用配额</option>
       </select>
     </div>
+    <div class="field-row">
+      <label class="field-lbl">单密钥并发与时间窗限流（留空=跟随全局默认，-1=明确不限）</label>
+      <div class="row" style="gap:8px">
+        <div style="flex:1">
+          <input id="set-tok-max-conc" type="number" min="-1" placeholder="并发上限（空=全局默认）" style="width:100%" />
+        </div>
+        <div class="row" style="flex:1.4;gap:6px">
+          <input id="set-tok-rate-cnt" type="number" min="-1" placeholder="次数（空=全局）" style="width:50%" />
+          <span style="font-size:12px;color:var(--muted)">次/</span>
+          <input id="set-tok-rate-win" type="number" min="1" placeholder="秒(60)" style="width:50%" />
+        </div>
+      </div>
+    </div>
     <div class="row" style="gap:16px;margin-bottom:8px">
       <label style="display:flex;align-items:center;gap:6px;font-size:13px;cursor:pointer">
         <input type="checkbox" id="set-tok-search" />
@@ -375,6 +456,111 @@ ADMIN_HTML = r"""<!doctype html>
         <button type="button" class="btn" id="btn-set-cancel">取消</button>
         <button type="button" class="btn primary" id="btn-set-save">保存设置</button>
       </div>
+    </div>
+  </div>
+</div>
+<div id="theme-modal" class="modal-mask hidden" role="dialog" aria-modal="true">
+  <div class="modal-box" style="width:min(560px,100%)">
+    <div class="modal-hd">
+      <strong>外观、暗夜模式与自定义背景</strong>
+      <button type="button" class="btn" id="btn-theme-modal-close" style="padding:4px 10px;font-size:12px">关闭</button>
+    </div>
+    <div class="field-row row" style="justify-content:space-between;padding:10px 12px;border:1px solid var(--border);border-radius:10px;background:var(--surface-subtle)">
+      <div>
+        <div style="font-size:13px;font-weight:600">明暗外观</div>
+        <div style="font-size:12px;color:var(--muted)">左侧栏按钮随时一键切换，内嵌上游面板同步生效</div>
+      </div>
+      <div class="row" style="gap:6px">
+        <button type="button" class="btn" id="btn-th-light" style="padding:5px 12px;font-size:12px">☀️ 白天</button>
+        <button type="button" class="btn" id="btn-th-dark" style="padding:5px 12px;font-size:12px">🌙 暗夜</button>
+      </div>
+    </div>
+    <div class="field-row">
+      <label class="field-lbl">主题强调色</label>
+      <div class="row" id="th-brand-swatches" style="gap:7px">
+        <button type="button" class="swatch-btn" data-color="#2563eb"><span class="swatch-dot" style="background:#2563eb"></span>经典蓝</button>
+        <button type="button" class="swatch-btn" data-color="#10a37f"><span class="swatch-dot" style="background:#10a37f"></span>翡翠绿</button>
+        <button type="button" class="swatch-btn" data-color="#7c3aed"><span class="swatch-dot" style="background:#7c3aed"></span>极光紫</button>
+        <button type="button" class="swatch-btn" data-color="#ea580c"><span class="swatch-dot" style="background:#ea580c"></span>珊瑚橙</button>
+        <button type="button" class="swatch-btn" data-color="#e11d48"><span class="swatch-dot" style="background:#e11d48"></span>玫瑰红</button>
+        <button type="button" class="swatch-btn" data-color="#0891b2"><span class="swatch-dot" style="background:#0891b2"></span>青黛蓝</button>
+        <label class="swatch-btn" style="gap:6px"><span>自定义</span><input id="th-brand-color" type="color" style="width:24px;height:20px;border:0;cursor:pointer" /></label>
+      </div>
+    </div>
+    <div class="field-row">
+      <label class="field-lbl">页面背景类型</label>
+      <select id="th-bg-mode" style="width:100%">
+        <option value="default">默认纯净背景（随白天 / 暗夜自动）</option>
+        <option value="solid">自定义纯色背景</option>
+        <option value="gradient">自定义双色渐变</option>
+        <option value="image">自定义背景图片（网址或本地上传）</option>
+      </select>
+    </div>
+    <div id="th-bg-solid-row" class="field-row row hidden">
+      <label class="field-lbl" style="margin:0">背景主色</label>
+      <input id="th-bg-color" type="color" style="width:42px;height:28px;border:1px solid var(--border);cursor:pointer" />
+      <input id="th-bg-color-hex" type="text" style="width:108px" class="mono" />
+    </div>
+    <div id="th-bg-grad-row" class="field-row hidden" style="padding:10px 12px;border:1px solid var(--border);border-radius:10px;background:var(--surface-subtle)">
+      <div class="row">
+        <span style="font-size:12px">起始色</span>
+        <input id="th-bg-g1" type="color" style="width:36px;height:26px;border:1px solid var(--border);cursor:pointer" />
+        <span style="font-size:12px">终止色</span>
+        <input id="th-bg-g2" type="color" style="width:36px;height:26px;border:1px solid var(--border);cursor:pointer" />
+        <span style="font-size:12px">角度 <span id="th-bg-angle-val">135</span>°</span>
+        <input id="th-bg-angle" type="range" min="0" max="360" value="135" style="flex:1;min-width:90px" />
+      </div>
+    </div>
+    <div id="th-bg-img-row" class="field-row hidden" style="padding:10px 12px;border:1px solid var(--border);border-radius:10px;background:var(--surface-subtle)">
+      <div class="row" style="margin-bottom:8px">
+        <input id="th-bg-image" type="text" placeholder="粘贴图片 URL（https://...）或点右侧上传本地图片" style="flex:1;min-width:200px" />
+        <input id="th-bg-file" type="file" accept="image/*" class="hidden" />
+        <button type="button" class="btn" id="btn-th-upload" style="padding:6px 10px;font-size:12px">上传本地图</button>
+        <button type="button" class="btn danger" id="btn-th-clear-img" style="padding:6px 10px;font-size:12px">清空</button>
+      </div>
+      <div class="row">
+        <span style="font-size:12px;color:var(--muted)">背景遮罩浓度：<span id="th-overlay-val">28</span>%</span>
+        <input id="th-overlay" type="range" min="0" max="85" value="28" style="flex:1" />
+      </div>
+    </div>
+    <div id="th-glass-row" class="field-row hidden" style="padding:10px 12px;border:1px solid var(--border);border-radius:10px;background:var(--surface-subtle)">
+      <div class="row" style="margin-bottom:6px">
+        <span style="font-size:12px;color:var(--muted);width:128px">卡片不透明度：<span id="th-alpha-val">88</span>%</span>
+        <input id="th-card-alpha" type="range" min="40" max="100" value="88" style="flex:1" />
+      </div>
+      <div class="row">
+        <span style="font-size:12px;color:var(--muted);width:128px">毛玻璃模糊：<span id="th-blur-val">12</span>px</span>
+        <input id="th-card-blur" type="range" min="0" max="24" value="12" style="flex:1" />
+      </div>
+    </div>
+    <div class="field-row row" style="justify-content:space-between">
+      <div class="row">
+        <label style="display:flex;align-items:center;gap:6px;font-size:12px;cursor:pointer">
+          <input type="checkbox" id="th-text-enable" />
+          <span>自定义文字颜色</span>
+        </label>
+        <input id="th-text-color" type="color" style="width:32px;height:24px;border:1px solid var(--border);cursor:pointer" />
+      </div>
+      <button type="button" class="btn" id="btn-th-reset" style="padding:6px 12px;font-size:12px">恢复默认外观</button>
+    </div>
+    <div class="modal-ft">
+      <button type="button" class="btn primary" id="btn-theme-modal-done">完成</button>
+    </div>
+  </div>
+</div>
+<div id="tradeoff-modal" class="modal-mask hidden" role="dialog" aria-modal="true">
+  <div class="modal-box" style="width:min(560px,100%)">
+    <div class="modal-hd">
+      <strong id="tradeoff-title" style="color:var(--warn)">⚠️ 操作前请确认利害</strong>
+      <button type="button" class="btn" id="btn-tradeoff-close" style="padding:4px 10px;font-size:12px">关闭</button>
+    </div>
+    <div id="tradeoff-body" style="font-size:13px;line-height:1.65;margin-bottom:12px"></div>
+    <div style="padding:9px 12px;border-radius:10px;background:var(--info-bg);border:1px solid var(--info-border);font-size:12.5px">
+      不想每次重启都被迫换地址？<a href="/__gateway/guide/cf-worker" target="_blank" rel="noopener noreferrer" style="color:var(--info-text);font-weight:700;text-decoration:underline">📘 打开 0 元 Cloudflare Worker / 免费域名固定入口教程 ↗</a>
+    </div>
+    <div class="modal-ft">
+      <button type="button" class="btn" id="btn-tradeoff-cancel">取消</button>
+      <button type="button" class="btn warn-solid" id="btn-tradeoff-confirm">我已知晓利害，执意继续</button>
     </div>
   </div>
 </div>
@@ -772,7 +958,8 @@ function switchTab(tab, upPath) {
   if (mainEl) mainEl.classList.remove('upstream-mode');
   document.querySelectorAll('.nav-btn').forEach(b => b.classList.toggle('active', b.dataset.tab === tab));
   document.querySelectorAll('main > section').forEach(s => s.classList.toggle('hidden', s.id !== 'tab-' + tab));
-  if (tab === 'overview') loadOverview().catch(err => showErrorToast(err, 'gateway'));
+  if (tab === 'overview') initAppearanceControls();
+loadOverview().catch(err => showErrorToast(err, 'gateway'));
   if (tab === 'tokens') loadTokens();
   if (tab === 'logs') loadLogs();
   if (tab === 'friend') loadFriend();
@@ -954,11 +1141,18 @@ async function loadTokens() {
       ? `<div><span class="tag badge-info">${esc(formatRemainUntil(t.expires_at))}</span> <span class="tag badge-muted">${esc(expireActionShortBadge(t.expire_action))}</span></div>`
         + `<div style="font-size:11px;color:var(--muted);margin-top:3px">周期 ${esc(formatDurationSeconds(t.ttl_seconds))} · 至 ${esc(fmtTime(t.expires_at))}</div>`
       : `<span class="tag badge-muted">永久有效</span>`;
+    const eff = t.effective_limits || {};
+    const concTag = eff.max_concurrency > 0
+      ? `<span class="tag badge-info">并发 ${esc(t.inflight ?? 0)}/${esc(eff.max_concurrency)}</span>`
+      : `<span class="tag badge-muted">并发不限</span>`;
+    const winTag = eff.rate_limit_count > 0
+      ? ` <span class="tag badge-warn">${esc(eff.rate_limit_window || 60)}s内限${esc(eff.rate_limit_count)}次</span>`
+      : '';
     return `
     <tr>
       <td><b>${esc(t.name)}</b></td>
       <td class="mono">${esc(fullKey)}</td>
-      <td>${expHtml}</td>
+      <td>${expHtml}<div style="margin-top:4px">${concTag}${winTag}</div></td>
       <td><span class="tag ${t.status === 1 ? 'ok' : 'err'}">${t.status === 1 ? '启用' : '禁用'}</span></td>
       <td class="row">
         <button class="btn js-copy" data-id="${esc(t.id)}" data-key="${esc(fullKey)}">复制</button>
@@ -1024,7 +1218,10 @@ function buildCopyText() {
     const expStr = token.expires_at
       ? `${fmtTime(token.expires_at)}（周期 ${formatDurationSeconds(token.ttl_seconds)}，${expireActionLabel(token.expire_action)}）`
       : '永久有效';
-    lines.push(`权限与有效期: ${searchStr} · 有效期: ${expStr}`);
+    const eff = token.effective_limits || {};
+    const concPart = eff.max_concurrency > 0 ? ` · 最大并发: ${eff.max_concurrency}` : '';
+    const winPart = eff.rate_limit_count > 0 ? ` · 频率限制: ${eff.rate_limit_window || 60}秒内${eff.rate_limit_count}次` : '';
+    lines.push(`权限与有效期: ${searchStr} · 有效期: ${expStr}${concPart}${winPart}`);
   }
   if (includeQuota && quotaSummary) {
     const defVal = quotaSummary.default;
@@ -1120,6 +1317,9 @@ function openTokenSettingsModal(tokenId) {
   $('set-tok-expire-action').value = t.expire_action || 'delete';
   $('set-tok-search').checked = t.allow_web_search !== false;
   $('set-tok-enabled').checked = t.status === 1;
+  if ($('set-tok-max-conc')) $('set-tok-max-conc').value = t.max_concurrency != null ? String(t.max_concurrency) : '';
+  if ($('set-tok-rate-cnt')) $('set-tok-rate-cnt').value = t.rate_limit_count != null ? String(t.rate_limit_count) : '';
+  if ($('set-tok-rate-win')) $('set-tok-rate-win').value = t.rate_limit_window != null ? String(t.rate_limit_window) : '';
   const sel = $('set-tok-ttl');
   if (!t.expires_at && !t.ttl_seconds) {
     sel.value = '';
@@ -1155,12 +1355,19 @@ $('tok-settings-modal').addEventListener('click', (ev) => {
 $('btn-set-save').addEventListener('click', run(async () => {
   if (!_settingsModalTokenId) return;
   const ttlInfo = readTtlInput('set-tok-ttl', 'set-tok-ttl-num', 'set-tok-ttl-unit');
+  const parseOptLimit = (elId) => {
+    const raw = $(elId) ? $(elId).value.trim() : '';
+    return raw === '' ? null : Number(raw);
+  };
   const payload = {
     name: $('set-tok-name').value.trim() || 'friend',
     expire_action: $('set-tok-expire-action').value || 'delete',
     allow_web_search: $('set-tok-search').checked,
     status: $('set-tok-enabled').checked ? 1 : 2,
     reset_timer: $('set-tok-reset-timer').checked,
+    max_concurrency: parseOptLimit('set-tok-max-conc'),
+    rate_limit_count: parseOptLimit('set-tok-rate-cnt'),
+    rate_limit_window: parseOptLimit('set-tok-rate-win'),
   };
   if (!ttlInfo.keep) {
     payload.ttl_seconds = ttlInfo.ttlSeconds;
@@ -1189,8 +1396,16 @@ $('btn-set-rotate-now').addEventListener('click', run(async () => {
 }));
 
 async function loadModelDefaults() {
-  const d = await api('/__gateway/quota/model-defaults');
+  const [d, kr] = await Promise.all([
+    api('/__gateway/quota/model-defaults'),
+    api('/__gateway/token-rate-defaults').catch(() => null),
+  ]);
   $('qd-fb').value = d.fallback_default ?? 0;
+  if (kr && $('def-key-max-conc')) {
+    $('def-key-max-conc').value = kr.max_concurrency ?? 0;
+    $('def-key-rate-cnt').value = kr.rate_limit_count ?? 0;
+    $('def-key-rate-win').value = kr.rate_limit_window ?? 60;
+  }
   const rows = d.rows || [];
   const fbLabel = d.fallback_default === -1 ? '不限' : esc(d.fallback_default ?? 0);
   $('qd-models-box').innerHTML = `<table><thead><tr><th>模型</th><th>新密钥默认上限（留空用兜底）</th><th>当前生效</th><th>操作</th></tr></thead><tbody>` +
@@ -1233,6 +1448,24 @@ $('btn-qd-fb').addEventListener('click', run(async () => {
   await loadModelDefaults();
   await loadQuotaDetail();
 }));
+
+if ($('btn-def-key-rates')) {
+  $('btn-def-key-rates').addEventListener('click', run(async () => {
+    const conc = Number($('def-key-max-conc').value.trim() || '0');
+    const cnt = Number($('def-key-rate-cnt').value.trim() || '0');
+    const win = Number($('def-key-rate-win').value.trim() || '60');
+    if (!Number.isInteger(conc) || conc < 0 || !Number.isInteger(cnt) || cnt < 0 || !Number.isInteger(win) || win < 1) {
+      throw new Error('默认并发与次数必须是非负整数，时间窗至少 1 秒');
+    }
+    await api('/__gateway/token-rate-defaults', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({ max_concurrency: conc, rate_limit_count: cnt, rate_limit_window: win }),
+    });
+    await Promise.all([loadTokens(), loadModelDefaults()]);
+    toast('已保存全局默认并发与频率限制', 'ok');
+  }));
+}
 
 async function selectQuotaKey(fullKey) {
   _selectedQuotaKey = fullKey;
@@ -1329,6 +1562,10 @@ async function createToken() {
   const name = $('tok-name').value.trim() || 'friend';
   const ttlInfo = readTtlInput('tok-ttl', 'tok-ttl-num', 'tok-ttl-unit');
   const expireAction = $('tok-expire-action') ? $('tok-expire-action').value : 'delete';
+  const parseCreateNum = (elId) => {
+    const raw = $(elId) ? $(elId).value.trim() : '';
+    return raw === '' ? null : Number(raw);
+  };
   await api('/api/token/', {
     method: 'POST',
     headers: {'Content-Type': 'application/json'},
@@ -1339,9 +1576,15 @@ async function createToken() {
       expired_time: -1,
       ttl_seconds: ttlInfo.ttlSeconds,
       expire_action: expireAction,
+      max_concurrency: parseCreateNum('tok-max-conc'),
+      rate_limit_count: parseCreateNum('tok-rate-cnt'),
+      rate_limit_window: parseCreateNum('tok-rate-win'),
     })
   });
   $('tok-name').value = '';
+  if ($('tok-max-conc')) $('tok-max-conc').value = '';
+  if ($('tok-rate-cnt')) $('tok-rate-cnt').value = '';
+  if ($('tok-rate-win')) $('tok-rate-win').value = '';
   await loadTokens();
   toast('已新建密钥：' + name, 'ok');
 }
@@ -1395,11 +1638,269 @@ async function loadLogs() {
   }).join('') || '<tr><td colspan="8">暂无记录</td></tr>';
 }
 
+function revealMaskedHint(el) {
+  if (!el) return;
+  const next = !el.classList.contains('revealed');
+  el.classList.toggle('revealed', next);
+  el.title = next ? '点击隐藏' : '点击显示';
+  window.__maskedHintRevealed = next;
+}
+
+const APPEARANCE_KEY = 'egg_admin_appearance_v1';
+const THEME_DEFAULTS = {
+  mode: 'light',
+  brandColor: '#2563eb',
+  bgMode: 'default',
+  bgColor: '#f5f7fa',
+  bgGradientEnd: '#dbeafe',
+  bgGradientAngle: 135,
+  bgImage: '',
+  bgOverlay: 0.28,
+  cardOpacity: 0.88,
+  cardBlur: 12,
+  textColor: '',
+};
+let _appearance = (() => {
+  try {
+    const raw = localStorage.getItem(APPEARANCE_KEY);
+    if (raw) return {...THEME_DEFAULTS, ...JSON.parse(raw)};
+  } catch {}
+  const prefersDark = window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches;
+  return {...THEME_DEFAULTS, mode: prefersDark ? 'dark' : 'light'};
+})();
+
+function _hexRgb(hex) {
+  const c = String(hex || '').replace('#', '');
+  const f = c.length === 3 ? c.split('').map(x => x + x).join('') : c;
+  if (!/^[0-9a-fA-F]{6}$/.test(f)) return [37, 99, 235];
+  return [parseInt(f.slice(0, 2), 16), parseInt(f.slice(2, 4), 16), parseInt(f.slice(4, 6), 16)];
+}
+
+function syncUpstreamTheme() {
+  const frame = $('upstream-frame');
+  if (!frame || !frame.contentWindow) return;
+  try {
+    frame.contentWindow.postMessage({type: 'egg-relay-theme', theme: {..._appearance}}, location.origin);
+  } catch {}
+}
+
+function applyAppearance(skipSave) {
+  const root = document.documentElement;
+  const isDark = _appearance.mode === 'dark';
+  root.setAttribute('data-theme', _appearance.mode);
+
+  const brand = /^#[0-9a-fA-F]{3,6}$/.test(_appearance.brandColor || '') ? _appearance.brandColor : '#2563eb';
+  const [br, bg, bb] = _hexRgb(brand);
+  root.style.setProperty('--brand', brand);
+  root.style.setProperty('--brand-bg', isDark ? `rgba(${br}, ${bg}, ${bb}, 0.2)` : `rgba(${br}, ${bg}, ${bb}, 0.1)`);
+
+  let bgLayer = 'none';
+  let hasCustom = false;
+  if (_appearance.bgMode === 'solid') {
+    bgLayer = _appearance.bgColor || (isDark ? '#0b1120' : '#f5f7fa');
+    hasCustom = true;
+  } else if (_appearance.bgMode === 'gradient') {
+    const c1 = _appearance.bgColor || (isDark ? '#0b1120' : '#f5f7fa');
+    const c2 = _appearance.bgGradientEnd || (isDark ? '#1e1b4b' : '#dbeafe');
+    const ang = Number(_appearance.bgGradientAngle || 135);
+    bgLayer = `linear-gradient(${ang}deg, ${c1} 0%, ${c2} 100%)`;
+    hasCustom = true;
+  } else if (_appearance.bgMode === 'image' && (_appearance.bgImage || '').trim()) {
+    const safeUrl = _appearance.bgImage.trim().replace(/"/g, '%22').replace(/\)/g, '%29');
+    bgLayer = `url("${safeUrl}")`;
+    hasCustom = true;
+  }
+  root.classList.toggle('has-custom-bg', hasCustom);
+  root.style.setProperty('--bg-layer', bgLayer);
+  root.style.setProperty('--bg-size', _appearance.bgMode === 'image' && hasCustom ? 'cover' : 'auto');
+  const ov = (_appearance.bgMode === 'image' && hasCustom) ? Math.max(0, Math.min(0.85, Number(_appearance.bgOverlay || 0))) : 0;
+  root.style.setProperty('--bg-overlay', `rgba(${isDark ? '7,11,20' : '255,255,255'}, ${ov})`);
+  root.style.setProperty('--card-alpha', hasCustom ? String(Math.max(0.4, Math.min(1, Number(_appearance.cardOpacity || 0.88)))) : '1');
+  root.style.setProperty('--card-blur', hasCustom ? `${Math.max(0, Math.min(24, Number(_appearance.cardBlur || 0)))}px` : '0px');
+
+  if (_appearance.textColor && /^#[0-9a-fA-F]{3,6}$/.test(_appearance.textColor)) {
+    root.style.setProperty('--text', _appearance.textColor);
+  } else {
+    root.style.removeProperty('--text');
+  }
+
+  const toggleBtn = $('btn-theme-toggle');
+  if (toggleBtn) toggleBtn.textContent = isDark ? '☀️ 白天' : '🌙 暗夜';
+  const btnL = $('btn-th-light');
+  const btnD = $('btn-th-dark');
+  if (btnL) btnL.classList.toggle('primary', !isDark);
+  if (btnD) btnD.classList.toggle('primary', isDark);
+
+  if (!skipSave) {
+    try { localStorage.setItem(APPEARANCE_KEY, JSON.stringify(_appearance)); } catch {}
+  }
+  syncUpstreamTheme();
+}
+
+function renderThemeModalControls() {
+  const mode = _appearance.bgMode || 'default';
+  if ($('th-brand-color')) $('th-brand-color').value = _appearance.brandColor || '#2563eb';
+  document.querySelectorAll('#th-brand-swatches .swatch-btn[data-color]').forEach(b => {
+    b.classList.toggle('active', (b.dataset.color || '').toLowerCase() === (_appearance.brandColor || '').toLowerCase());
+  });
+  if ($('th-bg-mode')) $('th-bg-mode').value = mode;
+  if ($('th-bg-solid-row')) $('th-bg-solid-row').classList.toggle('hidden', mode !== 'solid');
+  if ($('th-bg-grad-row')) $('th-bg-grad-row').classList.toggle('hidden', mode !== 'gradient');
+  if ($('th-bg-img-row')) $('th-bg-img-row').classList.toggle('hidden', mode !== 'image');
+  if ($('th-glass-row')) $('th-glass-row').classList.toggle('hidden', mode === 'default');
+  if ($('th-bg-color')) $('th-bg-color').value = _appearance.bgColor || '#f5f7fa';
+  if ($('th-bg-color-hex')) $('th-bg-color-hex').value = _appearance.bgColor || '#f5f7fa';
+  if ($('th-bg-g1')) $('th-bg-g1').value = _appearance.bgColor || '#f5f7fa';
+  if ($('th-bg-g2')) $('th-bg-g2').value = _appearance.bgGradientEnd || '#dbeafe';
+  if ($('th-bg-angle')) $('th-bg-angle').value = String(_appearance.bgGradientAngle ?? 135);
+  if ($('th-bg-angle-val')) $('th-bg-angle-val').textContent = String(_appearance.bgGradientAngle ?? 135);
+  if ($('th-bg-image')) $('th-bg-image').value = _appearance.bgImage || '';
+  const ovPct = Math.round((Number(_appearance.bgOverlay ?? 0.28)) * 100);
+  if ($('th-overlay')) $('th-overlay').value = String(ovPct);
+  if ($('th-overlay-val')) $('th-overlay-val').textContent = String(ovPct);
+  const alPct = Math.round((Number(_appearance.cardOpacity ?? 0.88)) * 100);
+  if ($('th-card-alpha')) $('th-card-alpha').value = String(alPct);
+  if ($('th-alpha-val')) $('th-alpha-val').textContent = String(alPct);
+  const bl = Number(_appearance.cardBlur ?? 12);
+  if ($('th-card-blur')) $('th-card-blur').value = String(bl);
+  if ($('th-blur-val')) $('th-blur-val').textContent = String(bl);
+  const hasTxt = Boolean(_appearance.textColor);
+  if ($('th-text-enable')) $('th-text-enable').checked = hasTxt;
+  if ($('th-text-color')) $('th-text-color').value = _appearance.textColor || (_appearance.mode === 'dark' ? '#f1f5f9' : '#111827');
+}
+
+function initAppearanceControls() {
+  applyAppearance(true);
+  renderThemeModalControls();
+  const frame = $('upstream-frame');
+  if (frame) frame.addEventListener('load', () => syncUpstreamTheme());
+  window.addEventListener('message', (ev) => {
+    if (ev.origin !== location.origin) return;
+    const d = ev.data;
+    if (d && typeof d === 'object' && d.type === 'egg-relay-theme' && d.theme) {
+      _appearance = {..._appearance, ...d.theme};
+      applyAppearance();
+      renderThemeModalControls();
+    }
+  });
+  $('btn-theme-toggle')?.addEventListener('click', () => {
+    _appearance.mode = _appearance.mode === 'dark' ? 'light' : 'dark';
+    applyAppearance();
+    renderThemeModalControls();
+  });
+  $('btn-theme-custom')?.addEventListener('click', () => {
+    renderThemeModalControls();
+    $('theme-modal')?.classList.remove('hidden');
+  });
+  $('btn-theme-modal-close')?.addEventListener('click', () => $('theme-modal')?.classList.add('hidden'));
+  $('btn-theme-modal-done')?.addEventListener('click', () => $('theme-modal')?.classList.add('hidden'));
+  $('theme-modal')?.addEventListener('click', (e) => {
+    if (e.target && e.target.id === 'theme-modal') $('theme-modal').classList.add('hidden');
+  });
+  $('btn-th-light')?.addEventListener('click', () => { _appearance.mode = 'light'; applyAppearance(); renderThemeModalControls(); });
+  $('btn-th-dark')?.addEventListener('click', () => { _appearance.mode = 'dark'; applyAppearance(); renderThemeModalControls(); });
+  document.querySelectorAll('#th-brand-swatches .swatch-btn[data-color]').forEach(btn => {
+    btn.addEventListener('click', () => { _appearance.brandColor = btn.dataset.color; applyAppearance(); renderThemeModalControls(); });
+  });
+  $('th-brand-color')?.addEventListener('input', (e) => { _appearance.brandColor = e.target.value; applyAppearance(); renderThemeModalControls(); });
+  $('th-bg-mode')?.addEventListener('change', (e) => { _appearance.bgMode = e.target.value; applyAppearance(); renderThemeModalControls(); });
+  $('th-bg-color')?.addEventListener('input', (e) => { _appearance.bgColor = e.target.value; applyAppearance(); renderThemeModalControls(); });
+  $('th-bg-color-hex')?.addEventListener('change', (e) => { _appearance.bgColor = e.target.value.trim(); applyAppearance(); renderThemeModalControls(); });
+  $('th-bg-g1')?.addEventListener('input', (e) => { _appearance.bgColor = e.target.value; applyAppearance(); });
+  $('th-bg-g2')?.addEventListener('input', (e) => { _appearance.bgGradientEnd = e.target.value; applyAppearance(); });
+  $('th-bg-angle')?.addEventListener('input', (e) => { _appearance.bgGradientAngle = Number(e.target.value); if ($('th-bg-angle-val')) $('th-bg-angle-val').textContent = e.target.value; applyAppearance(); });
+  $('th-bg-image')?.addEventListener('change', (e) => { _appearance.bgImage = e.target.value.trim(); applyAppearance(); });
+  $('btn-th-upload')?.addEventListener('click', () => $('th-bg-file')?.click());
+  $('btn-th-clear-img')?.addEventListener('click', () => { _appearance.bgImage = ''; applyAppearance(); renderThemeModalControls(); });
+  $('th-bg-file')?.addEventListener('change', (e) => {
+    const file = e.target.files && e.target.files[0];
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = () => {
+      const img = new Image();
+      img.onload = () => {
+        const maxSide = 1600;
+        let w = img.naturalWidth || 1280, h = img.naturalHeight || 720;
+        if (w > maxSide || h > maxSide) { const s = maxSide / Math.max(w, h); w = Math.round(w * s); h = Math.round(h * s); }
+        const cvs = document.createElement('canvas'); cvs.width = w; cvs.height = h;
+        const ctx = cvs.getContext('2d'); if (ctx) ctx.drawImage(img, 0, 0, w, h);
+        try { _appearance.bgImage = cvs.toDataURL('image/jpeg', 0.84); } catch { _appearance.bgImage = String(reader.result || ''); }
+        _appearance.bgMode = 'image';
+        applyAppearance();
+        renderThemeModalControls();
+        toast('背景图已保存', 'ok');
+      };
+      img.src = String(reader.result || '');
+    };
+    reader.readAsDataURL(file);
+    e.target.value = '';
+  });
+  $('th-overlay')?.addEventListener('input', (e) => { _appearance.bgOverlay = Number(e.target.value) / 100; if ($('th-overlay-val')) $('th-overlay-val').textContent = e.target.value; applyAppearance(); });
+  $('th-card-alpha')?.addEventListener('input', (e) => { _appearance.cardOpacity = Number(e.target.value) / 100; if ($('th-alpha-val')) $('th-alpha-val').textContent = e.target.value; applyAppearance(); });
+  $('th-card-blur')?.addEventListener('input', (e) => { _appearance.cardBlur = Number(e.target.value); if ($('th-blur-val')) $('th-blur-val').textContent = e.target.value; applyAppearance(); });
+  $('th-text-enable')?.addEventListener('change', (e) => {
+    _appearance.textColor = e.target.checked ? ($('th-text-color')?.value || '#f1f5f9') : '';
+    applyAppearance();
+    renderThemeModalControls();
+  });
+  $('th-text-color')?.addEventListener('input', (e) => {
+    if ($('th-text-enable')) $('th-text-enable').checked = true;
+    _appearance.textColor = e.target.value;
+    applyAppearance();
+  });
+  $('btn-th-reset')?.addEventListener('click', () => {
+    _appearance = {...THEME_DEFAULTS, mode: _appearance.mode};
+    applyAppearance();
+    renderThemeModalControls();
+    toast('已恢复默认外观', 'ok');
+  });
+}
+
+let _instaboxEnabled = false;
+let _hasFixedDomain = false;
+let _tradeoffResolver = null;
+
+function askTradeoffConfirm({title, bodyHtml, confirmText, cancelText}) {
+  return new Promise((resolve) => {
+    const mask = $('tradeoff-modal');
+    if (!mask) { resolve(true); return; }
+    if (_tradeoffResolver) {
+      const prev = _tradeoffResolver;
+      _tradeoffResolver = null;
+      prev(false);
+    }
+    _tradeoffResolver = resolve;
+    if ($('tradeoff-title')) $('tradeoff-title').textContent = title || '⚠️ 操作前请确认利害';
+    if ($('tradeoff-body')) $('tradeoff-body').innerHTML = bodyHtml || '';
+    if ($('btn-tradeoff-confirm')) $('btn-tradeoff-confirm').textContent = confirmText || '我已知晓利害，执意继续';
+    if ($('btn-tradeoff-cancel')) $('btn-tradeoff-cancel').textContent = cancelText || '取消';
+    mask.classList.remove('hidden');
+  });
+}
+
+function _resolveTradeoff(ok) {
+  const mask = $('tradeoff-modal');
+  if (mask) mask.classList.add('hidden');
+  if (_tradeoffResolver) {
+    const r = _tradeoffResolver;
+    _tradeoffResolver = null;
+    r(Boolean(ok));
+  }
+}
+
+$('btn-tradeoff-confirm')?.addEventListener('click', () => _resolveTradeoff(true));
+$('btn-tradeoff-cancel')?.addEventListener('click', () => _resolveTradeoff(false));
+$('btn-tradeoff-close')?.addEventListener('click', () => _resolveTradeoff(false));
+$('tradeoff-modal')?.addEventListener('click', (e) => {
+  if (e.target && e.target.id === 'tradeoff-modal') _resolveTradeoff(false);
+});
+
 async function loadFriend() {
-  const [s, acc, q] = await Promise.all([
+  const [s, acc, q, ib] = await Promise.all([
     api('/__gateway/slug'),
     api('/__gateway/access-info').catch(() => null),
     api('/__gateway/quick-url').catch(() => ({})),
+    api('/__gateway/instabox-scheduler').catch(() => null),
   ]);
 
   const abox = $('admin-access-box');
@@ -1409,7 +1910,7 @@ async function loadFriend() {
       ? '当前仅绑定 127.0.0.1（仅本机可访问；如需局域网/Tailscale/VPS IP 访问，请将 .env 中的 GATEWAY_HOST 或 GATEWAY_BIND_HOST 改为 0.0.0.0）'
       : `当前监听 ${acc.bind_host}:${acc.port}，本机 / 局域网 / Tailscale / VPS IP / 沙盒预览域名均可直接进入（无需 Cloudflare 域名）`;
     const portalHtml = acc.quick_portal_url
-      ? `<div class="row" style="justify-content:space-between;padding:6px 10px;background:#eff6ff;border:1px solid #bfdbfe;border-radius:8px">
+      ? `<div class="row" style="justify-content:space-between;padding:6px 10px;background:var(--info-bg);border:1px solid var(--info-border);border-radius:8px">
            <div><span class="tag ok" style="margin-right:6px">私密公网后台</span><span class="mono">${esc(acc.quick_portal_url)}</span></div>
            <button class="btn js-copy-portal" style="padding:4px 10px;font-size:12px">复制</button>
          </div>`
@@ -1422,10 +1923,11 @@ async function loadFriend() {
     abox.innerHTML = `
       <div style="margin-bottom:10px"><strong>管理员控制台直连入口（不用 CF 域名也能进）</strong></div>
       <div style="font-size:12px;color:var(--muted);margin-bottom:10px">${esc(bindHint)}</div>
+      <div class="masked-hint${window.__maskedHintRevealed ? ' revealed' : ''}" id="masked-hint" role="button" tabindex="0" title="${window.__maskedHintRevealed ? '点击隐藏' : '点击显示'}" onclick="revealMaskedHint(this)" onkeydown="if(event.key==='Enter'||event.key===' '){event.preventDefault();revealMaskedHint(this);}">CN一串温馨提醒：请不要将下面这几条当成url发给孩子</div>
       <div style="display:flex;flex-direction:column;gap:6px;margin-bottom:10px">
         ${portalHtml}
         ${urls.map((u, idx) => `
-          <div class="row" style="justify-content:space-between;padding:6px 10px;background:#f8fafc;border:1px solid var(--border);border-radius:8px">
+          <div class="row" style="justify-content:space-between;padding:6px 10px;background:var(--surface-subtle);border:1px solid var(--border);border-radius:8px">
             <span class="mono">${esc(u)}</span>
             <button class="btn js-copy-admin" data-idx="${idx}" style="padding:4px 10px;font-size:12px">复制</button>
           </div>`).join('')}
@@ -1464,19 +1966,24 @@ async function loadFriend() {
     : (s.slug
         ? `${s.slug}${s.domain_suffix || ''}（需配置真实域名后缀 GATEWAY_DOMAIN_SUFFIX）`
         : '未限制（如需启用随机前缀，点击下方按钮或设置 GATEWAY_DOMAIN_SUFFIX）');
+  _hasFixedDomain = Boolean(s && s.url);
   const quickText = q.api_url || q.url || '未运行';
   const curProto = q.configured_protocol || 'auto';
   const regBadge = q.registered
     ? `<span class="tag ok" id="quick-reg-badge" style="margin-left:8px">已注册连接 (${esc(q.protocol || curProto)}${q.connections ? ' ×' + esc(q.connections) : ''})</span>`
     : ((q.running || q.url)
         ? '<span class="tag warn" id="quick-reg-badge" style="margin-left:8px">未注册</span>'
-        : '<span class="tag" id="quick-reg-badge" style="margin-left:8px;background:#f3f4f6;color:var(--muted)">未运行</span>');
+        : '<span class="tag badge-muted" id="quick-reg-badge" style="margin-left:8px">未运行</span>');
   const errHint = q.last_error
     ? `<div id="quick-last-err" class="err-box err-copyable"><div><b>最近隧道错误：</b>${esc(q.last_error)}</div><span class="err-copy-hint">点击此报错直接复制日志路径</span></div>`
+    : '';
+  const workerLine = q.worker_url
+    ? `<p><b>CF Worker 固定入口：</b><span class="mono">${esc(q.worker_url)}</span>${q.worker_kv_msg ? ` <span class="tag ok" style="margin-left:6px">${esc(q.worker_kv_msg)}</span>` : ''}</p>`
     : '';
   $('friend-box').innerHTML = `
     <div style="margin-bottom:10px"><strong>朋友 API 分发入口</strong></div>
     <p><b>固定域名当前入口：</b><span class="mono">${esc(fixedText)}</span></p>
+    ${workerLine}
     <p><b>临时隧道当前地址：</b><span class="mono" id="quick-url-val">${esc(quickText)}</span>${regBadge}</p>
     ${errHint}
     <div class="row" style="margin-top:12px">
@@ -1518,9 +2025,118 @@ async function loadFriend() {
     }
     copyTextValue(val, '已复制临时地址: ' + val);
   });
+  renderInstaboxCard(ib);
+}
+
+function renderInstaboxCard(ib) {
+  const box = $('instabox-box');
+  if (!box) return;
+  if (!ib) {
+    box.innerHTML = '<div style="font-size:13px;color:var(--muted)">暂无法读取 InstaBox 自动重启保活状态</div>';
+    return;
+  }
+  const en = Boolean(ib.enabled);
+  _instaboxEnabled = en;
+  const mode = ib.mode === 'interval' ? 'interval' : 'times';
+  const badge = en
+    ? (ib.running ? '<span class="tag ok" style="margin-left:8px">已开启 · 运行中</span>' : '<span class="tag warn" style="margin-left:8px">已开启 · 未激活守护</span>')
+    : '<span class="tag badge-muted" style="margin-left:8px">默认关闭</span>';
+  box.innerHTML = `
+    <div class="row" style="justify-content:space-between;margin-bottom:8px">
+      <div><strong>InstaBox 自动重启保活（默认关闭）</strong>${badge}</div>
+      <label style="display:flex;align-items:center;gap:6px;font-size:13px;font-weight:600;cursor:pointer">
+        <input type="checkbox" id="ib-enabled" ${en ? 'checked' : ''} />
+        <span>启用自动重启保活</span>
+      </label>
+    </div>
+    <div style="font-size:12px;color:var(--muted);margin-bottom:10px;line-height:1.55">
+      开启后默认 <b>每 6 小时</b>、每日固定时间重启四次（<span class="mono">00:00,06:00,12:00,18:00</span>）；非刚需建议保持默认关闭。<br>
+      <a href="/__gateway/guide/cf-worker" target="_blank" rel="noopener noreferrer" style="color:var(--brand);font-weight:600;text-decoration:none">📘 0 元固定入口教程（Cloudflare Worker + KV / 免费域名绑 CF，重启换临时隧道也不改客户端 URL）↗</a>
+      <span style="margin-left:6px">（文档：<span class="mono">docs/CF_WORKER_FIXED_URL_GUIDE.md</span>）</span>
+    </div>
+    <div class="row" style="margin-bottom:8px">
+      <select id="ib-mode" style="min-width:190px">
+        <option value="times" ${mode === 'times' ? 'selected' : ''}>每日固定时刻四次 (00:00,06:00,12:00,18:00)</option>
+        <option value="interval" ${mode === 'interval' ? 'selected' : ''}>固定间隔周期重启 (默认 6h)</option>
+      </select>
+      <input id="ib-times" class="${mode === 'times' ? '' : 'hidden'}" value="${esc(ib.restart_times || '00:00,06:00,12:00,18:00')}" placeholder="00:00,06:00,12:00,18:00" style="width:210px" />
+      <input id="ib-interval" class="${mode === 'interval' ? '' : 'hidden'}" value="${esc(ib.restart_interval || '6h')}" placeholder="例如 6h" style="width:120px" />
+      <span style="font-size:11.5px;color:var(--muted)">注：免费版单次最多存活 8 小时（480 分钟），可按需自由修改时间</span>
+    </div>
+    <div class="row" style="margin-bottom:8px">
+      <input id="ib-mid" value="${esc(ib.machine_id || '')}" placeholder="实例 ID (m_...)" style="width:190px" />
+      <input id="ib-key" type="password" placeholder="${ib.has_api_key ? 'API Key (' + esc(ib.api_key_masked || '已配置') + '，留空保留)' : 'API Key (ibk_...，可选)'}" style="width:210px" />
+      <button class="btn primary" id="btn-ib-save">保存保活设置</button>
+      <button class="btn" id="btn-ib-once" title="立即执行一次唤醒/重启探测">手动触发一次</button>
+    </div>
+    <div id="ib-status-msg" style="font-size:12px;color:var(--muted)">${esc(ib.status_note || '')}</div>`;
+
+  $('ib-mode')?.addEventListener('change', () => {
+    const m = $('ib-mode').value;
+    $('ib-times')?.classList.toggle('hidden', m !== 'times');
+    $('ib-interval')?.classList.toggle('hidden', m !== 'interval');
+  });
+  const saveHandler = async () => {
+    const nextEnabled = Boolean($('ib-enabled')?.checked);
+    if (nextEnabled && !en) {
+      const ok = await askTradeoffConfirm({
+        title: '⚠️ 开启 InstaBox 自动重启保活 — 利害提示',
+        bodyHtml:
+          `<p style="margin:0 0 8px">开启定时自动重启后，若仍未绑定固定域名 / Cloudflare Worker 固定入口，存在以下明确影响：</p>` +
+          `<ul style="margin:0 0 8px 18px;padding:0">` +
+          `<li><b>临时隧道每次重启必换 URL</b>：每次定时重启后都会重开一个新的 <code>*.trycloudflare.com</code>，<b>旧地址和 <code>/portal-</code> 会立刻 404 作废</b>，所有朋友客户端都会掉线并需手动更换地址；</li>` +
+          `<li><b>8 小时上限与渐进冷却风险</b>：InstaBox 免费版单次连续运行上限 8 小时（480 分钟），触发 <code>max-run</code> 后将进入 <b>5~135 分钟冷却</b>（<code>409</code> 不可唤醒）；而保持默认关闭时仅在无流量 30 分钟自然休眠，<b>没有任何冷却惩罚</b>。</li>` +
+          `</ul>` +
+          `<p style="margin:0">建议先按下方教程配置 <b>0 元 Worker + KV</b> 或 <b>免费域名绑 Cloudflare</b>，如确需开启也可执意继续。</p>`,
+        confirmText: '我已知晓利害，执意开启自动重启保活',
+        cancelText: '取消（保持默认关闭）',
+      });
+      if (!ok) {
+        if ($('ib-enabled')) $('ib-enabled').checked = false;
+        return;
+      }
+    }
+    const payload = {
+      enabled: nextEnabled,
+      mode: $('ib-mode')?.value || 'times',
+      restart_times: $('ib-times')?.value?.trim() || '00:00,06:00,12:00,18:00',
+      restart_interval: $('ib-interval')?.value?.trim() || '6h',
+      machine_id: $('ib-mid')?.value?.trim() || '',
+    };
+    const keyVal = $('ib-key')?.value?.trim() || '';
+    if (keyVal) payload.api_key = keyVal;
+    const saved = await api('/__gateway/instabox-scheduler', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify(payload),
+    });
+    renderInstaboxCard(saved);
+    toast(saved.enabled ? '已开启并保存 InstaBox 自动重启保活（每 6 小时四次默认）' : '已关闭并保存 InstaBox 自动重启保活', 'ok');
+  };
+  $('btn-ib-save')?.addEventListener('click', run(saveHandler, 'gateway'));
+  $('ib-enabled')?.addEventListener('change', run(saveHandler, 'gateway'));
+  $('btn-ib-once')?.addEventListener('click', run(async () => {
+    const r = await api('/__gateway/instabox-scheduler/run-once', {method: 'POST'});
+    toast('已触发 InstaBox 唤醒/重启，当前状态: ' + (r.state || 'ok'), 'ok');
+  }, 'gateway'));
 }
 
 async function rotateQuickUrl() {
+  if (_instaboxEnabled) {
+    const ok = await askTradeoffConfirm({
+      title: '⚠️ 已开启 InstaBox 自动重启保活 — 建立临时隧道利害提示',
+      bodyHtml:
+        `<p style="margin:0 0 8px">检测到你当前<b>已开启 InstaBox 自动重启保活</b>：</p>` +
+        `<ul style="margin:0 0 8px 18px;padding:0">` +
+        `<li>每次到达定时重启时间（如 <code>00:00 / 06:00 / 12:00 / 18:00</code>）后，<b>这个 <code>*.trycloudflare.com</code> 临时地址就会立刻作废更换</b>，若未配置 Worker KV / 免费域名，朋友客户端每次重启后都会断连报错；</li>` +
+        `<li>多次重启频繁创建临时隧道，容易触发 Cloudflare 临时隧道 <code>429 / 1015</code> 限流导致无法出地址；</li>` +
+        `<li>若已按下方教程配置好 <code>CF_KV_*</code> 自动同步，则新地址生成后会自动写入 KV（或直接用免费域名绑 Named Tunnel 彻底弃用临时隧道）。</li>` +
+        `</ul>`,
+      confirmText: '我已知晓利害，执意建立临时隧道',
+      cancelText: '暂不建立，先去配置固定入口',
+    });
+    if (!ok) return;
+  }
   const btn = $('btn-quick-rotate');
   const msg = $('friend-msg');
   const old = btn.textContent;
@@ -1548,7 +2164,7 @@ async function rotateQuickUrl() {
     await loadFriend();
     if (d.api_url) {
       $('friend-msg').style.color = 'var(--ok)';
-      $('friend-msg').textContent = '新临时地址已就绪: ' + d.api_url + (d.protocol ? ` (${d.protocol})` : '') + (d.portal_url ? ' （私密入口已同步更新）' : '');
+      $('friend-msg').textContent = '新临时地址已就绪: ' + d.api_url + (d.protocol ? ` (${d.protocol})` : '') + (d.kv_synced ? ' （已自动同步 CF Worker KV）' : '') + (d.portal_url ? ' （私密入口已同步更新）' : '');
     }
   } catch (err) {
     const errText = (err && err.message) ? err.message : String(err || '申请临时隧道失败');
@@ -1632,6 +2248,7 @@ async function clearAllCache() {
   loadCache();
 }
 
+initAppearanceControls();
 loadOverview().catch(err => showErrorToast(err, 'gateway'));
 </script>
 </body>

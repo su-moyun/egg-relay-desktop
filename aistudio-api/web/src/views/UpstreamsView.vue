@@ -31,6 +31,7 @@ interface UpstreamItem {
   has_api_key: boolean
   prefix: string
   max_concurrency: number
+  expose_native_wrappers: boolean
   models: string[]
   stats: UpstreamStats
 }
@@ -42,6 +43,7 @@ interface EditDraft {
   api_key: string
   prefix: string
   max_concurrency: number
+  expose_native_wrappers: boolean
 }
 
 const loading = ref(true)
@@ -61,6 +63,7 @@ const createForm = reactive<EditDraft>({
   api_key: '',
   prefix: '',
   max_concurrency: 1,
+  expose_native_wrappers: false,
 })
 
 function syncList(list: UpstreamItem[]) {
@@ -73,6 +76,7 @@ function syncList(list: UpstreamItem[]) {
       api_key: '',
       prefix: item.prefix,
       max_concurrency: item.max_concurrency,
+      expose_native_wrappers: Boolean(item.expose_native_wrappers),
     }
   }
 }
@@ -106,6 +110,7 @@ async function handleCreate() {
         api_key: createForm.api_key.trim(),
         prefix: createForm.prefix.trim(),
         max_concurrency: Math.max(1, Number(createForm.max_concurrency) || 1),
+        expose_native_wrappers: Boolean(createForm.expose_native_wrappers),
       }),
     })
     syncList(res.upstreams)
@@ -116,6 +121,7 @@ async function handleCreate() {
     createForm.prefix = ''
     createForm.max_concurrency = 1
     createForm.enabled = true
+    createForm.expose_native_wrappers = false
     notice.value = { type: 'ok', text: '已新增独立上游并生效' }
   } catch (e: unknown) {
     notice.value = { type: 'err', text: e instanceof Error ? e.message : '新增失败' }
@@ -124,25 +130,59 @@ async function handleCreate() {
   }
 }
 
+function buildDraftPayload(d: EditDraft): Record<string, unknown> {
+  const payload: Record<string, unknown> = {
+    name: d.name.trim(),
+    enabled: d.enabled,
+    base_url: d.base_url.trim(),
+    prefix: d.prefix.trim(),
+    max_concurrency: Math.max(1, Number(d.max_concurrency) || 1),
+    expose_native_wrappers: Boolean(d.expose_native_wrappers),
+  }
+  if (d.api_key.trim()) {
+    payload.api_key = d.api_key.trim()
+  }
+  return payload
+}
+
+function hasUnsavedChanges(item: UpstreamItem): boolean {
+  const d = drafts[item.id]
+  if (!d) return false
+  return (
+    d.name.trim() !== item.name ||
+    d.enabled !== item.enabled ||
+    d.base_url.trim() !== item.base_url ||
+    d.prefix.trim() !== item.prefix ||
+    Number(d.max_concurrency) !== Number(item.max_concurrency) ||
+    Boolean(d.expose_native_wrappers) !== Boolean(item.expose_native_wrappers) ||
+    Boolean(d.api_key.trim())
+  )
+}
+
+/** 拉取前先把表单里未保存的修改落库，避免「改了地址或开关但还在拉旧配置」。 */
+async function syncDraftToServer(item: UpstreamItem): Promise<UpstreamItem> {
+  const d = drafts[item.id]
+  if (!d || !hasUnsavedChanges(item)) return item
+  if (!d.base_url.trim() || !d.prefix.trim()) {
+    throw new Error('请先填写 Base URL 与模型前缀再拉取')
+  }
+  const res = await request<{ upstreams: UpstreamItem[] }>(`/api/upstreams/${item.id}`, {
+    method: 'PUT',
+    body: JSON.stringify(buildDraftPayload(d)),
+  })
+  syncList(res.upstreams)
+  return res.upstreams.find((u) => u.id === item.id) || item
+}
+
 async function handleSave(id: string) {
   const d = drafts[id]
   if (!d) return
   savingId.value = id
   notice.value = null
   try {
-    const payload: Record<string, unknown> = {
-      name: d.name.trim(),
-      enabled: d.enabled,
-      base_url: d.base_url.trim(),
-      prefix: d.prefix.trim(),
-      max_concurrency: Math.max(1, Number(d.max_concurrency) || 1),
-    }
-    if (d.api_key.trim()) {
-      payload.api_key = d.api_key.trim()
-    }
     const res = await request<{ upstreams: UpstreamItem[] }>(`/api/upstreams/${id}`, {
       method: 'PUT',
-      body: JSON.stringify(payload),
+      body: JSON.stringify(buildDraftPayload(d)),
     })
     syncList(res.upstreams)
     notice.value = { type: 'ok', text: `上游「${d.name || id}」已保存并生效` }
@@ -157,15 +197,16 @@ async function handleRefresh(item: UpstreamItem) {
   refreshingId.value = item.id
   notice.value = null
   try {
+    const target = await syncDraftToServer(item)
     const res = await request<{
       ok: boolean
       count?: number
       latency_ms?: number
       error?: string
       upstream?: UpstreamItem
-    }>(`/api/upstreams/${item.id}/refresh`, { method: 'POST' })
+    }>(`/api/upstreams/${target.id}/refresh`, { method: 'POST' })
     if (res.upstream) {
-      const idx = upstreams.value.findIndex((u) => u.id === item.id)
+      const idx = upstreams.value.findIndex((u) => u.id === target.id)
       if (idx >= 0) {
         upstreams.value[idx] = res.upstream
       }
@@ -173,10 +214,10 @@ async function handleRefresh(item: UpstreamItem) {
     if (res.ok) {
       notice.value = {
         type: 'ok',
-        text: `「${item.name}」拉取成功：${res.count ?? 0} 个基础模型（${res.latency_ms ?? 0}ms）`,
+        text: `「${target.name}」拉取成功：${res.count ?? 0} 个基础模型（${res.latency_ms ?? 0}ms）`,
       }
     } else {
-      notice.value = { type: 'err', text: `「${item.name}」拉取失败：${res.error || '未知错误'}` }
+      notice.value = { type: 'err', text: `「${target.name}」拉取失败：${res.error || '未知错误'}` }
     }
   } catch (e: unknown) {
     notice.value = { type: 'err', text: e instanceof Error ? e.message : '拉取失败' }
@@ -289,7 +330,7 @@ onMounted(fetchAll)
             class="w-full px-3.5 py-2 rounded-xl border border-gray-200 text-sm focus:outline-none focus:ring-2 focus:ring-brand-500/20 focus:border-brand-500"
           />
           <p class="mt-1 text-xs text-gray-500">
-            填根地址即可，系统会自动拼接 <code class="font-mono">/v1/models</code> 与 <code class="font-mono">/v1/chat/completions</code>；若误带末尾 <code class="font-mono">/v1</code>，保存时会自动兼容去掉。
+            填根地址即可，系统会自动拼接 <code class="font-mono">/v1/models</code> 与 <code class="font-mono">/v1/chat/completions</code>；若误带末尾 <code class="font-mono">/v1</code> 或管理员私密路径 <code class="font-mono">/portal-&lt;令牌&gt;</code>，保存时会自动兼容去掉。
           </p>
         </div>
         <div>
@@ -310,6 +351,15 @@ onMounted(fetchAll)
             max="32"
             class="w-full px-3.5 py-2 rounded-xl border border-gray-200 text-sm focus:outline-none focus:ring-2 focus:ring-brand-500/20 focus:border-brand-500"
           />
+        </div>
+        <div class="md:col-span-2">
+          <label class="inline-flex items-center gap-2 cursor-pointer select-none">
+            <input v-model="createForm.expose_native_wrappers" type="checkbox" class="w-4 h-4 accent-brand-600 rounded" />
+            <span class="text-sm font-medium text-gray-700">展开上游自带的扛截断/续写模型（expose_native_wrappers）</span>
+          </label>
+          <p class="mt-1 text-xs text-gray-500">
+            开启后将在模型列表中保留上游原生返回的 <code class="font-mono">流式扛截断-</code> / <code class="font-mono">抗截断-</code> / <code class="font-mono">续写-</code> 模型名（不再二次叠包）。
+          </p>
         </div>
       </div>
       <div class="flex justify-end gap-2.5 pt-2">
@@ -463,7 +513,7 @@ onMounted(fetchAll)
             class="w-full px-3 py-2 rounded-xl border border-gray-200 text-sm focus:outline-none focus:ring-2 focus:ring-brand-500/20 focus:border-brand-500"
           />
           <p class="mt-1 text-xs text-gray-400">
-            无需带末尾 <code class="font-mono">/v1</code>（误带时保存会自动去掉并规范化）。
+            无需带末尾 <code class="font-mono">/v1</code> 或管理员 <code class="font-mono">/portal-&lt;令牌&gt;</code>（误带时保存会自动去掉并规范化）。
           </p>
         </div>
         <div class="md:col-span-2">
@@ -477,6 +527,15 @@ onMounted(fetchAll)
             placeholder="输入新密钥或留空"
             class="w-full px-3 py-2 rounded-xl border border-gray-200 text-sm focus:outline-none focus:ring-2 focus:ring-brand-500/20 focus:border-brand-500"
           />
+        </div>
+        <div class="md:col-span-4 pt-1">
+          <label class="inline-flex items-center gap-2 cursor-pointer select-none">
+            <input v-model="drafts[item.id].expose_native_wrappers" type="checkbox" class="w-4 h-4 accent-brand-600 rounded" />
+            <span class="text-sm font-medium text-gray-700">展开上游自带的扛截断/续写模型（expose_native_wrappers）</span>
+          </label>
+          <p class="mt-1 text-xs text-gray-400">
+            关闭时仅展示本反代合成的 <code class="font-mono">流式扛截断-{{ item.prefix }}…</code>（转发时会直接透传上游原生多轮处理）；开启后额外展开上游原生包装模型且避免二次加前缀。
+          </p>
         </div>
       </div>
 

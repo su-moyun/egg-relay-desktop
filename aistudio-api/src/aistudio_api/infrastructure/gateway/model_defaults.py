@@ -354,6 +354,12 @@ def _default_config() -> dict[str, object]:
         "rotator": {
             "max_retries": 5,
             "strategy": "sticky",
+            "per_account_max_concurrency": 5,
+            "global_max_concurrency": 0,
+            "per_account_rate_limit_count": 0,
+            "per_account_rate_limit_window": 60,
+            "global_rate_limit_count": 0,
+            "global_rate_limit_window": 60,
             "stickiness_bonus": 400.0,
             "stickiness_threshold": 0.8,
             "drip_penalty": 500.0,
@@ -1165,12 +1171,22 @@ def validate_config_sections(parsed: dict[str, object]) -> None:
             raise ValueError("rotator 必须是字典结构")
         for num_field in (
             "max_retries",
+            "per_account_max_concurrency",
+            "global_max_concurrency",
+            "per_account_rate_limit_count",
+            "global_rate_limit_count",
             "stickiness_bonus",
             "stickiness_threshold",
             "drip_penalty",
         ):
             if num_field in rot and not _is_nonneg_num(rot[num_field]):
                 raise ValueError(f"rotator.{num_field} 必须是非负数字")
+        for win_field in (
+            "per_account_rate_limit_window",
+            "global_rate_limit_window",
+        ):
+            if win_field in rot and not _is_pos_int(rot[win_field]):
+                raise ValueError(f"rotator.{win_field} 必须是正整数（秒）")
         if "stickiness_threshold" in rot:
             thresh = float(str(rot["stickiness_threshold"]))
             if thresh > 1.0:

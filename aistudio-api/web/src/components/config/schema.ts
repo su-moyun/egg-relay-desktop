@@ -362,6 +362,23 @@ export const CONFIG_SCHEMA: Record<string, FieldDefinition> = {
     defaultValue: { rate_limited_short: 60, rate_limited_drip: 300, rate_limited_drip_extended: 600 },
     tags: ['调度策略', '429 冷却'],
   },
+  'rotator.concurrency': {
+    key: 'rotator.concurrency',
+    title: '反代并发与时间窗限流',
+    category: 'rotator',
+    type: 'number',
+    description: '控制单个上游账号的最大同时请求数（默认 5）及反代总并发/时间窗频率上限。',
+    explanation: '单号并发打满或触发时间窗限流时优先自动分流给其他空闲账号；全池满载或超总并发时快速返回 HTTP 429。填 0 表示不限制。',
+    defaultValue: {
+      per_account_max_concurrency: 5,
+      global_max_concurrency: 0,
+      per_account_rate_limit_count: 0,
+      per_account_rate_limit_window: 60,
+      global_rate_limit_count: 0,
+      global_rate_limit_window: 60,
+    },
+    tags: ['并发控制', '频率限制', '429'],
+  },
 }
 
 export const SCHEMA_CATEGORIES = [

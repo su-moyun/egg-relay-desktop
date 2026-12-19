@@ -381,10 +381,13 @@ async def get_rotation_status(
         quota_reset_hour,
     )
 
+    from aistudio_api.application.concurrency_limiter import get_concurrency_snapshot
+
     return {
         "enabled": True,
         "mode": str(get_configured_rotator_settings().get("strategy") or "sticky"),
         "accounts": rotator.get_all_stats(),
+        "concurrency": get_concurrency_snapshot(),
         # 每个模型各自的号池指针（下次该用哪个号）
         "model_cursors": rotator.get_all_model_cursors(),
         "pool": [a.id for a in sorted(
@@ -1453,6 +1456,7 @@ class IndependentUpstreamCreateRequest(BaseModel):
     api_key: str = ""
     prefix: str
     max_concurrency: int = 1
+    expose_native_wrappers: bool = False
 
 
 class IndependentUpstreamUpdateRequest(BaseModel):
@@ -1462,6 +1466,7 @@ class IndependentUpstreamUpdateRequest(BaseModel):
     api_key: str | None = None
     prefix: str | None = None
     max_concurrency: int | None = None
+    expose_native_wrappers: bool | None = None
 
 
 @protected_router.get("/api/upstreams")

@@ -207,6 +207,235 @@ class TestMoonUpstream(unittest.IsolatedAsyncioTestCase):
         self.assertIn("hi stream", full)
         self.assertIn("[DONE]", full)
 
+    def test_normalize_base_url_and_fetch_error_hints(self):
+        norm = moon_upstream._normalize_upstream_base_url
+        self.assertEqual(
+            norm("https://x.trycloudflare.com/portal-abc123"),
+            "https://x.trycloudflare.com",
+        )
+        self.assertEqual(
+            norm("https://x.trycloudflare.com/portal-abc123/v1"),
+            "https://x.trycloudflare.com",
+        )
+        self.assertEqual(
+            norm("https://x.trycloudflare.com/v1/models"),
+            "https://x.trycloudflare.com",
+        )
+        self.assertEqual(
+            norm("https://x.trycloudflare.com/base/v1"),
+            "https://x.trycloudflare.com/base",
+        )
+        self.assertEqual(norm(""), "")
+
+        req = httpx.Request("GET", "https://x.trycloudflare.com/v1/models")
+        exc_530 = httpx.HTTPStatusError(
+            "Server error '530'",
+            request=req,
+            response=httpx.Response(530, request=req),
+        )
+        msg_530 = moon_upstream._describe_upstream_fetch_error(exc_530, str(req.url))
+        self.assertIn("530", msg_530)
+        self.assertIn("临时隧道", msg_530)
+
+        exc_404 = httpx.HTTPStatusError(
+            "Not Found",
+            request=req,
+            response=httpx.Response(404, request=req),
+        )
+        msg_404 = moon_upstream._describe_upstream_fetch_error(exc_404, str(req.url))
+        self.assertIn("404", msg_404)
+        self.assertIn("/portal-", msg_404)
+
+    async def test_fetch_models_uses_normalized_base_url_and_expose_flag(self):
+        seen_urls: list[str] = []
+
+        class FakeResp:
+            status_code = 200
+
+            def raise_for_status(self):
+                return None
+
+            def json(self):
+                return {
+                    "data": [
+                        {"id": "gemini-4-carbon"},
+                        {"id": "流式扛截断-gemini-4-carbon"},
+                        {"id": "抗截断-gemini-4-carbon"},
+                        {"id": "续写-gemini-4-carbon"},
+                    ]
+                }
+
+        class FakeClient:
+            def __init__(self, *args, **kwargs):
+                pass
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *args):
+                return False
+
+            async def get(self, url, headers=None):
+                seen_urls.append(url)
+                return FakeResp()
+
+        base_up = {
+            "id": "tmp-verify-normalize",
+            "name": "tmp",
+            "enabled": True,
+            "base_url": "https://x.trycloudflare.invalid/portal-abc123",
+            "api_key": "sk-test",
+            "prefix": "p-",
+            "max_concurrency": 1,
+            "expose_native_wrappers": False,
+        }
+        with patch.object(moon_upstream.httpx, "AsyncClient", FakeClient):
+            models_off = await moon_upstream.fetch_upstream_models(base_up, force=True)
+            models_on = await moon_upstream.fetch_upstream_models(
+                dict(base_up, expose_native_wrappers=True), force=True
+            )
+        self.assertEqual(
+            seen_urls,
+            [
+                "https://x.trycloudflare.invalid/v1/models",
+                "https://x.trycloudflare.invalid/v1/models",
+            ],
+        )
+        self.assertEqual(models_off, ["p-gemini-4-carbon"])
+        self.assertEqual(
+            models_on,
+            [
+                "p-gemini-4-carbon",
+                "p-流式扛截断-gemini-4-carbon",
+                "p-抗截断-gemini-4-carbon",
+                "p-续写-gemini-4-carbon",
+            ],
+        )
+
+    def test_upstream_model_prefix_helper(self):
+        from aistudio_api.api.routes_openai import _upstream_model_prefix
+
+        self.assertEqual(_upstream_model_prefix(True, None), "流式扛截断-")
+        self.assertEqual(_upstream_model_prefix(True, "transport_tool"), "流式扛截断-")
+        self.assertEqual(_upstream_model_prefix(False, "transport_tool"), "抗截断-")
+        self.assertEqual(_upstream_model_prefix(False, None), "")
+
+    async def test_segmented_model_on_independent_upstream_is_forwarded_native(self):
+        import json
+        from fastapi import FastAPI
+        from fastapi.responses import StreamingResponse
+        from aistudio_api.api import routes_openai
+        from aistudio_api.api.dependencies import get_runtime_state
+
+        fake_up = {
+            "id": "moon",
+            "name": "moon",
+            "enabled": True,
+            "base_url": "https://example.invalid",
+            "api_key": "sk-test",
+            "prefix": "moon-",
+            "max_concurrency": 1,
+            "expose_native_wrappers": True,
+        }
+        captured: dict[str, object] = {}
+
+        async def fake_forward(body, real_model, *, upstream=None, proxy_url=None, upstream_prefix=""):
+            captured["body"] = body
+            captured["real_model"] = real_model
+            captured["upstream_prefix"] = upstream_prefix
+            captured["upstream_model"] = (
+                f"{upstream_prefix}{moon_upstream.strip_prefix(real_model, upstream)}"
+            )
+
+            async def gen():
+                yield b'data: {"choices":[{"delta":{"content":"ok"}}]}\n\n'
+                yield b"data: [DONE]\n\n"
+
+            return StreamingResponse(gen(), media_type="text/event-stream")
+
+        app = FastAPI()
+        app.include_router(routes_openai.router)
+        app.dependency_overrides[get_runtime_state] = lambda: None
+
+        # 1) /v1/models 开启 expose_native_wrappers 后不应二次叠加前缀
+        with patch.object(
+            moon_upstream,
+            "fetch_all_prefixed_models",
+            return_value=[
+                (fake_up, "moon-gemini-4-carbon"),
+                (fake_up, "moon-流式扛截断-gemini-4-carbon"),
+            ],
+        ), patch("aistudio_api.api.routes_models.list_models", side_effect=RuntimeError("skip")):
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app), base_url="http://test"
+            ) as client:
+                r_models = await client.get("/v1/models")
+        ids = {m["id"] for m in r_models.json()["data"]}
+        self.assertIn("moon-流式扛截断-gemini-4-carbon", ids)
+        self.assertIn("流式扛截断-moon-gemini-4-carbon", ids)
+        self.assertIn("抗截断-moon-gemini-4-carbon", ids)
+        self.assertNotIn("流式扛截断-moon-流式扛截断-gemini-4-carbon", ids)
+        self.assertNotIn("抗截断-moon-流式扛截断-gemini-4-carbon", ids)
+        self.assertNotIn("moon-流式扛截断-gemini-4-carbon-缓存", ids)
+
+        # 2) 客户端请求 流式扛截断-moon-gemini-4-carbon：不注入本地 final，直接带前缀透传
+        req_payload = {
+            "model": "流式扛截断-moon-gemini-4-carbon",
+            "stream": True,
+            "messages": [{"role": "user", "content": "hi"}],
+        }
+        with patch.object(moon_upstream, "load_upstreams", return_value=[fake_up]), patch.object(
+            moon_upstream, "forward_openai_chat", side_effect=fake_forward
+        ), patch.object(routes_openai, "_extract_request_token", return_value="sk-test"), patch(
+            "aistudio_api.application.search_settings.is_web_search_allowed", return_value=True
+        ):
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app), base_url="http://test"
+            ) as client:
+                resp = await client.post("/v1/chat/completions", json=req_payload)
+
+        self.assertEqual(resp.status_code, 200)
+        self.assertIn("[DONE]", resp.text)
+        self.assertEqual(captured["upstream_prefix"], "流式扛截断-")
+        self.assertEqual(captured["real_model"], "moon-gemini-4-carbon")
+        self.assertEqual(captured["upstream_model"], "流式扛截断-gemini-4-carbon")
+        body = captured["body"]
+        self.assertEqual(body["model"], "moon-gemini-4-carbon")
+        tools = body.get("tools") or []
+        self.assertFalse(
+            any(isinstance(t, dict) and (t.get("function") or {}).get("name") == "final" for t in tools)
+        )
+        self.assertEqual([m["role"] for m in body["messages"]], ["user"])
+
+        # 3) 客户端直接调用展开的原生包装模型 moon-流式扛截断-gemini-4-carbon -> 上游收到 流式扛截断-gemini-4-carbon
+        seen_post: list[dict[str, object]] = []
+
+        class CaptureClient:
+            def __init__(self, *args, **kwargs):
+                pass
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *args):
+                return False
+
+            async def post(self, url, headers=None, json=None):
+                seen_post.append(json)
+                return httpx.Response(200, json={"id": "ok", "choices": []})
+
+        with patch.object(moon_upstream, "load_upstreams", return_value=[fake_up]), patch.object(
+            moon_upstream.httpx, "AsyncClient", CaptureClient
+        ):
+            direct_resp = await moon_upstream.forward_openai_chat(
+                {"model": "moon-流式扛截断-gemini-4-carbon", "stream": False, "messages": []},
+                "moon-流式扛截断-gemini-4-carbon",
+                upstream=fake_up,
+                upstream_prefix="",
+            )
+        self.assertEqual(direct_resp.status_code, 200)
+        self.assertEqual(seen_post[0]["model"], "流式扛截断-gemini-4-carbon")
+
 
 if __name__ == "__main__":
     unittest.main()

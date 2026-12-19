@@ -38,12 +38,23 @@ API_KEY = os.getenv("INSTABOX_API_KEY", "").strip()
 MACHINE_ID = os.getenv("INSTABOX_MACHINE_ID", "").strip()
 PROXY_URL = os.getenv("RELAY_PROXY_URL", "").strip() or None
 
-DEFAULT_RESTART_TIMES = "09:00,14:00,20:00"
+DEFAULT_RESTART_TIMES = "00:00,06:00,12:00,18:00"
+DEFAULT_MAX_COOLDOWN_WAIT = 8400
 LOG_PATH = Path(os.getenv("INSTABOX_SCHEDULER_LOG_PATH", "instabox-scheduler.log"))
 
 _TIME_RE = re.compile(r"^(\d{1,2}):(\d{2})$")
 _INTERVAL_RE = re.compile(r"^(\d+)\s*([smhd]?)$", re.IGNORECASE)
 _STOP_EVENT = threading.Event()
+
+
+def is_scheduler_enabled(raw: str | None = None) -> bool:
+    """InstaBox 自动重启保活总开关：默认关闭（仅 1/true/yes/on 开启）。"""
+    val = (
+        raw
+        if raw is not None
+        else os.getenv("INSTABOX_SCHEDULER_ENABLED", "0")
+    ).strip().lower()
+    return val in {"1", "true", "yes", "on"}
 
 
 def _setup_logging() -> logging.Logger:
@@ -263,7 +274,12 @@ def restart_and_boot_relay(
     cooldown = _parse_iso(m.get("cooldownUntil"))
     now = datetime.now(timezone.utc)
     if cooldown and cooldown > now:
-        wait_s = min(int((cooldown - now).total_seconds()) + 2, 300)
+        try:
+            max_wait = max(0, int(os.getenv("INSTABOX_MAX_COOLDOWN_WAIT", str(DEFAULT_MAX_COOLDOWN_WAIT))))
+        except ValueError:
+            max_wait = DEFAULT_MAX_COOLDOWN_WAIT
+        remaining = int((cooldown - now).total_seconds()) + 2
+        wait_s = min(remaining, max_wait) if max_wait > 0 else remaining
         log.warning("machine in cooldown until %s; sleeping %ds", cooldown.isoformat(), wait_s)
         time.sleep(wait_s)
         m = get_machine(client, base, key, mid)
@@ -336,12 +352,24 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="仅打印解析后的调度计划与下一次重启时间，不发起 API 请求",
     )
+    p.add_argument(
+        "--force",
+        action="store_true",
+        help="忽略 INSTABOX_SCHEDULER_ENABLED=0 默认关闭限制，强制启动常驻调度",
+    )
     return p
 
 
 def main(argv: Sequence[str] | None = None) -> None:
     args = build_parser().parse_args(argv)
     _install_signal_handlers()
+
+    if not args.once and not args.dry_run and not args.force and not is_scheduler_enabled():
+        log.info(
+            "InstaBox 自动重启保活默认关闭（INSTABOX_SCHEDULER_ENABLED=0）。"
+            "如需开启请在 .env 设置 INSTABOX_SCHEDULER_ENABLED=1 或使用 --once / --force。"
+        )
+        return
 
     interval_raw = os.getenv("INSTABOX_RESTART_INTERVAL", "").strip()
     times_raw = os.getenv("INSTABOX_RESTART_TIMES", DEFAULT_RESTART_TIMES).strip()
@@ -351,8 +379,8 @@ def main(argv: Sequence[str] | None = None) -> None:
 
     if not args.once and interval_sec is None and not times:
         raise SystemExit(
-            "未配置调度计划：请设置 INSTABOX_RESTART_TIMES（如 09:00,14:00,20:00）"
-            "或 INSTABOX_RESTART_INTERVAL（如 4h），或使用 --once 单次执行。"
+            "未配置调度计划：请设置 INSTABOX_RESTART_TIMES（如 00:00,06:00,12:00,18:00）"
+            "或 INSTABOX_RESTART_INTERVAL（如 6h），或使用 --once 单次执行。"
         )
 
     tz = resolve_tz()

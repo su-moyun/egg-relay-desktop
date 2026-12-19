@@ -71,7 +71,8 @@ certutil -hashfile .\EggRelay-Setup-win-x64.exe SHA256
 - 管理员可通过私密入口 `/portal-<随机令牌>` 登录后台（登录后正常进入 `/admin`）；
 - 隧道可随时在向导页/托盘菜单停止，程序退出时也会自动清理 `cloudflared` 子进程；
 - **隧道协议选择（`auto` / `QUIC` / `HTTP/2`）**：快捷助手页面提供“临时隧道协议”下拉框（`自动 auto` / `QUIC（推荐 TUN 代理）` / `HTTP/2`），选择结果会保存到 `desktop_settings.json` 的 `cloudflared_protocol`，并在开启/切换隧道时通过 `GATEWAY_CLOUDFLARED_PROTOCOL` 与新网关 `protocol` 参数生效；默认 `auto`（优先 QUIC，失败自动回落 HTTP/2）。
-- **Clash Verge TUN 等代理环境排障**：若日志出现 HTTP/2 `TLS handshake timeout`、`EOF`、`failed to connect` 等连接失败（常见于开启 Clash Verge TUN / 虚拟网卡代理后），请将协议切换为 **QUIC（推荐 TUN 代理）** 再重新开启隧道，并确认系统/代理允许 UDP 443 出站。快捷助手会读取网关 `/__gateway/quick-url` 返回的 `running`、`registered`、`connections`、`protocol`、`last_error`，展示“已注册连接”或“未连接/未注册”及最近错误，仅在隧道真正注册连接后视为可用；
+- **Clash Verge TUN 等代理环境排障**：若日志出现 HTTP/2 `TLS handshake timeout`、`EOF`、`failed to connect` 等连接失败（常见于开启 Clash Verge TUN / 虚拟网卡代理后），请将协议切换为 **QUIC（推荐 TUN 代理）** 再重新开启隧道，并确认系统/代理允许 UDP 443 出站。快捷助手会读取网关 `/__gateway/quick-url` 返回的 `running`、`registered`、`connections`、`protocol`、`last_error`，展示“已注册连接”或“未连接/未注册”及最近错误，仅在隧道真正注册连接后视为可用；遇到 Cloudflare `429 / 1015` 限流时会自动跳过重试以免加重封禁；
+- **0 元固定入口推荐**：临时隧道重启或换新后会更换域名；若希望朋友客户端永远不改 URL，可按 [docs/CF_WORKER_FIXED_URL_GUIDE.md](../docs/CF_WORKER_FIXED_URL_GUIDE.md) 部署 Cloudflare Worker + KV 或绑定免费域名（统一 Web 控制台 `/admin → 入口与朋友地址` 内置该教程入口 `/__gateway/guide/cf-worker`）；
 - 需要长期固定域名/混合部署时，仍可使用根仓库 README 中的 Cloudflare Tunnel、Tailscale 或 Docker 部署方式。
 
 ### 6. 数据目录与便携模式

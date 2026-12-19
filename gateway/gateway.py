@@ -33,7 +33,9 @@ import hmac
 import html
 import ipaddress
 import json
+import math
 import os
+from collections import deque
 import re
 import secrets
 import shutil
@@ -45,7 +47,7 @@ import threading
 import time
 from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 from urllib.parse import quote, urlsplit
 
 import httpx
@@ -303,6 +305,7 @@ async def _shutdown() -> None:
     _TOKEN_SWEEP_TASK = None
     # 停机前强制落盘，别把最近 1 秒的日志丢了
     log_store.save(force=True)
+    _stop_instabox_scheduler()
     _stop_quick_tunnels()
     if _client is not None:
         await _client.aclose()
@@ -2176,6 +2179,18 @@ def _auto_fallback_protocol(last_error: str) -> str | None:
     return None
 
 
+def _is_quick_tunnel_rate_limited(err_text: str, log_text: str = "") -> bool:
+    combined = f"{err_text or ''}\n{log_text or ''}".lower()
+    return (
+        "with status 429" in combined
+        or "status 429" in combined
+        or "429 too many requests" in combined
+        or "errorcode 1015" in combined
+        or ("error 1015" in combined and "trycloudflare" in combined)
+        or ("api.trycloudflare.com" in combined and "rate limit" in combined)
+    )
+
+
 def _rotate_quick_tunnel(
     delay_stop: float = 0.0,
     protocol: str | None = None,
@@ -2212,9 +2227,14 @@ def _rotate_quick_tunnel(
         _sync_quick_stderr_to_log(used_log)
     info = _inspect_quick_log(used_log)
     round1_err = info.get("last_error") or ""
+    try:
+        round1_log_text = used_log.read_text(encoding="utf-8", errors="ignore")
+    except Exception:
+        round1_log_text = ""
+    is_cf_429 = _is_quick_tunnel_rate_limited(round1_err, round1_log_text)
 
-    # 配置为 auto 且未显式强制协议时，遇到连接/TLS EOF 或 QUIC/UDP 失败（含 JSON precheck suggested_protocol / UDP fail + TCP pass）自动切换协议重试一次
-    if not url and auto_mode:
+    # 配置为 auto 且未显式强制协议时，遇到连接/TLS EOF 或 QUIC/UDP 失败（含 JSON precheck suggested_protocol / UDP fail + TCP pass）自动切换协议重试一次；若为 429/1015 限流则跳过重试以免加重封禁
+    if not url and auto_mode and not is_cf_429:
         fallback_proto = (
             info.get("suggested_protocol")
             or ("http2" if info.get("udp_fail_tcp_pass") else "")
@@ -2255,7 +2275,12 @@ def _rotate_quick_tunnel(
             or "trycloudflare.com" in last_err
             or "failed to request quick Tunnel" in last_err
         )
-        if info.get("url"):
+        if _is_quick_tunnel_rate_limited(last_err, log_text):
+            msg = (
+                "Cloudflare 临时隧道限流（HTTP 429 / 1015），请稍后重试，切勿连点"
+                "（短时间反复重试会延长冷却，也可先改用固定域名或换代理出口）"
+            )
+        elif info.get("url"):
             msg = (
                 f"20 秒内未完成临时隧道连接注册（已分配 {info['url']} "
                 "但未收到 Registered tunnel connection）"
@@ -2288,6 +2313,51 @@ def _rotate_quick_tunnel(
     return url, ""
 
 
+_CF_LAST_KV_URL = ""
+_CF_LAST_KV_MSG = ""
+
+
+def _cf_worker_kv_config() -> tuple[str, str, str, str, str]:
+    acc = (os.getenv("CF_KV_ACCOUNT_ID") or "").strip()
+    ns = (os.getenv("CF_KV_NAMESPACE_ID") or "").strip()
+    tok = (os.getenv("CF_KV_API_TOKEN") or "").strip()
+    key = (os.getenv("CF_KV_KEY_NAME") or "ORIGIN_URL").strip() or "ORIGIN_URL"
+    pub = (os.getenv("CF_WORKER_PUBLIC_URL") or "").strip().rstrip("/")
+    return acc, ns, tok, key, pub
+
+
+def _sync_cf_worker_kv(url: str) -> tuple[bool, str]:
+    """如已配置 Cloudflare Workers KV 参数，则在获得有效临时隧道地址后自动写入 KV。"""
+    global _CF_LAST_KV_URL, _CF_LAST_KV_MSG
+    acc, ns, tok, key, _pub = _cf_worker_kv_config()
+    if not (acc and ns and tok):
+        return False, ""
+    clean = (url or "").strip().rstrip("/")
+    if not clean.startswith("https://"):
+        _CF_LAST_KV_MSG = "无效的临时隧道 URL，跳过同步 KV"
+        return False, _CF_LAST_KV_MSG
+    endpoint = (
+        f"https://api.cloudflare.com/client/v4/accounts/{acc}"
+        f"/storage/kv/namespaces/{ns}/values/{key}"
+    )
+    try:
+        with httpx.Client(timeout=10.0) as hc:
+            r = hc.put(
+                endpoint,
+                headers={"Authorization": f"Bearer {tok}"},
+                content=clean.encode("utf-8"),
+            )
+        if r.status_code < 400:
+            _CF_LAST_KV_URL = clean
+            _CF_LAST_KV_MSG = f"已同步至 Cloudflare Worker KV ({key})"
+            return True, _CF_LAST_KV_MSG
+        _CF_LAST_KV_MSG = f"同步 CF KV 失败 (HTTP {r.status_code})"
+        return False, _CF_LAST_KV_MSG
+    except Exception as exc:  # noqa: BLE001
+        _CF_LAST_KV_MSG = f"同步 CF KV 异常: {str(exc)[:120]}"
+        return False, _CF_LAST_KV_MSG
+
+
 @app.get("/__gateway/quick-url")
 async def quick_url_get(request: Request) -> Response:
     deny = _require_admin_api(request)
@@ -2297,6 +2367,7 @@ async def quick_url_get(request: Request) -> Response:
     info = _inspect_quick_log()
     running = bool(_QUICK_PROC is not None and _QUICK_PROC.poll() is None)
     active = running or bool(url)
+    acc, ns, tok, key, pub = _cf_worker_kv_config()
     return JSONResponse(
         {
             "success": True,
@@ -2311,6 +2382,10 @@ async def quick_url_get(request: Request) -> Response:
             "last_error": info["last_error"],
             "log_path": str(_active_quick_log_file()),
             "logs_dir": str(_gateway_logs_dir()),
+            "worker_url": f"{pub}/v1" if pub else "",
+            "worker_configured": bool(acc and ns and tok),
+            "worker_kv_key": key,
+            "worker_kv_msg": _CF_LAST_KV_MSG,
         }
     )
 
@@ -2373,6 +2448,8 @@ async def quick_url_rotate(request: Request) -> Response:
             status_code=status,
         )
     portal_url = f"{url}/portal-{_admin_portal_token()}"
+    kv_synced, kv_msg = await asyncio.to_thread(_sync_cf_worker_kv, url)
+    _acc, _ns, _tok, _key, pub = _cf_worker_kv_config()
     info = _inspect_quick_log()
     return JSONResponse(
         {
@@ -2384,8 +2461,142 @@ async def quick_url_rotate(request: Request) -> Response:
             "registered": bool(info["registered"]),
             "protocol": info["protocol"] or req_proto or _ACTIVE_QUICK_PROTOCOL or _cloudflared_protocol(),
             "connections": int(info["connections"]),
+            "kv_synced": kv_synced,
+            "kv_message": kv_msg,
+            "worker_url": f"{pub}/v1" if pub else "",
         }
     )
+
+
+CF_WORKER_GUIDE_HTML = r"""<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>0 元固定入口教程（Cloudflare Worker + KV / 免费域名绑 CF） - Egg Relay</title>
+<style>
+  :root { --bg: #f5f7fa; --card: #fff; --border: #e5e7eb; --text: #111827; --muted: #6b7280; --brand: #2563eb; --code-bg: #0f172a; --code-fg: #e2e8f0; --warn-bg: #fffbeb; --warn-bd: #fde68a; --warn-fg: #92400e; }
+  :root[data-theme="dark"] { color-scheme: dark; --bg: #0b1120; --card: #111827; --border: #283548; --text: #f1f5f9; --muted: #94a3b8; --warn-bg: rgba(245,158,11,.14); --warn-bd: rgba(245,158,11,.35); --warn-fg: #fcd34d; }
+  * { box-sizing: border-box; }
+  body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background: var(--bg); color: var(--text); line-height: 1.65; padding: 24px 16px 48px; }
+  .wrap { max-width: 860px; margin: 0 auto; }
+  .card { background: var(--card); border: 1px solid var(--border); border-radius: 14px; padding: 18px 22px; margin-bottom: 16px; }
+  h1 { margin: 0 0 8px; font-size: 21px; }
+  h2 { margin: 0 0 10px; font-size: 16px; }
+  h3 { margin: 14px 0 6px; font-size: 14px; }
+  p, li { font-size: 13.5px; }
+  .muted { color: var(--muted); font-size: 12.5px; }
+  .warn-box { background: var(--warn-bg); border: 1px solid var(--warn-bd); color: var(--warn-fg); border-radius: 10px; padding: 10px 14px; font-size: 13px; margin-bottom: 14px; }
+  pre { background: var(--code-bg); color: var(--code-fg); padding: 12px 14px; border-radius: 10px; overflow-x: auto; font-size: 12px; line-height: 1.5; margin: 8px 0; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+  code { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12.5px; padding: 1px 5px; border-radius: 5px; background: rgba(148,163,184,.18); }
+  pre code { background: transparent; padding: 0; }
+  .btn { padding: 6px 12px; border-radius: 8px; border: 1px solid var(--border); background: var(--card); color: var(--text); font-size: 12px; cursor: pointer; font-weight: 600; }
+  .btn.primary { background: var(--brand); border-color: var(--brand); color: #fff; }
+  .top-row { display: flex; justify-content: space-between; align-items: center; gap: 10px; flex-wrap: wrap; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="card">
+    <div class="top-row">
+      <h1>Cloudflare Worker + KV / 免费域名绑 CF（0 元固定入口教程）</h1>
+      <button type="button" class="btn" onclick="history.length>1?history.back():location.replace('/admin')">返回控制台</button>
+    </div>
+    <p class="muted">解决开启 <b>InstaBox 自动重启保活</b> 或服务器重启后 <code>*.trycloudflare.com</code> 临时地址更换、朋友客户端必须反复改 URL 的痛点（对应仓库文档 <code>docs/CF_WORKER_FIXED_URL_GUIDE.md</code>）。</p>
+    <div class="warn-box">
+      <b>为什么要配固定入口？</b> 每次 InstaBox 重启或人工更换临时隧道，旧的 <code>*.trycloudflare.com</code> 会立刻 404 作废。把前端入口固定成 <b>Cloudflare Worker</b> 或 <b>免费域名绑 Cloudflare</b> 后，重启再换地址也不用通知朋友改客户端。
+    </div>
+  </div>
+
+  <div class="card">
+    <h2>方案 A：0 元免域名（Cloudflare Worker + Workers KV 自动同步）</h2>
+    <ol>
+      <li>登录 <a href="https://dash.cloudflare.com/" target="_blank" rel="noopener noreferrer">Cloudflare Dashboard</a> → <b>Storage & Databases → Workers KV → Create instance</b>，名字填 <code>EGG_RELAY_KV</code>，记下 <b>Namespace ID</b>。</li>
+      <li>进入 <b>Workers & Pages → Create Worker</b>（如叫 <code>egg-relay</code>），进 <b>Settings → Bindings → Add → KV Namespace</b>，变量名严格填 <code>RELAY_KV</code>，绑定到刚才的 <code>EGG_RELAY_KV</code>。</li>
+      <li>点 <b>Edit code</b> 粘贴下面代码并部署（只转发 <code>/v1/*</code> 与 <code>/my</code>，后台入口一律返回 <code>404</code>）：</li>
+    </ol>
+    <div class="top-row"><b>Worker 代码</b><button type="button" class="btn primary" onclick="cp('wcode', this)">一键复制代码</button></div>
+    <pre id="wcode">export default {
+  async fetch(request, env) {
+    const url = new URL(request.url);
+    const path = url.pathname;
+    if (request.method === "OPTIONS") {
+      return new Response(null, {
+        status: 204,
+        headers: {
+          "Access-Control-Allow-Origin": "*",
+          "Access-Control-Allow-Methods": "GET, POST, PUT, PATCH, DELETE, OPTIONS",
+          "Access-Control-Allow-Headers": "*",
+          "Access-Control-Max-Age": "86400",
+        },
+      });
+    }
+    const allow = path === "/" || path === "/healthz" || path === "/my" || path === "/__gateway/my-quota" || path === "/v1" || path.startsWith("/v1/");
+    if (!allow) return new Response(JSON.stringify({ error: "not found" }), { status: 404, headers: { "content-type": "application/json" } });
+    const origin = (await env.RELAY_KV.get("ORIGIN_URL") || "").trim().replace(/\/+$/, "");
+    if (!/^https:\/\/[a-z0-9-]+\.trycloudflare\.com$/i.test(origin)) {
+      return new Response(JSON.stringify({ error: { message: "ORIGIN_URL 尚未就绪" } }), { status: 503, headers: { "content-type": "application/json" } });
+    }
+    if (path === "/") return new Response(`API: ${url.origin}/v1\nQuota: ${url.origin}/my\n`, { status: 200 });
+    const headers = new Headers(request.headers);
+    headers.set("Host", new URL(origin).host);
+    ["cf-connecting-ip", "cf-ipcountry", "cf-ray", "cf-visitor"].forEach(k => headers.delete(k));
+    const init = { method: request.method, headers, redirect: "manual" };
+    if (request.method !== "GET" && request.method !== "HEAD") init.body = request.body;
+    return fetch(origin + path + url.search, init);
+  }
+};</pre>
+    <ol start="4">
+      <li>右上角头像 → <b>My Profile → API Tokens → Create Custom Token</b>，给与权限 <code>Account → Workers KV Storage → Edit</code>，保存复制 <b>API Token</b>，并在网页 URL <code>dash.cloudflare.com/&lt;Account_ID&gt;/...</code> 复制 <b>Account ID</b>。</li>
+      <li>把下面配置填入部署目录 <code>.env</code>（重启 <code>start.sh</code> 与管理台刷新隧道时会自动更新 KV）：</li>
+    </ol>
+    <div class="top-row"><b>.env 配置片段</b><button type="button" class="btn primary" onclick="cp('envcode', this)">复制 .env 配置</button></div>
+    <pre id="envcode">CF_KV_ACCOUNT_ID=你的Cloudflare_Account_ID
+CF_KV_NAMESPACE_ID=你的KV_Namespace_ID
+CF_KV_API_TOKEN=仅含Workers_KV_Edit权限的Token
+CF_KV_KEY_NAME=ORIGIN_URL
+CF_WORKER_PUBLIC_URL=https://egg-relay.你的子域.workers.dev</pre>
+  </div>
+
+  <div class="card">
+    <h2>方案 B：用免费域名绑定 Cloudflare（国内直连更稳 · 永不换地址）</h2>
+    <p>若部分国内宽带直连 <code>*.workers.dev</code> 偏慢，可先申请一个支持自定义 NS 的免费域名 / 二级域名（如支持托管第三方 NS 的 DigitalPlat <code>dpdns.org</code>、<code>qzz.io</code>、EU.org / ClouDNS 等，以各站点开放注册为准），接入 Cloudflare Free 套餐（$0/月）：</p>
+    <ol>
+      <li>在 Cloudflare 点击 <b>Add a domain</b> 添加该免费域名（选 Free $0），按页面提示把域名商处的 Nameserver（NS）改成 Cloudflare 提供的两台 <code>*.ns.cloudflare.com</code>，等待激活为 Active。</li>
+      <li><b>二选一接入方式</b>：
+        <ul>
+          <li><b>接法 B1（推荐省心 · Worker 自定义域 Custom Domain）</b>：保持方案 A 的 KV 自动同步不变，打开 Worker → <b>Settings → Domains & Routes → Add → Custom Domain</b> 填入如 <code>api.你的免费域名</code>。朋友以后写死 <code>https://api.你的免费域名/v1</code>，既摆脱 <code>workers.dev</code> 限制，又不用配本地隧道 JSON。</li>
+          <li><b>接法 B2（最稳 · Cloudflare Named Tunnel 固定隧道，不用 KV）</b>：在 Cloudflare <b>Zero Trust → Networks → Tunnels</b> 创建隧道，下载 <code>config.yml</code> 与 <code>&lt;UUID&gt;.json</code> 放到 <code>cloudflared/</code> 并配置 <code>admin.&lt;域名&gt;</code> 与 <code>*.&lt;域名&gt;</code> 指向 <code>http://127.0.0.1:3001</code>，并在 <code>.env</code> 设置 <code>RELAY_DOMAIN</code> 与 <code>GATEWAY_DOMAIN_SUFFIX=.你的免费域名</code>。重启彻底不再走临时隧道。</li>
+        </ul>
+      </li>
+    </ol>
+  </div>
+</div>
+<script>
+try {
+  const saved = JSON.parse(localStorage.getItem('egg_admin_appearance_v1') || '{}');
+  if (saved && saved.mode === 'dark') document.documentElement.setAttribute('data-theme', 'dark');
+} catch {}
+function cp(id, btn) {
+  const text = document.getElementById(id)?.textContent || '';
+  navigator.clipboard.writeText(text).then(() => {
+    const old = btn.textContent;
+    btn.textContent = '已复制';
+    setTimeout(() => { btn.textContent = old; }, 1400);
+  });
+}
+</script>
+</body>
+</html>"""
+
+
+@app.get("/__gateway/guide/cf-worker")
+async def cf_worker_guide_page(request: Request) -> Response:
+    if not _is_admin_entry(request):
+        return JSONResponse({"error": "not found"}, status_code=404)
+    if not _admin_cookie_ok(request):
+        return RedirectResponse(url="/login", status_code=302)
+    return HTMLResponse(CF_WORKER_GUIDE_HTML, headers={"Cache-Control": "no-store"})
 
 
 
@@ -4087,7 +4298,22 @@ async def api_token_list(request: Request) -> Any:
     deny = _require_admin_api(request)
     if deny is not None:
         return deny
-    return {"success": True, "data": {"items": token_store.list_all()}}
+    items = []
+    for it in token_store.list_all():
+        enriched = dict(it)
+        full_k = "sk-" + str(it.get("key") or "")
+        eff = quota_store.resolve_key_rate_limits(it)
+        enriched["effective_limits"] = eff
+        enriched["inflight"] = _key_inflight_count(full_k)
+        enriched["recent_requests"] = _key_recent_count(full_k, int(eff["rate_limit_window"]))
+        items.append(enriched)
+    return {
+        "success": True,
+        "data": {
+            "items": items,
+            "key_rate_defaults": quota_store.get_key_rate_defaults(),
+        },
+    }
 
 
 @app.post("/api/token/")
@@ -4113,6 +4339,9 @@ async def api_token_create(request: Request) -> Any:
         expires_at=expires_at,
         expire_action=expire_action,
         allow_web_search=allow_web_search,
+        max_concurrency=body_dict.get("max_concurrency"),
+        rate_limit_count=body_dict.get("rate_limit_count"),
+        rate_limit_window=body_dict.get("rate_limit_window"),
     )
     _TOKEN_IDX_CACHE["at"] = 0.0
     return {"success": True, "data": item}
@@ -4135,6 +4364,12 @@ def _apply_token_settings(token_id: int, body: dict[str, Any]) -> dict[str, Any]
         kwargs["allow_web_search"] = body.get("allow_web_search")
     if "status" in body and isinstance(body.get("status"), int):
         kwargs["status"] = body.get("status")
+    if "max_concurrency" in body:
+        kwargs["max_concurrency"] = body.get("max_concurrency")
+    if "rate_limit_count" in body:
+        kwargs["rate_limit_count"] = body.get("rate_limit_count")
+    if "rate_limit_window" in body:
+        kwargs["rate_limit_window"] = body.get("rate_limit_window")
     if "reset_timer" in body:
         kwargs["reset_timer"] = bool(body.get("reset_timer"))
     return token_store.update(token_id, **kwargs)
@@ -4257,6 +4492,386 @@ def _strip_search_tools_from_body(body: bytes) -> bytes:
         return body
 
 
+_KEY_LIMIT_LOCK = threading.Lock()
+_KEY_INFLIGHT: dict[str, int] = {}
+_KEY_WINDOW_HITS: dict[str, deque[float]] = {}
+_MAX_KEY_WINDOW_HITS = 20000
+
+
+def _reset_key_limits_for_test() -> None:
+    with _KEY_LIMIT_LOCK:
+        _KEY_INFLIGHT.clear()
+        _KEY_WINDOW_HITS.clear()
+
+
+def _prune_key_hits(q: deque[float], cutoff: float) -> None:
+    while q and q[0] <= cutoff:
+        q.popleft()
+    while len(q) > _MAX_KEY_WINDOW_HITS:
+        q.popleft()
+
+
+def _key_inflight_count(api_key: str) -> int:
+    kid = quota_store.key_id(api_key)
+    with _KEY_LIMIT_LOCK:
+        return _KEY_INFLIGHT.get(kid, 0)
+
+
+def _key_recent_count(api_key: str, window_sec: int = 60, *, now: float | None = None) -> int:
+    kid = quota_store.key_id(api_key)
+    cur_ts = time.monotonic() if now is None else float(now)
+    cutoff = cur_ts - max(1, int(window_sec))
+    with _KEY_LIMIT_LOCK:
+        q = _KEY_WINDOW_HITS.get(kid)
+        if not q:
+            return 0
+        _prune_key_hits(q, cur_ts - max(60, int(window_sec)))
+        return sum(1 for ts in q if ts > cutoff)
+
+
+def _try_acquire_key_limit(
+    api_key: str,
+    tok: dict[str, Any] | None,
+    *,
+    now: float | None = None,
+) -> tuple[bool, str, int]:
+    """原子检查并占用单 Key 并发槽与滑动时间窗频率额度；超限返回 (False, 报错, retry_after)。"""
+    eff = quota_store.resolve_key_rate_limits(tok)
+    max_conc = int(eff["max_concurrency"])
+    rate_cnt = int(eff["rate_limit_count"])
+    rate_win = int(eff["rate_limit_window"])
+    kid = quota_store.key_id(api_key)
+    cur_ts = time.monotonic() if now is None else float(now)
+    retain_win = max(60, rate_win)
+
+    with _KEY_LIMIT_LOCK:
+        cur_inflight = _KEY_INFLIGHT.get(kid, 0)
+        if max_conc > 0 and cur_inflight >= max_conc:
+            return (
+                False,
+                f"当前 API 密钥并发已达上限（{cur_inflight}/{max_conc}），请稍后重试。",
+                1,
+            )
+
+        q = _KEY_WINDOW_HITS.setdefault(kid, deque())
+        _prune_key_hits(q, cur_ts - retain_win)
+        if rate_cnt > 0:
+            cutoff = cur_ts - rate_win
+            hits_cnt = 0
+            earliest: float | None = None
+            for ts in q:
+                if ts > cutoff:
+                    if earliest is None:
+                        earliest = ts
+                    hits_cnt += 1
+            if hits_cnt >= rate_cnt and earliest is not None:
+                retry_after = max(1, int(math.ceil(earliest + rate_win - cur_ts)))
+                return (
+                    False,
+                    f"当前 API 密钥请求过于频繁（{rate_win} 秒内限 {rate_cnt} 次），请 {retry_after} 秒后重试。",
+                    retry_after,
+                )
+
+        _KEY_INFLIGHT[kid] = cur_inflight + 1
+        q.append(cur_ts)
+        return True, "", 0
+
+
+def _release_key_concurrency(api_key: str) -> None:
+    kid = quota_store.key_id(api_key)
+    with _KEY_LIMIT_LOCK:
+        cur = _KEY_INFLIGHT.get(kid, 0)
+        if cur <= 1:
+            _KEY_INFLIGHT.pop(kid, None)
+        else:
+            _KEY_INFLIGHT[kid] = cur - 1
+
+
+def _make_once_releaser(api_key: str) -> Callable[[], None]:
+    lock = threading.Lock()
+    done = False
+
+    def _release() -> None:
+        nonlocal done
+        with lock:
+            if done:
+                return
+            done = True
+        _release_key_concurrency(api_key)
+
+    return _release
+
+
+class _GuardedStreamingResponse(StreamingResponse):
+    """确保流式响应在结束、报错或客户端尚未消费首包就断开时也能释放并发槽。"""
+
+    def __init__(self, *args: Any, on_finish: Callable[[], None] | None = None, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self._on_finish = on_finish
+
+    async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            if self._on_finish is not None:
+                self._on_finish()
+
+
+@app.get("/__gateway/token-rate-defaults")
+async def gateway_token_rate_defaults_get(request: Request) -> Response:
+    deny = _require_admin_api(request)
+    if deny is not None:
+        return deny
+    return JSONResponse({"success": True, **quota_store.get_key_rate_defaults()})
+
+
+@app.post("/__gateway/token-rate-defaults")
+async def gateway_token_rate_defaults_set(request: Request) -> Response:
+    deny = _require_admin_api(request)
+    if deny is not None:
+        return deny
+    try:
+        body = await request.json()
+    except Exception:
+        return JSONResponse({"success": False, "message": "请求格式错误"}, status_code=400)
+    if not isinstance(body, dict):
+        return JSONResponse({"success": False, "message": "请求格式错误"}, status_code=400)
+    try:
+        conc = int(body.get("max_concurrency", 0) or 0) if "max_concurrency" in body else None
+        cnt = int(body.get("rate_limit_count", 0) or 0) if "rate_limit_count" in body else None
+        win = int(body.get("rate_limit_window", 60) or 60) if "rate_limit_window" in body else None
+    except (ValueError, TypeError):
+        return JSONResponse({"success": False, "message": "并发与限流参数必须是整数"}, status_code=400)
+    saved = quota_store.set_key_rate_defaults(
+        max_concurrency=conc,
+        rate_limit_count=cnt,
+        rate_limit_window=win,
+    )
+    return JSONResponse({"success": True, **saved})
+
+
+_INSTABOX_PROC: subprocess.Popen[bytes] | None = None
+_INSTABOX_LOCK = threading.Lock()
+_INSTABOX_LAST_ERR = ""
+
+
+def _instabox_script_path() -> Path | None:
+    cand = Path(__file__).resolve().parent.parent / "keeper" / "instabox_scheduler.py"
+    return cand if cand.is_file() else None
+
+
+def _mask_secret(raw: str) -> str:
+    s = (raw or "").strip()
+    if not s:
+        return ""
+    if len(s) <= 8:
+        return "****"
+    return s[:4] + "****" + s[-4:]
+
+
+def _stop_instabox_scheduler() -> None:
+    global _INSTABOX_PROC
+    with _INSTABOX_LOCK:
+        proc = _INSTABOX_PROC
+        _INSTABOX_PROC = None
+    if proc is not None:
+        _terminate_proc(proc)
+
+
+def _validate_instabox_times(raw: str) -> list[str]:
+    parts = [p.strip() for p in (raw or "").split(",") if p.strip()]
+    if not parts:
+        raise ValueError("固定时刻表不能为空（示例：00:00,06:00,12:00,18:00）")
+    cleaned: list[str] = []
+    for p in parts:
+        m = re.fullmatch(r"(\d{1,2}):(\d{2})", p)
+        if not m:
+            raise ValueError(f"无效时刻「{p}」，请用 24 小时制 HH:MM（例如 00:00,06:00,12:00,18:00）")
+        h, mm = int(m.group(1)), int(m.group(2))
+        if not (0 <= h <= 23 and 0 <= mm <= 59):
+            raise ValueError(f"时刻超出范围「{p}」")
+        fmt = f"{h:02d}:{mm:02d}"
+        if fmt not in cleaned:
+            cleaned.append(fmt)
+    return sorted(cleaned)
+
+
+def _validate_instabox_interval(raw: str) -> str:
+    text = (raw or "").strip()
+    m = re.fullmatch(r"(\d+)\s*([smhd]?)", text, re.IGNORECASE)
+    if not m or int(m.group(1)) <= 0:
+        raise ValueError(f"无效间隔「{text}」，示例：6h、4h、360m、21600s")
+    return f"{int(m.group(1))}{(m.group(2) or 's').lower()}"
+
+
+def _sync_instabox_scheduler_proc(*, restart_if_running: bool = False) -> dict[str, Any]:
+    global _INSTABOX_PROC, _INSTABOX_LAST_ERR
+    cfg = quota_store.get_instabox_scheduler_raw()
+    env_key = (os.getenv("INSTABOX_API_KEY") or "").strip()
+    env_mid = (os.getenv("INSTABOX_MACHINE_ID") or "").strip()
+    eff_key = cfg.get("api_key") or ("" if env_key.startswith(("ibk_your_", "your_")) else env_key)
+    eff_mid = cfg.get("machine_id") or ("" if env_mid.startswith(("m_your_", "your_")) else env_mid)
+    script = _instabox_script_path()
+    enabled = bool(cfg.get("enabled"))
+
+    with _INSTABOX_LOCK:
+        proc = _INSTABOX_PROC
+        alive = proc is not None and proc.poll() is None
+        if not enabled:
+            if proc is not None:
+                _INSTABOX_PROC = None
+                _terminate_proc(proc)
+            _INSTABOX_LAST_ERR = ""
+            alive = False
+        elif restart_if_running and proc is not None:
+            _INSTABOX_PROC = None
+            _terminate_proc(proc)
+            alive = False
+
+        if enabled and not alive and script is not None and eff_key and eff_mid:
+            child_env = os.environ.copy()
+            child_env["INSTABOX_SCHEDULER_ENABLED"] = "1"
+            child_env["INSTABOX_API_KEY"] = eff_key
+            child_env["INSTABOX_MACHINE_ID"] = eff_mid
+            if cfg.get("schedule_tz"):
+                child_env["INSTABOX_SCHEDULE_TZ"] = str(cfg["schedule_tz"])
+            if cfg.get("mode") == "interval":
+                child_env["INSTABOX_RESTART_INTERVAL"] = str(cfg.get("restart_interval") or "6h")
+                child_env["INSTABOX_RESTART_TIMES"] = ""
+            else:
+                child_env["INSTABOX_RESTART_INTERVAL"] = ""
+                child_env["INSTABOX_RESTART_TIMES"] = str(
+                    cfg.get("restart_times") or "00:00,06:00,12:00,18:00"
+                )
+            try:
+                _INSTABOX_PROC = subprocess.Popen(
+                    [sys.executable, str(script)],
+                    cwd=str(script.parent.parent),
+                    env=child_env,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    **_win_hidden_kwargs(),
+                )
+                _INSTABOX_LAST_ERR = ""
+                proc = _INSTABOX_PROC
+                alive = True
+            except Exception as exc:  # noqa: BLE001
+                _INSTABOX_LAST_ERR = f"启动调度进程失败: {exc}"
+                proc = None
+                alive = False
+
+    if not enabled:
+        status_note = "默认关闭（按需手动开启；常规空闲 30 分钟休眠无冷却，免费单次上限 480 分钟 / 8 小时）"
+    elif alive:
+        status_note = f"后台定时重启守护运行中（PID {proc.pid}）"
+    elif not eff_key or not eff_mid:
+        status_note = "已开启偏好，请配置 InstaBox API Key 与实例 ID 后即可激活后台定时拉起"
+    elif script is None:
+        status_note = "已开启偏好（当前部署包不含本地 keeper 脚本；请在宿主机 .env 设 INSTABOX_SCHEDULER_ENABLED=1 运行 start-relay.ps1）"
+    else:
+        status_note = _INSTABOX_LAST_ERR or "已开启，等待触发"
+
+    return {
+        "enabled": enabled,
+        "mode": cfg.get("mode") or "times",
+        "restart_times": cfg.get("restart_times") or "00:00,06:00,12:00,18:00",
+        "restart_interval": cfg.get("restart_interval") or "6h",
+        "schedule_tz": cfg.get("schedule_tz") or "",
+        "machine_id": eff_mid,
+        "has_api_key": bool(eff_key),
+        "api_key_masked": _mask_secret(eff_key),
+        "script_available": script is not None,
+        "running": alive,
+        "pid": proc.pid if (proc is not None and alive) else None,
+        "status_note": status_note,
+        "last_error": _INSTABOX_LAST_ERR,
+    }
+
+
+@app.get("/__gateway/instabox-scheduler")
+async def gateway_instabox_scheduler_get(request: Request) -> Response:
+    deny = _require_admin_api(request)
+    if deny is not None:
+        return deny
+    return JSONResponse({"success": True, **_sync_instabox_scheduler_proc(restart_if_running=False)})
+
+
+@app.post("/__gateway/instabox-scheduler")
+async def gateway_instabox_scheduler_set(request: Request) -> Response:
+    deny = _require_admin_api(request)
+    if deny is not None:
+        return deny
+    try:
+        body = await request.json()
+    except Exception:
+        return JSONResponse({"success": False, "message": "请求格式错误"}, status_code=400)
+    if not isinstance(body, dict):
+        return JSONResponse({"success": False, "message": "请求格式错误"}, status_code=400)
+    patch: dict[str, Any] = {}
+    if "enabled" in body:
+        patch["enabled"] = bool(body["enabled"])
+    if "mode" in body:
+        m = str(body["mode"] or "times").strip().lower()
+        if m not in ("times", "interval"):
+            return JSONResponse({"success": False, "message": "mode 仅支持 times 或 interval"}, status_code=400)
+        patch["mode"] = m
+    try:
+        if "restart_times" in body and body["restart_times"] is not None:
+            rt = str(body["restart_times"]).strip()
+            if rt:
+                patch["restart_times"] = ",".join(_validate_instabox_times(rt))
+        if "restart_interval" in body and body["restart_interval"] is not None:
+            ri = str(body["restart_interval"]).strip()
+            if ri:
+                patch["restart_interval"] = _validate_instabox_interval(ri)
+    except ValueError as exc:
+        return JSONResponse({"success": False, "message": str(exc)}, status_code=400)
+    for k in ("schedule_tz", "machine_id", "api_key"):
+        if k in body and body[k] is not None:
+            patch[k] = str(body[k]).strip()
+
+    quota_store.set_instabox_scheduler(patch)
+    state = _sync_instabox_scheduler_proc(restart_if_running=True)
+    return JSONResponse({"success": True, **state})
+
+
+@app.post("/__gateway/instabox-scheduler/run-once")
+async def gateway_instabox_scheduler_run_once(request: Request) -> Response:
+    deny = _require_admin_api(request)
+    if deny is not None:
+        return deny
+    cfg = quota_store.get_instabox_scheduler_raw()
+    env_key = (os.getenv("INSTABOX_API_KEY") or "").strip()
+    env_mid = (os.getenv("INSTABOX_MACHINE_ID") or "").strip()
+    eff_key = cfg.get("api_key") or ("" if env_key.startswith(("ibk_your_", "your_")) else env_key)
+    eff_mid = cfg.get("machine_id") or ("" if env_mid.startswith(("m_your_", "your_")) else env_mid)
+    if not eff_key or not eff_mid:
+        return JSONResponse(
+            {"success": False, "message": "请先配置 InstaBox API Key 与实例 ID (m_...)"},
+            status_code=400,
+        )
+    root_dir = str(Path(__file__).resolve().parent.parent)
+    if root_dir not in sys.path:
+        sys.path.insert(0, root_dir)
+    try:
+        from keeper import instabox_scheduler as _ib_sched  # type: ignore
+
+        proxy_url = (os.getenv("RELAY_PROXY_URL") or "").strip() or None
+
+        def _do_once():
+            with httpx.Client(proxy=proxy_url, timeout=20.0) as hc:
+                return _ib_sched.restart_and_boot_relay(
+                    hc,
+                    api_key=eff_key,
+                    machine_id=eff_mid,
+                )
+
+        m = await asyncio.to_thread(_do_once)
+        return JSONResponse({"success": True, "machine_id": eff_mid, "state": m.get("state")})
+    except Exception as exc:  # noqa: BLE001
+        return JSONResponse({"success": False, "message": f"触发失败: {exc}"}, status_code=502)
+
+
 @app.delete("/api/token/{token_id}")
 async def api_token_delete(request: Request, token_id: int) -> Any:
     deny = _require_admin_api(request)
@@ -4326,43 +4941,85 @@ MY_QUOTA_HTML = """<!doctype html>
 <meta name="viewport" content="width=device-width,initial-scale=1" />
 <title>我的额度查询 - Egg Relay</title>
 <style>
+  :root {
+    --bg: #f5f7fa; --card: #fff; --border: #e5e7eb; --text: #111827; --muted: #6b7280;
+    --brand: #2563eb; --input-bg: #fff; --input-bd: #d1d5db;
+    --ok-bg: #dcfce7; --ok-fg: #166534; --warn-bg: #fef3c7; --warn-fg: #92400e;
+    --err-bg: #fee2e2; --err-fg: #991b1b; --info-bg: #eff6ff; --info-fg: #1d4ed8;
+    --badge-bg: #f3f4f6; --badge-fg: #374151;
+  }
+  :root[data-theme="dark"] {
+    color-scheme: dark;
+    --bg: #0b1120; --card: #111827; --border: #283548; --text: #f1f5f9; --muted: #94a3b8;
+    --input-bg: #0f172a; --input-bd: #334155;
+    --ok-bg: rgba(16,185,129,.16); --ok-fg: #6ee7b7; --warn-bg: rgba(245,158,11,.16); --warn-fg: #fcd34d;
+    --err-bg: rgba(239,68,68,.16); --err-fg: #fca5a5; --info-bg: rgba(59,130,246,.16); --info-fg: #93c5fd;
+    --badge-bg: #1e293b; --badge-fg: #cbd5e1;
+  }
   * { box-sizing: border-box; }
-  body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background: #f5f7fa; color: #111827; padding: 28px 16px; }
+  body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background: var(--bg); color: var(--text); padding: 28px 16px; }
   .wrap { max-width: 780px; margin: 0 auto; }
-  .card { background: #fff; border: 1px solid #e5e7eb; border-radius: 14px; padding: 18px 20px; margin-bottom: 16px; }
+  .card { background: var(--card); border: 1px solid var(--border); border-radius: 14px; padding: 18px 20px; margin-bottom: 16px; }
+  .hd-row { display: flex; justify-content: space-between; align-items: flex-start; gap: 12px; }
   h1 { margin: 0 0 6px; font-size: 20px; }
-  .sub { color: #6b7280; font-size: 13px; margin-bottom: 16px; }
+  .sub { color: var(--muted); font-size: 13px; margin-bottom: 16px; }
   .row { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; }
-  input { flex: 1; min-width: 240px; padding: 10px 12px; border: 1px solid #d1d5db; border-radius: 9px; font-size: 14px; font-family: ui-monospace, monospace; }
-  button { padding: 10px 18px; border-radius: 9px; border: 0; background: #2563eb; color: #fff; font-size: 14px; font-weight: 600; cursor: pointer; }
+  input { flex: 1; min-width: 240px; padding: 10px 12px; border: 1px solid var(--input-bd); border-radius: 9px; font-size: 14px; font-family: ui-monospace, monospace; background: var(--input-bg); color: var(--text); }
+  button { padding: 10px 18px; border-radius: 9px; border: 0; background: var(--brand); color: #fff; font-size: 14px; font-weight: 600; cursor: pointer; }
+  button.ghost { padding: 6px 12px; font-size: 12px; background: var(--badge-bg); color: var(--text); border: 1px solid var(--border); }
   button:disabled { opacity: .6; cursor: default; }
   table { width: 100%; border-collapse: collapse; font-size: 13px; margin-top: 10px; }
-  th, td { padding: 9px 10px; border-bottom: 1px solid #e5e7eb; text-align: left; }
-  th { color: #6b7280; font-weight: 600; font-size: 12px; }
+  th, td { padding: 9px 10px; border-bottom: 1px solid var(--border); text-align: left; }
+  th { color: var(--muted); font-weight: 600; font-size: 12px; }
   .mono { font-family: ui-monospace, monospace; font-size: 12px; }
   .tag { display: inline-block; padding: 2px 8px; border-radius: 6px; font-size: 12px; font-weight: 600; }
-  .ok { background: #dcfce7; color: #166534; }
-  .warn { background: #fef3c7; color: #92400e; }
-  .err { background: #fee2e2; color: #991b1b; }
+  .ok { background: var(--ok-bg); color: var(--ok-fg); }
+  .warn { background: var(--warn-bg); color: var(--warn-fg); }
+  .err { background: var(--err-bg); color: var(--err-fg); }
+  .info { background: var(--info-bg); color: var(--info-fg); }
+  .muted-badge { background: var(--badge-bg); color: var(--badge-fg); }
   .hidden { display: none; }
 </style>
 </head>
 <body>
 <div class="wrap">
   <div class="card">
-    <h1>我的 API 额度查询</h1>
-    <div class="sub">输入你自己的 sk- 密钥，查看剩余调用次数、联网搜索权限与模型冷却状态</div>
+    <div class="hd-row">
+      <div>
+        <h1>我的 API 额度查询</h1>
+        <div class="sub">输入你自己的 sk- 密钥，查看剩余调用次数、联网搜索权限与模型冷却状态</div>
+      </div>
+      <button type="button" id="btn-my-theme" class="ghost">🌙 暗夜</button>
+    </div>
     <form id="f" class="row">
       <input id="k" type="password" placeholder="粘贴你的 sk-... 密钥" autocomplete="off" />
       <button id="btn" type="submit">查询额度</button>
     </form>
-    <div id="msg" style="margin-top:10px;font-size:13px;color:#dc2626"></div>
+    <div id="msg" style="margin-top:10px;font-size:13px;color:#ef4444"></div>
   </div>
   <div id="res" class="card hidden"></div>
 </div>
 <script>
 const $ = (id) => document.getElementById(id);
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const MY_THEME_KEY = 'egg_relay_quota_theme';
+function applyMyTheme(mode) {
+  const m = mode === 'dark' ? 'dark' : 'light';
+  document.documentElement.setAttribute('data-theme', m);
+  const b = $('btn-my-theme');
+  if (b) b.textContent = m === 'dark' ? '☀️ 白天' : '🌙 暗夜';
+}
+(() => {
+  let saved = '';
+  try { saved = localStorage.getItem(MY_THEME_KEY) || ''; } catch {}
+  if (!saved && window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches) saved = 'dark';
+  applyMyTheme(saved || 'light');
+  $('btn-my-theme')?.addEventListener('click', () => {
+    const next = document.documentElement.getAttribute('data-theme') === 'dark' ? 'light' : 'dark';
+    applyMyTheme(next);
+    try { localStorage.setItem(MY_THEME_KEY, next); } catch {}
+  });
+})();
 $('f').addEventListener('submit', async (e) => {
   e.preventDefault();
   const key = $('k').value.trim();
@@ -4387,10 +5044,14 @@ $('f').addEventListener('submit', async (e) => {
       const actMap = {delete: '到期删除', rotate_key: '到期换密', renew_quota: '到期刷新配额'};
       return `${dt.getFullYear()}-${p(dt.getMonth()+1)}-${p(dt.getDate())} ${p(dt.getHours())}:${p(dt.getMinutes())} (${actMap[d.expire_action] || '到期失效'})`;
     })();
+    const rl = d.rate_limits || {};
+    const rlParts = [];
+    rlParts.push(rl.max_concurrency > 0 ? `并发 ${rl.inflight ?? 0}/${rl.max_concurrency}` : '并发不限');
+    if (rl.rate_limit_count > 0) rlParts.push(`${rl.rate_limit_window || 60}s 内限 ${rl.rate_limit_count} 次 (近窗已用 ${rl.recent_requests ?? 0})`);
     $('res').innerHTML = `
       <div class="row" style="justify-content:space-between;margin-bottom:10px">
-        <div><b>${esc(d.name)}</b> <span class="tag ${d.allow_web_search ? 'ok' : 'warn'}">${d.allow_web_search ? '允许联网搜索' : '禁止联网搜索'}</span> <span class="tag" style="background:#eff6ff;color:#1d4ed8">${esc(expText)}</span></div>
-        <div style="font-size:12px;color:#6b7280">累计请求 ${esc(st.total ?? 0)} · 成功 ${esc(st.ok ?? 0)} · Token ${esc(st.total_tokens ?? 0)}</div>
+        <div><b>${esc(d.name)}</b> <span class="tag ${d.allow_web_search ? 'ok' : 'warn'}">${d.allow_web_search ? '允许联网搜索' : '禁止联网搜索'}</span> <span class="tag info">${esc(expText)}</span> <span class="tag muted-badge">${esc(rlParts.join(' · '))}</span></div>
+        <div style="font-size:12px;color:var(--muted)">累计请求 ${esc(st.total ?? 0)} · 成功 ${esc(st.ok ?? 0)} · Token ${esc(st.total_tokens ?? 0)}</div>
       </div>
       <table>
         <thead><tr><th>模型</th><th>已用</th><th>上限</th><th>剩余</th><th>状态</th></tr></thead>
@@ -4468,6 +5129,12 @@ async def my_quota_api(request: Request) -> Response:
         if exp_ts
         else "永久有效"
     )
+    eff_rl = quota_store.resolve_key_rate_limits(tok)
+    eff_rl_payload = {
+        **eff_rl,
+        "inflight": _key_inflight_count(key),
+        "recent_requests": _key_recent_count(key, int(eff_rl["rate_limit_window"])),
+    }
     return JSONResponse(
         {
             "success": True,
@@ -4476,6 +5143,7 @@ async def my_quota_api(request: Request) -> Response:
             "expires_at": exp_ts,
             "ttl_seconds": tok.get("ttl_seconds"),
             "expire_action": exp_action,
+            "rate_limits": eff_rl_payload,
             "stats": st,
             **summary,
         }
@@ -4501,12 +5169,20 @@ async def _serve_quota_query_model(
         if exp_ts
         else "永久有效"
     )
+    eff_rl = quota_store.resolve_key_rate_limits(tok)
+    conc_txt = f"{eff_rl['max_concurrency']} 并发" if eff_rl["max_concurrency"] > 0 else "并发不限"
+    win_txt = (
+        f"每 {eff_rl['rate_limit_window']} 秒最多 {eff_rl['rate_limit_count']} 次"
+        if eff_rl["rate_limit_count"] > 0
+        else "时间窗频率不限"
+    )
     def_q = summary.get("default", 0)
     def_text = "不限" if def_q == quota_store.UNLIMITED else f"{def_q} 次"
     lines = [
         f"**密钥：{name}**",
         f"- 联网搜索权限：{search_flag}",
         f"- 有效期：{exp_line}",
+        f"- 并发与频率限制：{conc_txt} · {win_txt}",
         f"- 默认每模型上限：{def_text}",
         f"- 累计调用：{st.get('total', 0)} 次（成功 {st.get('ok', 0)} 次，总 Token {st.get('total_tokens', 0)}）",
         "",
@@ -4775,13 +5451,28 @@ async def proxy(request: Request, path: str) -> Response:
     headers = _upstream_headers(headers)
     model = _model_of(body) if is_chat else ""
 
-    # ---------- 非 chat 路径：纯透传 ----------
+    # ---------- 非 chat 路径：纯透传（POST 类生成路径同样受单 Key 并发/频率限制保护） ----------
     if not is_chat:
         _stats["passthrough"] += 1
+        need_pt_limit = method == "POST" and _verified_tok is not None and bool(api_key)
+        pt_release: Callable[[], None] | None = None
+        if need_pt_limit:
+            ok_rl, rl_msg, rl_retry = _try_acquire_key_limit(api_key, _verified_tok)
+            if not ok_rl:
+                return _oa_error(
+                    429,
+                    rl_msg,
+                    "rate_limit_error",
+                    extra_headers={"Retry-After": str(rl_retry)},
+                )
+            pt_release = _make_once_releaser(api_key)
         try:
             resp = await _client.request(method, url, headers=headers, content=body)
         except Exception as exc:  # noqa: BLE001
             return _oa_error(502, f"网关连接上游失败，请稍后重试（{str(exc)[:100]}）", "api_error")
+        finally:
+            if pt_release is not None:
+                pt_release()
 
         return Response(
             content=resp.content,
@@ -4867,31 +5558,61 @@ async def proxy(request: Request, path: str) -> Response:
                 extra_headers={"X-Gateway-Quota-Used": str(used), "X-Gateway-Quota-Limit": str(quota)},
             )
 
+    # ---------- 单 Key 并发上限与时间窗频率限制（超限快速返回 429） ----------
+    key_release: Callable[[], None] | None = None
+    if _verified_tok is not None and api_key:
+        ok_rl, rl_msg, rl_retry = _try_acquire_key_limit(api_key, _verified_tok)
+        if not ok_rl:
+            log_store.record(
+                key_id=_kid, key_name=_kname, model=model,
+                status=429, duration_ms=(time.time() - _t0) * 1000,
+                error_type="rate_limit_error",
+                error_message=rl_msg,
+            )
+            return _oa_error(
+                429,
+                rl_msg,
+                "rate_limit_error",
+                extra_headers={"Retry-After": str(rl_retry)},
+            )
+        key_release = _make_once_releaser(api_key)
+
     # ---------- 流式：透传 + SSE 注释心跳 + 收集正文 ----------
     if wants_stream:
         _stats["keepalive_stream"] += 1
-        return StreamingResponse(
-            _sse_with_ping(
-                method, url, headers, body, api_key, model, _kid, _kname, _t0,
-            ),
-            media_type="text/event-stream",
-            headers={
-                "Cache-Control": "no-cache",
-                "X-Accel-Buffering": "no",
-                "X-Gateway-Mode": "sse-ping",
-            },
-        )
+        try:
+            return _GuardedStreamingResponse(
+                _sse_with_ping(
+                    method, url, headers, body, api_key, model, _kid, _kname, _t0,
+                    on_finish=key_release,
+                ),
+                on_finish=key_release,
+                media_type="text/event-stream",
+                headers={
+                    "Cache-Control": "no-cache",
+                    "X-Accel-Buffering": "no",
+                    "X-Gateway-Mode": "sse-ping",
+                },
+            )
+        except Exception:
+            if key_release is not None:
+                key_release()
+            raise
 
     # ---------- 非流式：先直等 GRACE，超时转 "\\n" 保活 ----------
     task = asyncio.create_task(_client.request(method, url, headers=headers, content=body))
+    handed_to_stream = False
     try:
         resp = await asyncio.wait_for(asyncio.shield(task), GRACE)
     except asyncio.TimeoutError:
         _stats["keepalive_nonstream"] += 1
-        return StreamingResponse(
+        handed_to_stream = True
+        return _GuardedStreamingResponse(
             _newline_keepalive(
                 task, api_key, model, body, _kid, _kname, _t0,
+                on_finish=key_release,
             ),
+            on_finish=key_release,
             media_type="application/json",
             headers={
                 "Cache-Control": "no-cache",
@@ -4903,6 +5624,9 @@ async def proxy(request: Request, path: str) -> Response:
         if not task.done():
             task.cancel()
         raise
+    finally:
+        if not handed_to_stream and key_release is not None:
+            key_release()
 
     out_body = resp.content
     usage = _save_from_response(api_key, model, resp, body, is_stream=False, content=out_body)
@@ -4979,6 +5703,7 @@ def _save_from_response(
 async def _newline_keepalive(
     task: "asyncio.Task[httpx.Response]", api_key: str, model: str, body: bytes,
     kid: str = "", kname: str = "", t0: float = 0.0, *, segmented: bool = False,
+    on_finish: Callable[[], None] | None = None,
 ):
     """上游慢时用换行撑住连接，最后一次性补上完整 JSON，并顺手存缓存与日志。"""
     resp: httpx.Response | None = None
@@ -5048,6 +5773,8 @@ async def _newline_keepalive(
                 error_message=err_msg,
                 usage=usage,
             )
+        if on_finish is not None:
+            on_finish()
 
 
 async def _sse_with_ping(
@@ -5055,6 +5782,7 @@ async def _sse_with_ping(
     api_key: str, model: str,
     kid: str = "", kname: str = "", t0: float = 0.0,
     unwrapper: Any | None = None,
+    on_finish: Callable[[], None] | None = None,
 ):
     """透传上游 SSE，等待期间插心跳；结束后把累计正文存进缓存。
 
@@ -5208,6 +5936,8 @@ async def _sse_with_ping(
                         _stats["cache_saved"] += 1
                     except Exception:
                         pass
+        if on_finish is not None:
+            on_finish()
 
 
 if __name__ == "__main__":

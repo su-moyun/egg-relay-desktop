@@ -87,13 +87,98 @@ def _base_model(model: str) -> str:
     return text
 
 
+def _env_nonneg_int(name: str, default: int) -> int:
+    raw = (os.getenv(name) or "").strip()
+    if not raw:
+        return default
+    try:
+        return max(0, int(raw))
+    except ValueError:
+        return default
+
+
+def _default_key_rate_defaults() -> dict[str, int]:
+    return {
+        "max_concurrency": _env_nonneg_int("GATEWAY_KEY_MAX_CONCURRENCY", 0),
+        "rate_limit_count": _env_nonneg_int("GATEWAY_KEY_RATE_LIMIT_COUNT", 0),
+        "rate_limit_window": max(1, _env_nonneg_int("GATEWAY_KEY_RATE_LIMIT_WINDOW", 60)),
+    }
+
+
+def _normalize_key_rate_defaults(raw: object) -> dict[str, int]:
+    base = _default_key_rate_defaults()
+    if not isinstance(raw, dict):
+        return base
+    for k in ("max_concurrency", "rate_limit_count"):
+        v = raw.get(k)
+        if v is not None and not isinstance(v, bool):
+            try:
+                base[k] = max(0, int(v))
+            except (ValueError, TypeError):
+                pass
+    w = raw.get("rate_limit_window")
+    if w is not None and not isinstance(w, bool):
+        try:
+            base["rate_limit_window"] = max(1, int(w))
+        except (ValueError, TypeError):
+            pass
+    return base
+
+
+def _default_instabox_scheduler() -> dict[str, Any]:
+    env_enabled = (os.getenv("INSTABOX_SCHEDULER_ENABLED") or "0").strip().lower() in {
+        "1",
+        "true",
+        "yes",
+        "on",
+    }
+    env_times = (os.getenv("INSTABOX_RESTART_TIMES") or "").strip() or "00:00,06:00,12:00,18:00"
+    env_interval = (os.getenv("INSTABOX_RESTART_INTERVAL") or "").strip()
+    return {
+        "enabled": env_enabled,
+        "mode": "interval" if env_interval else "times",
+        "restart_times": env_times,
+        "restart_interval": env_interval or "6h",
+        "schedule_tz": (os.getenv("INSTABOX_SCHEDULE_TZ") or "").strip(),
+        "machine_id": (os.getenv("INSTABOX_MACHINE_ID") or "").strip(),
+        "api_key": "",
+    }
+
+
+def _normalize_instabox_scheduler(raw: object) -> dict[str, Any]:
+    base = _default_instabox_scheduler()
+    if not isinstance(raw, dict):
+        return base
+    if "enabled" in raw and isinstance(raw.get("enabled"), bool):
+        base["enabled"] = bool(raw["enabled"])
+    mode = str(raw.get("mode") or "").strip().lower()
+    if mode in ("times", "interval"):
+        base["mode"] = mode
+    for key in ("restart_times", "restart_interval", "schedule_tz", "machine_id"):
+        if key in raw and raw.get(key) is not None:
+            val = str(raw.get(key)).strip()
+            if val or key in ("schedule_tz", "machine_id"):
+                base[key] = val
+    if isinstance(raw.get("api_key"), str):
+        base["api_key"] = raw["api_key"].strip()
+    return base
+
+
 def _config() -> dict[str, Any]:
     cfg = _DATA.get(_CONFIG_KEY)
     if not isinstance(cfg, dict):
-        cfg = {"model_defaults": {}, "fallback_default": default_quota(), "updated_at": 0}
+        cfg = {
+            "model_defaults": {},
+            "fallback_default": default_quota(),
+            "key_rate_defaults": _default_key_rate_defaults(),
+            "instabox_scheduler": _default_instabox_scheduler(),
+            "updated_at": 0,
+        }
         _DATA[_CONFIG_KEY] = cfg
     cfg.setdefault("model_defaults", {})
     cfg.setdefault("fallback_default", default_quota())
+    cfg["key_rate_defaults"] = _normalize_key_rate_defaults(cfg.get("key_rate_defaults"))
+    cfg["instabox_scheduler"] = _normalize_instabox_scheduler(cfg.get("instabox_scheduler"))
     return cfg
 
 
@@ -156,6 +241,8 @@ def load() -> int:
                     _DATA[_CONFIG_KEY] = {
                         "model_defaults": dict(item.get("model_defaults") or {}),
                         "fallback_default": int(item.get("fallback_default", default_quota())),
+                        "key_rate_defaults": _normalize_key_rate_defaults(item.get("key_rate_defaults")),
+                        "instabox_scheduler": _normalize_instabox_scheduler(item.get("instabox_scheduler")),
                         "updated_at": item.get("updated_at") or 0,
                     }
                 continue
@@ -197,6 +284,97 @@ def get_model_defaults() -> dict[str, Any]:
             "model_defaults": dict(cfg["model_defaults"]),
             "fallback_default": int(cfg["fallback_default"]),
         }
+
+
+def get_key_rate_defaults() -> dict[str, int]:
+    """读取全局新密钥默认的并发限制与时间窗请求限制（0 表示不限）。"""
+    with _LOCK:
+        cfg = _config()
+        return dict(cfg["key_rate_defaults"])
+
+
+def get_instabox_scheduler_raw() -> dict[str, Any]:
+    """读取 InstaBox 自动重启保活配置（默认关闭；开启后默认 6h / 每日四次 00:00,06:00,12:00,18:00）。"""
+    with _LOCK:
+        cfg = _config()
+        return dict(cfg["instabox_scheduler"])
+
+
+def set_instabox_scheduler(patch: dict[str, Any]) -> dict[str, Any]:
+    """更新并持久化 InstaBox 自动重启保活配置。"""
+    with _LOCK:
+        cfg = _config()
+        cur = dict(cfg["instabox_scheduler"])
+        if "enabled" in patch and patch["enabled"] is not None:
+            cur["enabled"] = bool(patch["enabled"])
+        if "mode" in patch and patch["mode"] in ("times", "interval"):
+            cur["mode"] = str(patch["mode"])
+        for k in ("restart_times", "restart_interval", "schedule_tz", "machine_id"):
+            if k in patch and patch[k] is not None:
+                cur[k] = str(patch[k]).strip()
+        if "api_key" in patch and patch["api_key"] is not None:
+            raw_k = str(patch["api_key"]).strip()
+            if "*" not in raw_k:
+                cur["api_key"] = raw_k
+        cur = _normalize_instabox_scheduler(cur)
+        cfg["instabox_scheduler"] = cur
+        cfg["updated_at"] = time.time()
+        _persist()
+        return dict(cur)
+
+
+def set_key_rate_defaults(
+    *,
+    max_concurrency: int | None = None,
+    rate_limit_count: int | None = None,
+    rate_limit_window: int | None = None,
+) -> dict[str, int]:
+    """保存全局默认单 Key 并发与时间窗请求限制。"""
+    with _LOCK:
+        cfg = _config()
+        cur = dict(cfg["key_rate_defaults"])
+        if max_concurrency is not None:
+            cur["max_concurrency"] = max(0, int(max_concurrency))
+        if rate_limit_count is not None:
+            cur["rate_limit_count"] = max(0, int(rate_limit_count))
+        if rate_limit_window is not None:
+            cur["rate_limit_window"] = max(1, int(rate_limit_window))
+        cfg["key_rate_defaults"] = cur
+        cfg["updated_at"] = time.time()
+        _persist()
+        return dict(cur)
+
+
+def resolve_key_rate_limits(tok: dict[str, Any] | None) -> dict[str, Any]:
+    """按单 Key 覆写 (-1=明确不限 / >0=固定值 / None=跟随全局) 解析最终生效限制。"""
+    g = get_key_rate_defaults()
+    t_conc = tok.get("max_concurrency") if isinstance(tok, dict) else None
+    t_cnt = tok.get("rate_limit_count") if isinstance(tok, dict) else None
+    t_win = tok.get("rate_limit_window") if isinstance(tok, dict) else None
+
+    if t_conc == -1:
+        eff_conc = 0
+    elif isinstance(t_conc, int) and t_conc > 0:
+        eff_conc = t_conc
+    else:
+        eff_conc = int(g["max_concurrency"])
+
+    if t_cnt == -1:
+        eff_cnt = 0
+    elif isinstance(t_cnt, int) and t_cnt > 0:
+        eff_cnt = t_cnt
+    else:
+        eff_cnt = int(g["rate_limit_count"])
+
+    eff_win = int(t_win) if isinstance(t_win, int) and t_win > 0 else int(g["rate_limit_window"])
+    return {
+        "max_concurrency": eff_conc,
+        "rate_limit_count": eff_cnt,
+        "rate_limit_window": max(1, eff_win),
+        "custom_max_concurrency": t_conc,
+        "custom_rate_limit_count": t_cnt,
+        "custom_rate_limit_window": t_win,
+    }
 
 
 def set_model_default(model: str, n: int | None) -> dict[str, Any]:

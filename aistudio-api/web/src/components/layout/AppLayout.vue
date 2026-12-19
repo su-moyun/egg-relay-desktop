@@ -4,6 +4,7 @@ import { useRoute, useRouter } from 'vue-router'
 import Sidebar from './Sidebar.vue'
 import Topbar from './Topbar.vue'
 import TokenSettingsModal from '@/components/modals/TokenSettingsModal.vue'
+import ThemeSettingsModal from '@/components/modals/ThemeSettingsModal.vue'
 import ToastContainer from '@/components/ui/ToastContainer.vue'
 import { useAccountsStore } from '@/stores/accounts.ts'
 import { useSystemStore } from '@/stores/system.ts'
@@ -18,6 +19,7 @@ const toast = useToastStore()
 
 const sidebarOpen = ref(false)
 const tokenModalOpen = ref(false)
+const themeModalOpen = ref(false)
 const refreshing = ref(false)
 const embedded = ref(isEmbeddedMode())
 
@@ -82,6 +84,7 @@ async function handleRefresh() {
         :embedded="embedded"
         @toggle-sidebar="sidebarOpen = !sidebarOpen"
         @open-token-modal="tokenModalOpen = true"
+        @open-theme-modal="themeModalOpen = true"
         @refresh="handleRefresh"
       />
 
@@ -92,5 +95,6 @@ async function handleRefresh() {
 
     <!-- Global Token Settings Modal -->
     <TokenSettingsModal v-model="tokenModalOpen" />
+    <ThemeSettingsModal v-model="themeModalOpen" />
   </div>
 </template>
