@@ -1248,6 +1248,114 @@ class TestDeletedKeysFiltered(unittest.TestCase):
             gateway._client = orig_client
             gateway.quota_store.consume = orig_consume
 
+    def test_per_key_error_cooldown_toggle(self):
+        gateway._MODEL_CIRCUIT.clear()
+        gateway.token_store.clear()
+        gateway._ADMIN_SESSIONS["ut-cd-toggle"] = time.time() + 3600
+        adm = TestClient(gateway.app, base_url=ADMIN_HOST)
+        adm.cookies.set("gw_admin", "ut-cd-toggle", domain="admin.example.com")
+        orig_client = gateway._client
+        orig_consume = gateway.quota_store.consume
+        gateway.quota_store.consume = lambda k, m: None
+        try:
+            # 1. 新建默认开启 error_cooldown，并支持在设置中关闭/重新开启
+            created = adm.post("/api/token/", json={"name": "cd-toggle-key"}).json()["data"]
+            self.assertTrue(created["error_cooldown"])
+            tid = created["id"]
+            full_no_cd = "sk-" + created["key"]
+
+            updated = adm.post(
+                f"/api/token/{tid}/settings",
+                json={"error_cooldown": False},
+            ).json()["data"]
+            self.assertFalse(updated["error_cooldown"])
+
+            normal_item = adm.post("/api/token/", json={"name": "normal-cd-key"}).json()["data"]
+            self.assertTrue(normal_item["error_cooldown"])
+            full_normal = "sk-" + normal_item["key"]
+
+            # 2. 关闭错误冷却的密钥连续遭遇非流式/流式 503 不写入全局 _MODEL_CIRCUIT，也不误伤普通密钥
+            gateway._client = _FakeClient(
+                {"error": {"message": "upstream overloaded"}},
+                status=503,
+            )
+            client = TestClient(gateway.app, base_url=ADMIN_HOST)
+            for _ in range(gateway._MODEL_ERR_THRESHOLD + 2):
+                r_ns = client.post(
+                    "/v1/chat/completions",
+                    headers={"Authorization": f"Bearer {full_no_cd}"},
+                    json={"model": "gemini-3.8-flash", "messages": [{"role": "user", "content": "hi"}]},
+                )
+                self.assertEqual(r_ns.status_code, 503)
+
+            gateway._client = _FakeClient(
+                {},
+                chunks=[
+                    b'data: {"error":{"message":"503 high demand","code":503,"type":"overloaded_error"}}\n\n',
+                    b"data: [DONE]\n\n",
+                ],
+                stream_status=200,
+            )
+            for _ in range(gateway._MODEL_ERR_THRESHOLD + 1):
+                r_st = client.post(
+                    "/v1/chat/completions",
+                    headers={"Authorization": f"Bearer {full_no_cd}"},
+                    json={"model": "gemini-3.8-flash", "stream": True, "messages": [{"role": "user", "content": "hi"}]},
+                )
+                self.assertEqual(r_st.status_code, 200)
+                self.assertIn("503 high demand", r_st.text)
+
+            self.assertEqual(gateway._model_cooldown_remaining("gemini-3.8-flash"), 0)
+
+            # 3. 普通密钥触发冷却后仅普通密钥被 429 拦截，已关闭开关的密钥依然可直接穿透重试
+            gateway._client = _FakeClient(
+                {"error": {"message": "upstream overloaded"}},
+                status=503,
+            )
+            for _ in range(gateway._MODEL_ERR_THRESHOLD):
+                r_norm = client.post(
+                    "/v1/chat/completions",
+                    headers={"Authorization": f"Bearer {full_normal}"},
+                    json={"model": "gemini-3.8-flash", "messages": [{"role": "user", "content": "hi"}]},
+                )
+                self.assertEqual(r_norm.status_code, 503)
+            self.assertGreater(gateway._model_cooldown_remaining("gemini-3.8-flash"), 0)
+
+            r_norm_blocked = client.post(
+                "/v1/chat/completions",
+                headers={"Authorization": f"Bearer {full_normal}"},
+                json={"model": "gemini-3.8-flash", "messages": [{"role": "user", "content": "hi"}]},
+            )
+            self.assertEqual(r_norm_blocked.status_code, 429)
+            self.assertEqual(r_norm_blocked.json()["error"]["type"], "model_cooldown")
+
+            r_bypass = client.post(
+                "/v1/chat/completions",
+                headers={"Authorization": f"Bearer {full_no_cd}"},
+                json={"model": "gemini-3.8-flash", "messages": [{"role": "user", "content": "hi"}]},
+            )
+            self.assertEqual(r_bypass.status_code, 503)
+
+            # 4. /__gateway/my-quota 与 查询额度 同步反映该密钥的关闭状态，/admin 含开关控件
+            my_no_cd = client.post("/__gateway/my-quota", json={"key": full_no_cd}).json()
+            self.assertFalse(my_no_cd["error_cooldown"])
+            for row in my_no_cd.get("rows") or []:
+                self.assertEqual(row.get("cooldown_remaining"), 0)
+
+            q_model = client.post(
+                "/v1/chat/completions",
+                headers={"Authorization": f"Bearer {full_no_cd}"},
+                json={"model": "查询额度", "messages": [{"role": "user", "content": "1"}]},
+            )
+            self.assertEqual(q_model.status_code, 200)
+            self.assertIn("关闭（不锁定模型）", q_model.json()["choices"][0]["message"]["content"])
+            self.assertIn('id="set-tok-error-cooldown"', gateway.admin_ui.ADMIN_HTML)
+            self.assertIn("错误过多冷却", gateway.admin_ui.ADMIN_HTML)
+        finally:
+            gateway._MODEL_CIRCUIT.clear()
+            gateway._client = orig_client
+            gateway.quota_store.consume = orig_consume
+
 
 class TestOpenSourceOutOfBox(unittest.TestCase):
     """验证面向开源用户的 IP 直连管理、后缀规范化与缺失 cloudflared 容错。"""
@@ -3644,6 +3752,192 @@ class TestFixedDomainConnectorAndProbe(unittest.TestCase):
             "连接并测试连通性",
         ):
             self.assertIn(marker, html)
+
+
+class TestDirectConnectAndUpstreamLinkages(unittest.TestCase):
+    """验证 direct_api_urls、upstream_direct、/__gateway/upstream/keys 及扩展上游状态联动。"""
+
+    def _admin_client(self) -> TestClient:
+        cli = TestClient(gateway.app, base_url=ADMIN_HOST)
+        gateway._ADMIN_SESSIONS["ut-dc-admin"] = time.time() + 3600
+        cli.cookies.set(gateway._ADMIN_COOKIE, "ut-dc-admin", domain="admin.example.com")
+        return cli
+
+    def test_access_info_direct_urls_and_upstream_direct(self):
+        orig_collect = gateway._collect_local_ips
+        orig_host = os.environ.get("GATEWAY_HOST")
+        try:
+            gateway._collect_local_ips = lambda: (["100.64.0.9"], ["192.168.1.55"])
+            os.environ["GATEWAY_HOST"] = "0.0.0.0"
+            adm = self._admin_client()
+            info = adm.get("/__gateway/access-info").json()
+            self.assertTrue(info["success"])
+            direct = info.get("direct_api_urls") or []
+            urls = [item["url"] for item in direct]
+            self.assertIn(f"http://127.0.0.1:{gateway.GATEWAY_PORT}/v1", urls)
+            self.assertIn(f"http://100.64.0.9:{gateway.GATEWAY_PORT}/v1", urls)
+            self.assertIn(f"http://192.168.1.55:{gateway.GATEWAY_PORT}/v1", urls)
+            self.assertTrue(all(item.get("my_url", "").endswith("/my") for item in direct))
+            self.assertTrue(all(item.get("available") is True for item in direct))
+
+            up_dir = info.get("upstream_direct") or {}
+            up_base = gateway.UPSTREAM.rstrip("/")
+            self.assertEqual(up_dir.get("base_url"), up_base)
+            self.assertEqual(up_dir.get("v1_url"), f"{up_base}/v1")
+            self.assertEqual(up_dir.get("v1beta_url"), f"{up_base}/v1beta")
+
+            # 仅绑定 127.0.0.1 时仍返回内网地址但标注 available=False 与提示
+            os.environ["GATEWAY_HOST"] = "127.0.0.1"
+            info_local = adm.get("/__gateway/access-info").json()
+            by_url = {item["url"]: item for item in info_local["direct_api_urls"]}
+            self.assertTrue(by_url[f"http://127.0.0.1:{gateway.GATEWAY_PORT}/v1"]["available"])
+            self.assertFalse(by_url[f"http://192.168.1.55:{gateway.GATEWAY_PORT}/v1"]["available"])
+            self.assertIn("0.0.0.0", by_url[f"http://192.168.1.55:{gateway.GATEWAY_PORT}/v1"]["label"])
+        finally:
+            gateway._collect_local_ips = orig_collect
+            if orig_host is not None:
+                os.environ["GATEWAY_HOST"] = orig_host
+            else:
+                os.environ.pop("GATEWAY_HOST", None)
+
+    def test_upstream_keys_and_extended_status(self):
+        class _MockJsonResp:
+            def __init__(self, payload: Any, status: int = 200):
+                self._payload = payload
+                self.status_code = status
+
+            def json(self) -> Any:
+                return self._payload
+
+        class _RouteMockClient:
+            def __init__(self, responses: dict[str, tuple[int, Any]]):
+                self.responses = responses
+
+            async def get(self, url: str, headers: dict[str, str] | None = None, timeout: float = 3.0):
+                for suffix, (code, payload) in self.responses.items():
+                    if url.endswith(suffix):
+                        if isinstance(payload, Exception):
+                            raise payload
+                        return _MockJsonResp(payload, status=code)
+                return _MockJsonResp({"detail": "not found"}, status=404)
+
+        orig_client = gateway._client
+        try:
+            # 未鉴权访问受保护端点应返回 401
+            unauth = TestClient(gateway.app, base_url=ADMIN_HOST)
+            self.assertEqual(unauth.get("/__gateway/upstream/keys").status_code, 401)
+
+            adm = self._admin_client()
+            # 1. 上游返回完整数据时，/keys 与 /status 正确提取扩展字段
+            gateway._client = _RouteMockClient(
+                {
+                    "/api-keys": (200, [{"name": "default", "key": "sk-up-123", "allow_web_search": True}]),
+                    "/health": (200, {"status": "ok"}),
+                    "/auth/check": (200, {"auth_enabled": True}),
+                    "/rotation": (
+                        200,
+                        {
+                            "accounts": {
+                                "a1": {"enabled": True, "cooldown_remaining": 0, "session_expired": False},
+                                "a2": {"enabled": True, "cooldown_remaining": 120, "session_expired": False},
+                            },
+                            "quota_reset_in_seconds": 5400,
+                            "quota_next_reset_at": "2026-12-20 16:00:00",
+                        },
+                    ),
+                    "/stats": (200, {"totals": {"requests": 42}}),
+                    "/search-config": (200, {"allow_web_search": False}),
+                    "/model-filter": (
+                        200,
+                        {
+                            "models_meta": [
+                                {"id": "gemini-4-carbon", "in_whitelist": True},
+                                {"id": "gemini-4-neon", "in_whitelist": True},
+                                {"id": "gemini-old", "in_whitelist": False},
+                            ]
+                        },
+                    ),
+                }
+            )
+            rk = adm.get("/__gateway/upstream/keys").json()
+            self.assertTrue(rk["success"])
+            self.assertEqual(len(rk["keys"]), 1)
+            self.assertEqual(rk["keys"][0]["key"], "sk-up-123")
+
+            rs = adm.get("/__gateway/upstream/status").json()
+            self.assertTrue(rs["reachable"])
+            self.assertEqual(rs["accounts_total"], 2)
+            self.assertEqual(rs["accounts_active"], 1)
+            self.assertEqual(rs["accounts_cooling"], 1)
+            self.assertEqual(rs["total_requests"], 42)
+            self.assertIs(rs["web_search_enabled"], False)
+            self.assertEqual(rs["whitelist_enabled_count"], 2)
+            self.assertEqual(rs["quota_reset_in_seconds"], 5400)
+            self.assertIn("1 小时 30 分钟", rs["quota_reset_hint"])
+
+            # 2. 上游不支持扩展接口或异常时，/keys 优雅失败、/status 保持 None 且不影响原有字段
+            gateway._client = _RouteMockClient(
+                {
+                    "/api-keys": (500, {"error": "boom"}),
+                    "/api/keys": (500, {"error": "boom"}),
+                    "/health": (200, {"status": "ok"}),
+                    "/auth/check": (200, {"auth_enabled": False}),
+                    "/rotation": (200, {"accounts": {"a1": {"enabled": True}}}),
+                    "/stats": (200, {"totals": {"requests": 7}}),
+                    "/search-config": (404, {"detail": "not found"}),
+                    "/model-filter": (500, RuntimeError("filter down")),
+                }
+            )
+            rk_fail = adm.get("/__gateway/upstream/keys").json()
+            self.assertFalse(rk_fail["success"])
+            self.assertEqual(rk_fail["keys"], [])
+            self.assertTrue(rk_fail.get("message"))
+
+            rs_fallback = adm.get("/__gateway/upstream/status").json()
+            self.assertTrue(rs_fallback["reachable"])
+            self.assertEqual(rs_fallback["accounts_active"], 1)
+            self.assertEqual(rs_fallback["total_requests"], 7)
+            self.assertIsNone(rs_fallback["web_search_enabled"])
+            self.assertIsNone(rs_fallback["whitelist_enabled_count"])
+            self.assertIsNone(rs_fallback["quota_reset_in_seconds"])
+
+            # 3. 校验管理界面新增直连/联动控件标记及内嵌 JS 语法
+            html = gateway.admin_ui.ADMIN_HTML
+            for marker in (
+                'id="ov-direct-box"',
+                'id="direct-connect-box"',
+                'id="tok-entry-bar"',
+                'id="tok-upstream-bar"',
+                'id="btn-log-go-upstream"',
+                'id="btn-tm-go-upstream"',
+                'id="set-tok-error-cooldown"',
+                "renderDirectConnectBox",
+            ):
+                self.assertIn(marker, html)
+
+            import re
+            import shutil
+            import subprocess
+
+            node_bin = shutil.which("node")
+            if node_bin:
+                for label, doc in (("ADMIN_HTML", html), ("MY_QUOTA_HTML", gateway.MY_QUOTA_HTML)):
+                    scripts = re.findall(r"<script[^>]*>(.*?)</script>", doc, re.S)
+                    js_file = _tmp_path(f"ut-js-check-{label}.js")
+                    js_file.write_text("\n".join(scripts), encoding="utf-8")
+                    proc = subprocess.run(
+                        [node_bin, "--check", str(js_file)],
+                        capture_output=True,
+                        text=True,
+                        timeout=15,
+                    )
+                    self.assertEqual(
+                        proc.returncode,
+                        0,
+                        f"{label} embedded JS syntax check failed: {proc.stderr}",
+                    )
+        finally:
+            gateway._client = orig_client
 
 
 if __name__ == "__main__":

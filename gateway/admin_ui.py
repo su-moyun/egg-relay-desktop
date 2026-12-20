@@ -195,6 +195,7 @@ ADMIN_HTML = r"""<!doctype html>
     <div class="sub">保活网关 + 本地反代上游 + 缓存状态一站式监控</div>
     <div class="grid" id="ov-stats"></div>
     <div class="card" id="ov-upstream-box">加载本地反代状态中...</div>
+    <div class="card" id="ov-direct-box">加载本机与内网直连入口中...</div>
     <div class="card">
       <div class="row" style="justify-content:space-between">
         <div><strong>快捷操作与排障</strong></div>
@@ -213,6 +214,15 @@ ADMIN_HTML = r"""<!doctype html>
   <section id="tab-tokens" class="hidden">
     <h1>密钥与配额</h1>
     <div class="sub">集中管理对外 API 密钥与每个密钥的模型调用次数上限（带 -缓存 后缀模型不计次）</div>
+    <div class="card" id="tok-upstream-bar" style="padding:10px 14px">加载上游状态中...</div>
+    <div class="card row" id="tok-entry-bar" style="padding:10px 14px;justify-content:space-between;gap:8px">
+      <div class="row" style="flex:1;min-width:240px;gap:8px">
+        <strong style="font-size:13px;white-space:nowrap">当前 API 入口速查</strong>
+        <select id="tok-entry-url-select" style="flex:1;min-width:220px"></select>
+        <button type="button" class="btn" id="btn-tok-entry-copy">复制 URL</button>
+      </div>
+      <button type="button" class="btn primary" id="btn-tok-quick-self">+ 一键生成本机自用密钥</button>
+    </div>
     <div class="card">
       <div class="row">
         <input id="tok-name" placeholder="密钥备注名（例如：朋友A）" />
@@ -283,6 +293,7 @@ ADMIN_HTML = r"""<!doctype html>
       </select>
       <label style="font-size:13px"><input type="checkbox" id="log-fail" /> 只看失败</label>
       <button class="btn primary" id="btn-log-refresh">刷新</button>
+      <button type="button" class="btn" id="btn-log-go-upstream" style="margin-left:auto">对照上游请求明细 →</button>
     </div>
     <div class="grid" id="log-stats"></div>
     <div class="card" style="overflow-x:auto">
@@ -297,6 +308,7 @@ ADMIN_HTML = r"""<!doctype html>
   <section id="tab-friend" class="hidden">
     <h1>入口与朋友地址</h1>
     <div class="sub">无需 Cloudflare 域名也可直接访问管理控制台；下方可配置对外分发给朋友的 API 入口</div>
+    <div class="card" id="direct-connect-box">加载本机与内网直连入口中...</div>
     <div class="card" id="admin-access-box">加载管理入口中...</div>
     <div class="card" id="fixed-domain-box">加载固定域名连接口中...</div>
     <div class="card" id="friend-box">加载中...</div>
@@ -431,16 +443,21 @@ ADMIN_HTML = r"""<!doctype html>
       </div>
       <button type="button" class="btn" id="btn-set-open-models">配置模型开关…</button>
     </div>
-    <div class="row" style="gap:16px;margin-bottom:8px">
+    <div class="row" style="gap:16px;margin-bottom:6px">
       <label style="display:flex;align-items:center;gap:6px;font-size:13px;cursor:pointer">
         <input type="checkbox" id="set-tok-search" />
         <span>允许联网搜索</span>
+      </label>
+      <label style="display:flex;align-items:center;gap:6px;font-size:13px;cursor:pointer" title="开启后连续 503/502 等报错将自动冷却该模型 5 分钟；关闭后不锁定模型">
+        <input type="checkbox" id="set-tok-error-cooldown" />
+        <span>错误过多冷却</span>
       </label>
       <label style="display:flex;align-items:center;gap:6px;font-size:13px;cursor:pointer">
         <input type="checkbox" id="set-tok-enabled" />
         <span>启用此密钥</span>
       </label>
     </div>
+    <div style="font-size:12px;color:var(--muted);margin-bottom:10px;line-height:1.5">开启「错误过多冷却」时，短时连续 503/502 等报错会自动冷却该模型 5 分钟；关闭后此密钥不触发且不受模型锁定影响。</div>
     <div class="modal-ft" style="justify-content:space-between">
       <button type="button" class="btn danger" id="btn-set-rotate-now" title="立即生成新的 sk- 密钥并作废旧密钥">立即换新密钥</button>
       <div class="row">
@@ -457,7 +474,8 @@ ADMIN_HTML = r"""<!doctype html>
       <button type="button" class="btn" id="btn-tm-close" style="padding:4px 10px;font-size:12px">关闭</button>
     </div>
     <div style="font-size:12px;color:var(--muted);margin-bottom:10px;line-height:1.55">
-      新建密钥默认<b>全放开</b>所有模型。切换为<b>「仅限以下勾选模型」</b>后，未勾选的基础模型会连带它的 <code>-缓存</code> / <code>抗截断-</code> / <code>流式扛截断-</code> 变体一起从 <code>/v1/models</code> 隐藏并在调用时拦截（始终保留 <code>查询额度</code>，且与配额是否为 0 无关）。
+      新建密钥默认<b>全放开</b>所有模型。切换为<b>「仅限以下勾选模型」</b>后，未勾选的基础模型会连带它的 <code>-缓存</code> / <code>抗截断-</code> / <code>流式扛截断-</code> 变体一起从 <code>/v1/models</code> 隐藏并在调用时拦截（始终保留 <code>查询额度</code>，且与配额是否为 0 无关）。<br>
+      提示：模型候选列表来自底层反代（<code>aistudio-api</code>）的模型白名单，若缺少目标模型可先前往上游白名单放行后再刷新。
     </div>
     <div class="row" style="gap:8px;margin-bottom:12px">
       <button type="button" class="btn" id="btn-tm-mode-all">🔓 全放开（全部模型可用）</button>
@@ -469,6 +487,7 @@ ADMIN_HTML = r"""<!doctype html>
       <button type="button" class="btn" id="btn-tm-all">全选</button>
       <button type="button" class="btn" id="btn-tm-none">清空</button>
       <button type="button" class="btn" id="btn-tm-refresh">刷新列表</button>
+      <button type="button" class="btn" id="btn-tm-go-upstream">去上游白名单设置 →</button>
     </div>
     <div class="row" style="gap:8px;margin-bottom:10px">
       <input id="tm-custom-input" type="text" placeholder="可选：手动补充尚未出现在上游列表的基础模型名（回车添加）" style="flex:1;min-width:180px" />
@@ -1133,15 +1152,308 @@ $('btn-logout').addEventListener('click', run(async () => {
 $('btn-tok-create').addEventListener('click', run(createToken));
 $('btn-tok-refresh').addEventListener('click', run(loadTokens));
 $('btn-log-refresh').addEventListener('click', run(loadLogs));
+if ($('btn-log-go-upstream')) {
+  $('btn-log-go-upstream').addEventListener('click', () => switchTab('upstream', '/requests'));
+}
+if ($('btn-tm-go-upstream')) {
+  $('btn-tm-go-upstream').addEventListener('click', () => {
+    $('tok-models-modal').classList.add('hidden');
+    switchTab('upstream', '/settings');
+  });
+}
+if ($('btn-tok-entry-copy')) {
+  $('btn-tok-entry-copy').addEventListener('click', run(async () => {
+    const val = ($('tok-entry-url-select') && $('tok-entry-url-select').value) || (location.origin + '/v1');
+    await copyTextValue(val, '已复制 API 入口地址');
+  }));
+}
+if ($('btn-tok-quick-self')) {
+  $('btn-tok-quick-self').addEventListener('click', run(async () => {
+    await quickCreateLocalSelfKey();
+    await loadTokens();
+  }));
+}
 $('btn-cache-refresh').addEventListener('click', run(loadCache));
 $('btn-cache-clear').addEventListener('click', run(clearAllCache));
 
+async function quickCreateLocalSelfKey() {
+  const res = await api('/api/token/', {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({
+      name: '本机自用',
+      purpose: '本机/内网直连',
+      max_concurrency: -1,
+      rate_limit_count: -1,
+      error_cooldown: true,
+    }),
+  });
+  const created = res && res.data ? res.data : null;
+  if (created && created.key) {
+    toast('已生成本机自用密钥：sk-' + created.key.slice(0, 8) + '...', 'ok');
+  } else {
+    toast('已生成本机自用密钥', 'ok');
+  }
+  return created;
+}
+
+async function loadUpstreamKeysInto(listEl) {
+  if (!listEl) return;
+  listEl.innerHTML = '<div style="font-size:12px;color:var(--muted)">正在获取底层反代 API Key 列表...</div>';
+  try {
+    const res = await api('/__gateway/upstream/keys');
+    if (!res || !res.success) {
+      listEl.innerHTML = `<div style="font-size:12px;color:var(--warn)">获取失败：${esc((res && res.message) || '上游未返回密钥列表')}</div>`;
+      return;
+    }
+    const keys = Array.isArray(res.keys) ? res.keys : [];
+    if (!keys.length) {
+      listEl.innerHTML = '<div style="font-size:12px;color:var(--muted)">底层反代暂未配置 API Key（免密或尚未创建）。</div>';
+      return;
+    }
+    listEl.innerHTML = keys.map((item, idx) => {
+      const kVal = typeof item === 'string' ? item : String(item.key || '');
+      const kName = typeof item === 'object' && item ? String(item.name || '上游 Key') : '上游 Key';
+      return `<div class="row" style="justify-content:space-between;padding:5px 8px;background:var(--surface-subtle);border:1px solid var(--border);border-radius:8px;margin-top:6px">
+        <div style="min-width:0;flex:1"><span class="tag badge-muted" style="margin-right:6px">${esc(kName)}</span><span class="mono" style="word-break:break-all">${esc(kVal)}</span></div>
+        <button type="button" class="btn js-copy-up-key" data-idx="${idx}" style="padding:3px 9px;font-size:12px">复制</button>
+      </div>`;
+    }).join('');
+    listEl.querySelectorAll('.js-copy-up-key').forEach(btn => {
+      const rawItem = keys[Number(btn.dataset.idx)];
+      const kVal = typeof rawItem === 'string' ? rawItem : String((rawItem && rawItem.key) || '');
+      if (!kVal) return;
+      btn.addEventListener('click', run(async () => {
+        await copyTextValue(kVal, '已复制底层反代 API Key');
+      }));
+    });
+  } catch (err) {
+    listEl.innerHTML = `<div style="font-size:12px;color:var(--err)">读取失败：${esc(err && err.message ? err.message : String(err))}</div>`;
+  }
+}
+
+function renderDirectConnectBox(containerId, acc, tokens) {
+  const box = $(containerId);
+  if (!box) return;
+  const directList = (acc && Array.isArray(acc.direct_api_urls) && acc.direct_api_urls.length)
+    ? acc.direct_api_urls
+    : [{ label: '当前访问地址', url: location.origin + '/v1', my_url: location.origin + '/my', available: true }];
+  const activeTokens = (Array.isArray(tokens) ? tokens : []).filter(t => t && t.status === 1 && t.key);
+  const upDir = (acc && acc.upstream_direct) || {
+    base_url: (acc && acc.upstream) || 'http://127.0.0.1:8080',
+    v1_url: ((acc && acc.upstream) || 'http://127.0.0.1:8080').replace(/\/+$/, '') + '/v1',
+    v1beta_url: ((acc && acc.upstream) || 'http://127.0.0.1:8080').replace(/\/+$/, '') + '/v1beta',
+  };
+  const portLabel = (acc && acc.port) ? acc.port : 3001;
+  const bindNote = acc && acc.bind_host === '127.0.0.1'
+    ? '<span class="tag badge-muted" style="margin-left:8px">仅本机回环 (127.0.0.1)</span>'
+    : `<span class="tag ok" style="margin-left:8px">本机 + 内网直连已开放 (${esc((acc && acc.bind_host) || '0.0.0.0')}:${esc(portLabel)})</span>`;
+
+  box.innerHTML = `
+    <div class="row" style="justify-content:space-between;margin-bottom:8px">
+      <div><strong>本机与内网直连 (/v1)</strong>${bindNote}</div>
+      <span style="font-size:12px;color:var(--muted)">日常自用、局域网与 Tailscale 设备直接填下方 /v1 地址即可</span>
+    </div>
+    <div style="display:flex;flex-direction:column;gap:6px;margin-bottom:12px">
+      ${directList.map((it, idx) => `
+        <div class="row" style="justify-content:space-between;padding:6px 10px;background:var(--surface-subtle);border:1px solid var(--border);border-radius:8px">
+          <div style="min-width:0;flex:1">
+            <span class="tag ${it.available === false ? 'warn' : 'badge-info'}" style="margin-right:6px">${esc(it.label || '直连')}</span>
+            <span class="mono">${esc(it.url)}</span>
+          </div>
+          <button type="button" class="btn js-dc-copy-url" data-idx="${idx}" style="padding:4px 10px;font-size:12px">复制</button>
+        </div>`).join('')}
+    </div>
+    <div style="padding:10px 12px;border:1px solid var(--border);border-radius:10px;background:var(--surface-subtle);margin-bottom:10px">
+      <div style="font-size:12.5px;font-weight:600;margin-bottom:8px">快捷自用接入（一键复制 URL + 密钥）</div>
+      <div class="row" style="gap:8px">
+        <select class="js-dc-url-sel" style="flex:1;min-width:200px">
+          ${directList.map(it => `<option value="${esc(it.url)}" data-my="${esc(it.my_url || '')}">${esc(it.label)} · ${esc(it.url)}</option>`).join('')}
+        </select>
+        <select class="js-dc-key-sel" style="flex:1;min-width:190px">
+          ${activeTokens.length
+            ? activeTokens.map(t => `<option value="sk-${esc(t.key)}" data-name="${esc(t.name || '')}">${esc(t.name || '未命名')}${t.purpose ? ' · ' + esc(t.purpose) : ''} (sk-${esc(String(t.key).slice(0, 6))}...)</option>`).join('')
+            : '<option value="">暂无可用密钥（点右侧一键生成）</option>'}
+        </select>
+        <button type="button" class="btn js-dc-gen-key">+ 一键生成本机自用密钥</button>
+        <button type="button" class="btn primary js-dc-copy-combo">一键复制（URL + 密钥）</button>
+      </div>
+    </div>
+    <details class="js-dc-up-details" style="border:1px solid var(--border);border-radius:10px;padding:8px 12px;background:var(--surface-subtle)">
+      <summary style="cursor:pointer;font-size:12.5px;font-weight:600;color:var(--muted)">高级：绕过网关直连底层反代 (aistudio-api)</summary>
+      <div style="font-size:12px;color:var(--muted);margin:8px 0;line-height:1.5">
+        日常自用 / 发朋友均走上方 <code>:${esc(portLabel)}/v1</code> 即可；下方地址绕过网关配额、缓存与日志，直接连底层反代。
+      </div>
+      <div style="display:flex;flex-direction:column;gap:6px;margin-bottom:8px">
+        <div class="row" style="justify-content:space-between;padding:5px 8px;background:var(--card);border:1px solid var(--border);border-radius:8px">
+          <div><span class="tag badge-muted" style="margin-right:6px">OpenAI /v1</span><span class="mono">${esc(upDir.v1_url)}</span></div>
+          <button type="button" class="btn js-dc-copy-upv1" style="padding:3px 9px;font-size:12px">复制</button>
+        </div>
+        <div class="row" style="justify-content:space-between;padding:5px 8px;background:var(--card);border:1px solid var(--border);border-radius:8px">
+          <div><span class="tag badge-muted" style="margin-right:6px">Gemini /v1beta</span><span class="mono">${esc(upDir.v1beta_url)}</span></div>
+          <button type="button" class="btn js-dc-copy-upv1b" style="padding:3px 9px;font-size:12px">复制</button>
+        </div>
+      </div>
+      <div class="row" style="justify-content:space-between;margin-bottom:4px">
+        <span style="font-size:12px;font-weight:600">底层上游 API Key（aistudio-api）</span>
+        <div class="row" style="gap:6px">
+          <button type="button" class="btn js-dc-reload-upkeys" style="padding:3px 9px;font-size:12px">刷新 Key</button>
+          <button type="button" class="btn js-dc-go-upcfg" style="padding:3px 9px;font-size:12px">模型与系统配置 →</button>
+        </div>
+      </div>
+      <div class="js-dc-upkeys-list"><div style="font-size:12px;color:var(--muted)">展开后自动加载...</div></div>
+    </details>`;
+
+  box.querySelectorAll('.js-dc-copy-url').forEach(btn => {
+    const it = directList[Number(btn.dataset.idx)];
+    if (!it) return;
+    btn.addEventListener('click', run(async () => {
+      await copyTextValue(it.url, '已复制直连地址');
+    }));
+  });
+  const genBtn = box.querySelector('.js-dc-gen-key');
+  if (genBtn) {
+    genBtn.addEventListener('click', run(async () => {
+      const created = await quickCreateLocalSelfKey();
+      const d = await api('/api/token/?p=0&size=50').catch(() => null);
+      const nextRows = (d && ((d.data && d.data.items) || d.data)) || [];
+      _tokensCache = nextRows;
+      renderDirectConnectBox(containerId, acc, nextRows);
+      if (created && created.key) {
+        const keySel = box.querySelector('.js-dc-key-sel');
+        if (keySel) keySel.value = 'sk-' + created.key;
+      }
+    }));
+  }
+  const comboBtn = box.querySelector('.js-dc-copy-combo');
+  if (comboBtn) {
+    comboBtn.addEventListener('click', run(async () => {
+      const uSel = box.querySelector('.js-dc-url-sel');
+      const kSel = box.querySelector('.js-dc-key-sel');
+      const chosenUrl = (uSel && uSel.value) || (location.origin + '/v1');
+      const chosenKey = (kSel && kSel.value) || '';
+      if (!chosenKey) {
+        toast('请先选择或点击「+ 一键生成本机自用密钥」', 'err');
+        return;
+      }
+      const opt = kSel && kSel.selectedOptions && kSel.selectedOptions[0];
+      const kName = (opt && opt.dataset && opt.dataset.name) || '自用密钥';
+      const baseRoot = chosenUrl.replace(/\/v1\/?$/, '');
+      const text = [
+        `API 地址 (Base URL): ${chosenUrl}`,
+        `API 密钥 (${kName}): ${chosenKey}`,
+        `自助查额度: ${baseRoot}/my`,
+      ].join('\n');
+      await copyTextValue(text, '已复制直连配置（URL + 密钥）');
+    }));
+  }
+  const copyV1Btn = box.querySelector('.js-dc-copy-upv1');
+  if (copyV1Btn) copyV1Btn.addEventListener('click', run(() => copyTextValue(upDir.v1_url, '已复制底层 /v1 地址')));
+  const copyV1bBtn = box.querySelector('.js-dc-copy-upv1b');
+  if (copyV1bBtn) copyV1bBtn.addEventListener('click', run(() => copyTextValue(upDir.v1beta_url, '已复制底层 /v1beta 地址')));
+  const goCfgBtn = box.querySelector('.js-dc-go-upcfg');
+  if (goCfgBtn) goCfgBtn.addEventListener('click', () => switchTab('upstream', '/settings'));
+
+  const upDetails = box.querySelector('.js-dc-up-details');
+  const upKeysList = box.querySelector('.js-dc-upkeys-list');
+  let loadedUpKeys = false;
+  if (upDetails && upKeysList) {
+    upDetails.addEventListener('toggle', () => {
+      if (upDetails.open && !loadedUpKeys) {
+        loadedUpKeys = true;
+        loadUpstreamKeysInto(upKeysList);
+      }
+    });
+  }
+  const reloadUpKeysBtn = box.querySelector('.js-dc-reload-upkeys');
+  if (reloadUpKeysBtn && upKeysList) {
+    reloadUpKeysBtn.addEventListener('click', run(async () => {
+      loadedUpKeys = true;
+      await loadUpstreamKeysInto(upKeysList);
+    }));
+  }
+}
+
+async function refreshTokenPageBars() {
+  const [u, acc, fd, q, s] = await Promise.all([
+    api('/__gateway/upstream/status').catch(() => null),
+    api('/__gateway/access-info').catch(() => null),
+    api('/__gateway/fixed-domain').catch(() => null),
+    api('/__gateway/quick-url').catch(() => null),
+    api('/__gateway/slug').catch(() => null),
+  ]);
+
+  const ubar = $('tok-upstream-bar');
+  if (ubar) {
+    if (!u || !u.reachable) {
+      ubar.innerHTML = `<div class="row" style="justify-content:space-between;gap:8px">
+        <div style="font-size:12.5px"><span class="tag err" style="margin-right:6px">上游未连通</span><span style="color:var(--muted)">本地反代 (${esc((u && u.upstream) || '-')}) 暂不可达</span></div>
+        <button type="button" class="btn" id="btn-tok-up-quotas" style="padding:4px 10px;font-size:12px">打开上游面板 →</button>
+      </div>`;
+    } else {
+      const wlPart = typeof u.whitelist_enabled_count === 'number'
+        ? ` · 白名单启用 <b>${esc(u.whitelist_enabled_count)}</b> 个模型`
+        : '';
+      const resetPart = u.quota_reset_hint ? ` · ${esc(u.quota_reset_hint)}` : '';
+      const searchWarn = u.web_search_enabled === false
+        ? `<div class="row" style="justify-content:space-between;gap:8px;margin-top:8px;padding:7px 10px;border-radius:8px;background:var(--warn-bg, rgba(245,158,11,.14));border:1px solid var(--warn, #d97706);font-size:12.5px">
+            <span>⚠️ 底层 <code>aistudio-api</code> 已关闭联网搜索总开关，单密钥「允许搜索」暂不生效</span>
+            <button type="button" class="btn" id="btn-tok-up-search-cfg" style="padding:3px 9px;font-size:12px">去上游开启 →</button>
+          </div>`
+        : '';
+      ubar.innerHTML = `
+        <div class="row" style="justify-content:space-between;gap:8px">
+          <div style="font-size:12.5px;color:var(--muted)">
+            <span class="tag ok" style="margin-right:6px">上游在线</span>
+            账号 <b>${esc(u.accounts_active ?? 0)}/${esc(u.accounts_total ?? 0)}</b> 可用${u.accounts_cooling ? `（冷却 ${esc(u.accounts_cooling)}）` : ''}${u.accounts_expired ? `（失效 ${esc(u.accounts_expired)}）` : ''}${wlPart}${resetPart}
+          </div>
+          <button type="button" class="btn" id="btn-tok-up-quotas" style="padding:4px 10px;font-size:12px">查看上游账号与额度 →</button>
+        </div>${searchWarn}`;
+    }
+    if ($('btn-tok-up-quotas')) {
+      $('btn-tok-up-quotas').addEventListener('click', () => switchTab('upstream', '/quotas'));
+    }
+    if ($('btn-tok-up-search-cfg')) {
+      $('btn-tok-up-search-cfg').addEventListener('click', () => switchTab('upstream', '/settings'));
+    }
+  }
+
+  const sel = $('tok-entry-url-select');
+  if (sel) {
+    const prev = sel.value;
+    const opts = [];
+    const seen = new Set();
+    const pushOpt = (label, value) => {
+      if (!value || seen.has(value)) return;
+      seen.add(value);
+      opts.push({ label, value });
+    };
+    if (acc && Array.isArray(acc.direct_api_urls)) {
+      acc.direct_api_urls.forEach(it => pushOpt(`${it.label}: ${it.url}`, it.url));
+    }
+    if (fd && fd.api_url) pushOpt(`固定域名: ${fd.api_url}`, fd.api_url);
+    if (q && (q.api_url || q.url)) {
+      const qApi = q.api_url || (String(q.url).replace(/\/+$/, '') + '/v1');
+      pushOpt(`临时隧道: ${qApi}`, qApi);
+    }
+    if (s && s.url) pushOpt(`前缀域名: ${s.url}`, s.url);
+    pushOpt(`当前访问地址: ${location.origin}/v1`, `${location.origin}/v1`);
+    sel.innerHTML = opts.map(o => `<option value="${esc(o.value)}">${esc(o.label)}</option>`).join('');
+    if (prev && opts.some(o => o.value === prev)) sel.value = prev;
+  }
+}
+
 async function loadOverview() {
-  const [h, l, u] = await Promise.all([
+  const [h, l, u, acc, tokRes] = await Promise.all([
     api('/__gateway/health'),
     api('/__gateway/logs?limit=1'),
     api('/__gateway/upstream/status').catch(() => null),
+    api('/__gateway/access-info').catch(() => null),
+    api('/api/token/?p=0&size=50').catch(() => null),
   ]);
+  const tokRows = (tokRes && ((tokRes.data && tokRes.data.items) || tokRes.data)) || _tokensCache || [];
+  if (tokRows.length) _tokensCache = tokRows;
+  renderDirectConnectBox('ov-direct-box', acc, tokRows);
   const st = h.stats || {};
   const ls = l.stats || {};
   const ch = h.cache || {};
@@ -1195,7 +1507,7 @@ async function loadOverview() {
         （可用 <b style="color:var(--ok)">${esc(u.accounts_active ?? 0)}</b>
         / 冷却 <b>${esc(u.accounts_cooling ?? 0)}</b>
         / 失效 <b style="color:var(--err)">${esc(u.accounts_expired ?? 0)}</b>）
-        · 上游累计请求 <b>${esc(u.total_requests ?? 0)}</b>
+        · 上游累计请求 <b>${esc(u.total_requests ?? 0)}</b>${u.quota_reset_hint ? ' · ' + esc(u.quota_reset_hint) : ''}
       </div>`;
   }
   if ($('btn-ov-up-acc')) $('btn-ov-up-acc').addEventListener('click', () => switchTab('upstream', '/accounts'));
@@ -1297,6 +1609,9 @@ async function loadTokens() {
     const modelTag = t.model_mode === 'whitelist'
       ? ` <span class="tag ${allowedCnt > 0 ? 'warn' : 'err'}">仅限 ${esc(allowedCnt)} 个模型</span>`
       : ` <span class="tag badge-muted">全模型可用</span>`;
+    const cooldownTag = t.error_cooldown === false
+      ? ` <span class="tag badge-muted" title="已关闭连续报错自动冷却（不锁定模型）">免错误冷却</span>`
+      : '';
     const purposeHtml = t.purpose
       ? `<div style="margin-top:4px"><span class="tag badge-muted" title="用途说明">${esc(t.purpose)}</span></div>`
       : '';
@@ -1304,7 +1619,7 @@ async function loadTokens() {
     <tr>
       <td><b>${esc(t.name)}</b>${purposeHtml}</td>
       <td class="mono">${esc(fullKey)}</td>
-      <td>${expHtml}<div style="margin-top:4px">${concTag}${winTag}${modelTag}</div></td>
+      <td>${expHtml}<div style="margin-top:4px">${concTag}${winTag}${modelTag}${cooldownTag}</div></td>
       <td><span class="tag ${t.status === 1 ? 'ok' : 'err'}">${t.status === 1 ? '启用' : '禁用'}</span></td>
       <td class="row">
         <button class="btn js-copy" data-id="${esc(t.id)}" data-key="${esc(fullKey)}">复制</button>
@@ -1346,7 +1661,7 @@ async function loadTokens() {
     _selectedQuotaKey = activeKeys[0] ? activeKeys[0].full : '';
   }
   sel.value = _selectedQuotaKey;
-  const tasks = [loadModelDefaults()];
+  const tasks = [loadModelDefaults(), refreshTokenPageBars()];
   if ($('quota-modal') && !$('quota-modal').classList.contains('hidden')) {
     tasks.push(loadQuotaDetail());
   }
@@ -1377,6 +1692,7 @@ function buildCopyText() {
   }
   if (includeMeta) {
     const searchStr = token.allow_web_search !== false ? '允许联网搜索' : '禁止联网搜索';
+    const cooldownStr = token.error_cooldown !== false ? '错误过多冷却: 开启' : '错误过多冷却: 关闭';
     const expStr = token.expires_at
       ? `${fmtTime(token.expires_at)}（周期 ${formatDurationSeconds(token.ttl_seconds)}，${expireActionLabel(token.expire_action)}）`
       : '永久有效';
@@ -1386,7 +1702,7 @@ function buildCopyText() {
     const modelPart = token.model_mode === 'whitelist'
       ? ` · 可用模型: 仅限 ${(token.allowed_models || []).length} 个`
       : ' · 可用模型: 全放开';
-    lines.push(`权限与有效期: ${searchStr}${modelPart} · 有效期: ${expStr}${concPart}${winPart}`);
+    lines.push(`权限与有效期: ${searchStr} · ${cooldownStr}${modelPart} · 有效期: ${expStr}${concPart}${winPart}`);
   }
   if (includeQuota && quotaSummary) {
     const defVal = quotaSummary.default;
@@ -1420,11 +1736,12 @@ async function openCopyModal(tokenId) {
   const token = _tokensCache.find(t => Number(t.id) === Number(tokenId));
   if (!token) return;
   const fullKey = 'sk-' + token.key;
-  const [slugRes, quickRes, quotaRes, fdRes] = await Promise.all([
+  const [slugRes, quickRes, quotaRes, fdRes, accRes] = await Promise.all([
     api('/__gateway/slug').catch(() => null),
     api('/__gateway/quick-url').catch(() => null),
     api('/__gateway/quota?key=' + encodeURIComponent(fullKey)).catch(() => null),
     api('/__gateway/fixed-domain').catch(() => null),
+    api('/__gateway/access-info').catch(() => null),
   ]);
   const urlCandidates = [];
   if (fdRes && fdRes.api_url) {
@@ -1436,6 +1753,13 @@ async function openCopyModal(tokenId) {
   }
   if (slugRes && slugRes.url && !urlCandidates.some(u => u.value === slugRes.url)) {
     urlCandidates.push({ label: `前缀域名地址: ${slugRes.url}`, value: slugRes.url });
+  }
+  if (accRes && Array.isArray(accRes.direct_api_urls)) {
+    accRes.direct_api_urls.forEach(it => {
+      if (it && it.url && !urlCandidates.some(u => u.value === it.url)) {
+        urlCandidates.push({ label: `${it.label || '直连地址'}: ${it.url}`, value: it.url });
+      }
+    });
   }
   const localApi = location.origin + '/v1';
   if (!urlCandidates.some(u => u.value === localApi)) {
@@ -1502,6 +1826,7 @@ function openTokenSettingsModal(tokenId) {
     actSel.value = t.expire_action || 'delete';
   }
   $('set-tok-search').checked = t.allow_web_search !== false;
+  if ($('set-tok-error-cooldown')) $('set-tok-error-cooldown').checked = t.error_cooldown !== false;
   $('set-tok-enabled').checked = t.status === 1;
   if ($('set-tok-max-conc')) $('set-tok-max-conc').value = t.max_concurrency != null ? String(t.max_concurrency) : '';
   if ($('set-tok-rate-cnt')) $('set-tok-rate-cnt').value = t.rate_limit_count != null ? String(t.rate_limit_count) : '';
@@ -1554,6 +1879,7 @@ $('btn-set-save').addEventListener('click', run(async () => {
     purpose: $('set-tok-purpose') ? $('set-tok-purpose').value.trim() : '',
     expire_action: $('set-tok-expire-action').value || 'delete',
     allow_web_search: $('set-tok-search').checked,
+    error_cooldown: $('set-tok-error-cooldown') ? $('set-tok-error-cooldown').checked : true,
     status: $('set-tok-enabled').checked ? 1 : 2,
     reset_timer: $('set-tok-reset-timer').checked,
     max_concurrency: parseOptLimit('set-tok-max-conc'),
@@ -2516,13 +2842,17 @@ $('tradeoff-modal')?.addEventListener('click', (e) => {
 });
 
 async function loadFriend() {
-  const [s, acc, q, ib, fd] = await Promise.all([
+  const [s, acc, q, ib, fd, tokRes] = await Promise.all([
     api('/__gateway/slug'),
     api('/__gateway/access-info').catch(() => null),
     api('/__gateway/quick-url').catch(() => ({})),
     api('/__gateway/instabox-scheduler').catch(() => null),
     api('/__gateway/fixed-domain').catch(() => null),
+    api('/api/token/?p=0&size=50').catch(() => null),
   ]);
+  const tokRows = (tokRes && ((tokRes.data && tokRes.data.items) || tokRes.data)) || _tokensCache || [];
+  if (tokRows.length) _tokensCache = tokRows;
+  renderDirectConnectBox('direct-connect-box', acc, tokRows);
 
   const abox = $('admin-access-box');
   if (acc) {

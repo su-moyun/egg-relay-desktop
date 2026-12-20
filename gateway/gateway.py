@@ -4721,12 +4721,49 @@ async def gateway_access_info(request: Request) -> Any:
     quick_url = _read_quick_url()
     portal_path = f"/portal-{_admin_portal_token()}"
     quick_portal_url = f"{quick_url}{portal_path}" if quick_url else ""
+
+    direct_api_urls: list[dict[str, Any]] = []
+    seen_direct: set[str] = set()
+
+    def _add_direct(label: str, host_part: str, available: bool) -> None:
+        base = f"http://{host_part}:{GATEWAY_PORT}"
+        v1_u = f"{base}/v1"
+        if v1_u in seen_direct:
+            return
+        seen_direct.add(v1_u)
+        direct_api_urls.append(
+            {
+                "label": label,
+                "url": v1_u,
+                "my_url": f"{base}/my",
+                "available": available,
+            }
+        )
+
+    _add_direct("本机直连 (127.0.0.1)", "127.0.0.1", True)
+    net_open = bind_host != "127.0.0.1"
+    for ip in ts_ips:
+        lbl = f"Tailscale 内网 ({ip})" if net_open else f"Tailscale 内网 ({ip} · 需将 GATEWAY_HOST 设为 0.0.0.0)"
+        _add_direct(lbl, ip, net_open)
+    for ip in lan_ips:
+        lbl = f"局域网直连 ({ip})" if net_open else f"局域网直连 ({ip} · 需将 GATEWAY_HOST 设为 0.0.0.0)"
+        _add_direct(lbl, ip, net_open)
+
+    up_base = UPSTREAM.rstrip("/")
+    upstream_direct = {
+        "base_url": up_base,
+        "v1_url": f"{up_base}/v1",
+        "v1beta_url": f"{up_base}/v1beta",
+    }
+
     return {
         "success": True,
         "bind_host": bind_host,
         "port": GATEWAY_PORT,
         "current_admin_url": current_admin_url,
         "admin_urls": admin_urls,
+        "direct_api_urls": direct_api_urls,
+        "upstream_direct": upstream_direct,
         "tailscale_ips": ts_ips,
         "lan_ips": lan_ips,
         "domain_suffix": DOMAIN_SUFFIX,
@@ -4736,6 +4773,64 @@ async def gateway_access_info(request: Request) -> Any:
         "quick_portal_url": quick_portal_url,
         "quick_allow_admin": QUICK_ALLOW_ADMIN,
         "upstream": UPSTREAM,
+    }
+
+
+def _format_reset_hint(reset_sec: int | None, next_reset_at: str = "") -> str:
+    if reset_sec is None or reset_sec < 0:
+        return ""
+    hrs = reset_sec // 3600
+    mins = (reset_sec % 3600) // 60
+    if hrs > 0:
+        dur = f"{hrs} 小时 {mins} 分钟" if mins > 0 else f"{hrs} 小时"
+    elif mins > 0:
+        dur = f"{mins} 分钟"
+    else:
+        dur = f"{reset_sec} 秒"
+    suffix = f"（{next_reset_at}）" if next_reset_at else "（16:00 重置）"
+    return f"距重置约 {dur}{suffix}"
+
+
+@app.get("/__gateway/upstream/keys")
+async def gateway_upstream_keys(request: Request) -> Any:
+    deny = _require_admin_api(request)
+    if deny is not None:
+        return deny
+    assert _client is not None
+    adm_tok = _upstream_admin_token()
+    hdrs: dict[str, str] = {"X-Relay-Source": "sumo-gateway"}
+    if adm_tok:
+        hdrs["Authorization"] = f"Bearer {adm_tok}"
+    up_base = UPSTREAM.rstrip("/")
+    last_err = ""
+    for endpoint in ("/api-keys", "/api/keys"):
+        try:
+            resp = await _client.get(f"{up_base}{endpoint}", headers=hdrs, timeout=4.0)
+            if resp.status_code == 404:
+                last_err = f"HTTP 404 ({endpoint})"
+                continue
+            if resp.status_code != 200:
+                last_err = f"上游返回 HTTP {resp.status_code}"
+                continue
+            data = resp.json()
+            if isinstance(data, list):
+                keys = data
+            elif isinstance(data, dict):
+                raw_keys = data.get("keys") if isinstance(data.get("keys"), list) else data.get("items")
+                keys = raw_keys if isinstance(raw_keys, list) else []
+            else:
+                keys = []
+            return {
+                "success": True,
+                "keys": keys,
+                "upstream": up_base,
+            }
+        except Exception as exc:
+            last_err = str(exc)
+    return {
+        "success": False,
+        "keys": [],
+        "message": last_err or "无法获取底层反代 API Keys",
     }
 
 
@@ -4756,6 +4851,11 @@ async def gateway_upstream_status(request: Request) -> Any:
         "accounts_cooling": 0,
         "accounts_expired": 0,
         "total_requests": 0,
+        "web_search_enabled": None,
+        "whitelist_enabled_count": None,
+        "quota_reset_in_seconds": None,
+        "quota_next_reset_at": "",
+        "quota_reset_hint": "",
         "error": "",
     }
     adm_tok = _upstream_admin_token()
@@ -4764,11 +4864,13 @@ async def gateway_upstream_status(request: Request) -> Any:
         hdrs["Authorization"] = f"Bearer {adm_tok}"
 
     try:
-        r_health, r_auth, r_rot, r_stats = await asyncio.gather(
+        r_health, r_auth, r_rot, r_stats, r_search, r_filter = await asyncio.gather(
             _client.get(f"{UPSTREAM}/health", headers=hdrs, timeout=3.0),
             _client.get(f"{UPSTREAM}/auth/check", headers=hdrs, timeout=3.0),
             _client.get(f"{UPSTREAM}/rotation", headers=hdrs, timeout=3.0),
             _client.get(f"{UPSTREAM}/stats", headers=hdrs, timeout=3.0),
+            _client.get(f"{UPSTREAM}/search-config", headers=hdrs, timeout=3.0),
+            _client.get(f"{UPSTREAM}/model-filter", headers=hdrs, timeout=3.0),
             return_exceptions=True,
         )
         if isinstance(r_health, Exception) or r_health.status_code >= 500:
@@ -4787,7 +4889,8 @@ async def gateway_upstream_status(request: Request) -> Any:
             if r_rot.status_code == 200:
                 base_info["auth_ok"] = True
                 try:
-                    accs = r_rot.json().get("accounts") or {}
+                    rot_json = r_rot.json() or {}
+                    accs = rot_json.get("accounts") or {}
                     if isinstance(accs, dict):
                         base_info["accounts_total"] = len(accs)
                         for st in accs.values():
@@ -4799,6 +4902,13 @@ async def gateway_upstream_status(request: Request) -> Any:
                                 base_info["accounts_cooling"] += 1
                             elif st.get("enabled", True):
                                 base_info["accounts_active"] += 1
+                    reset_sec = rot_json.get("quota_reset_in_seconds")
+                    next_reset_at = str(rot_json.get("quota_next_reset_at") or "").strip()
+                    if isinstance(reset_sec, (int, float)) and not isinstance(reset_sec, bool):
+                        sec_int = max(0, int(reset_sec))
+                        base_info["quota_reset_in_seconds"] = sec_int
+                        base_info["quota_next_reset_at"] = next_reset_at
+                        base_info["quota_reset_hint"] = _format_reset_hint(sec_int, next_reset_at)
                 except Exception:
                     pass
             elif r_rot.status_code == 401:
@@ -4809,6 +4919,28 @@ async def gateway_upstream_status(request: Request) -> Any:
             try:
                 totals = (r_stats.json() or {}).get("totals") or {}
                 base_info["total_requests"] = int(totals.get("requests") or 0)
+            except Exception:
+                pass
+
+        if not isinstance(r_search, Exception) and r_search.status_code == 200:
+            try:
+                sdata = r_search.json() or {}
+                if isinstance(sdata, dict) and "allow_web_search" in sdata:
+                    base_info["web_search_enabled"] = bool(sdata.get("allow_web_search"))
+            except Exception:
+                pass
+
+        if not isinstance(r_filter, Exception) and r_filter.status_code == 200:
+            try:
+                fdata = r_filter.json() or {}
+                if isinstance(fdata, dict):
+                    meta = fdata.get("models_meta")
+                    if isinstance(meta, list):
+                        base_info["whitelist_enabled_count"] = sum(
+                            1 for m in meta if isinstance(m, dict) and m.get("in_whitelist")
+                        )
+                    elif isinstance(fdata.get("models"), list):
+                        base_info["whitelist_enabled_count"] = len(fdata["models"])
             except Exception:
                 pass
     except Exception as exc:
@@ -4951,6 +5083,9 @@ async def api_token_create(request: Request) -> Any:
         expires_at = body_dict.get("expired_time")
     expire_action = body_dict.get("expire_action") or "delete"
     allow_web_search = bool(body_dict.get("allow_web_search", True))
+    error_cooldown = token_store.normalize_error_cooldown(
+        body_dict.get("error_cooldown"), default=True
+    )
     item = token_store.create(
         name,
         purpose=body_dict.get("purpose", ""),
@@ -4958,6 +5093,7 @@ async def api_token_create(request: Request) -> Any:
         expires_at=expires_at,
         expire_action=expire_action,
         allow_web_search=allow_web_search,
+        error_cooldown=error_cooldown,
         max_concurrency=body_dict.get("max_concurrency"),
         rate_limit_count=body_dict.get("rate_limit_count"),
         rate_limit_window=body_dict.get("rate_limit_window"),
@@ -4985,6 +5121,10 @@ def _apply_token_settings(token_id: int, body: dict[str, Any]) -> dict[str, Any]
         kwargs["expire_action"] = body.get("expire_action")
     if "allow_web_search" in body and isinstance(body.get("allow_web_search"), bool):
         kwargs["allow_web_search"] = body.get("allow_web_search")
+    if "error_cooldown" in body and body.get("error_cooldown") is not None:
+        kwargs["error_cooldown"] = token_store.normalize_error_cooldown(
+            body.get("error_cooldown"), default=True
+        )
     if "status" in body and isinstance(body.get("status"), int):
         kwargs["status"] = body.get("status")
     if "max_concurrency" in body:
@@ -5547,6 +5687,12 @@ def _circuit_slot(model: str) -> str:
     return cache_store._base_model(model or "")
 
 
+def _key_error_cooldown_enabled(tok: dict[str, Any] | None) -> bool:
+    if tok is None:
+        return True
+    return token_store.normalize_error_cooldown(tok.get("error_cooldown"), default=True)
+
+
 def _model_cooldown_remaining(model: str) -> int:
     slot = _circuit_slot(model)
     if not slot:
@@ -5709,7 +5855,7 @@ $('f').addEventListener('submit', async (e) => {
     const purposeBadge = d.purpose ? ` <span class="tag muted-badge" title="用途说明">${esc(d.purpose)}</span>` : '';
     $('res').innerHTML = `
       <div class="row" style="justify-content:space-between;margin-bottom:10px">
-        <div><b>${esc(d.name)}</b>${purposeBadge} <span class="tag ${d.model_mode === 'whitelist' ? 'warn' : 'info'}">${esc(scopeText)}</span> <span class="tag ${d.allow_web_search ? 'ok' : 'warn'}">${d.allow_web_search ? '允许联网搜索' : '禁止联网搜索'}</span> <span class="tag info">${esc(expText)}</span> <span class="tag info">${esc(rfText)}</span> <span class="tag muted-badge">${esc(rlParts.join(' · '))}</span></div>
+        <div><b>${esc(d.name)}</b>${purposeBadge} <span class="tag ${d.model_mode === 'whitelist' ? 'warn' : 'info'}">${esc(scopeText)}</span> <span class="tag ${d.allow_web_search ? 'ok' : 'warn'}">${d.allow_web_search ? '允许联网搜索' : '禁止联网搜索'}</span> <span class="tag ${d.error_cooldown === false ? 'muted-badge' : 'info'}">${d.error_cooldown === false ? '已关闭错误冷却' : '错误过多冷却'}</span> <span class="tag info">${esc(expText)}</span> <span class="tag info">${esc(rfText)}</span> <span class="tag muted-badge">${esc(rlParts.join(' · '))}</span></div>
         <div style="font-size:12px;color:var(--muted)">累计请求 ${esc(st.total ?? 0)} · 成功 ${esc(st.ok ?? 0)} · Token ${esc(st.total_tokens ?? 0)}</div>
       </div>
       <table>
@@ -5780,8 +5926,13 @@ async def my_quota_api(request: Request) -> Response:
         summary["rows"] = [
             r for r in (summary.get("rows") or []) if token_store.is_model_allowed(tok, str(r.get("model") or ""))
         ]
+    cooldown_enabled = _key_error_cooldown_enabled(tok)
     for m in summary.get("rows") or []:
-        m["cooldown_remaining"] = _model_cooldown_remaining(str(m.get("model") or ""))
+        m["cooldown_remaining"] = (
+            _model_cooldown_remaining(str(m.get("model") or ""))
+            if cooldown_enabled
+            else 0
+        )
     kid = quota_store.key_id(key)
     st = log_store.stats(kid)
     exp_ts = (tok or {}).get("expires_at")
@@ -5804,6 +5955,7 @@ async def my_quota_api(request: Request) -> Response:
             "name": tok.get("name") or "",
             "purpose": token_store.normalize_purpose(tok.get("purpose")),
             "allow_web_search": bool(tok.get("allow_web_search", True)),
+            "error_cooldown": cooldown_enabled,
             "model_mode": token_store.normalize_model_mode(tok.get("model_mode")),
             "allowed_models": token_store.normalize_allowed_models(tok.get("allowed_models")),
             "expires_at": exp_ts,
@@ -5833,6 +5985,8 @@ async def _serve_quota_query_model(
     name = (tok or {}).get("name") or quota_store.key_preview(api_key)
     purpose = token_store.normalize_purpose((tok or {}).get("purpose"))
     search_flag = "允许" if (tok or {}).get("allow_web_search", True) else "禁止"
+    cooldown_enabled = _key_error_cooldown_enabled(tok)
+    cooldown_flag = "开启（连续报错自动冷却5分钟）" if cooldown_enabled else "关闭（不锁定模型）"
     allowed_cnt = len(token_store.normalize_allowed_models((tok or {}).get("allowed_models")))
     scope_flag = f"仅限勾选（{allowed_cnt} 个基础模型）" if is_wl else "全模型放开"
     exp_ts = (tok or {}).get("expires_at")
@@ -5865,6 +6019,7 @@ async def _serve_quota_query_model(
         *([f"- 用途说明：{purpose}"] if purpose else []),
         f"- 可用模型范围：{scope_flag}",
         f"- 联网搜索权限：{search_flag}",
+        f"- 错误过多冷却：{cooldown_flag}",
         f"- 有效期：{exp_line}",
         f"- 额度刷新：{rf_line}",
         f"- 并发与频率限制：{conc_txt} · {win_txt}",
@@ -5877,7 +6032,7 @@ async def _serve_quota_query_model(
     rows = summary.get("rows") or []
     for m in rows:
         mname = str(m.get("model") or "")
-        cd = _model_cooldown_remaining(mname)
+        cd = _model_cooldown_remaining(mname) if cooldown_enabled else 0
         q_val = m.get("quota", 0)
         rem_val = m.get("remaining", 0)
         q_text = "不限" if q_val == quota_store.UNLIMITED else str(q_val)
@@ -6231,7 +6386,8 @@ async def proxy(request: Request, path: str) -> Response:
             return _cache_replay_response(model, replay)
 
     # ---------- 模型连续报错熔断冷却检查 ----------
-    if is_chat and model:
+    cooldown_enabled = _key_error_cooldown_enabled(_verified_tok)
+    if is_chat and model and cooldown_enabled:
         rem_cd = _model_cooldown_remaining(model)
         if rem_cd > 0:
             cd_msg = (
@@ -6295,6 +6451,7 @@ async def proxy(request: Request, path: str) -> Response:
             return _GuardedStreamingResponse(
                 _sse_with_ping(
                     method, url, headers, body, api_key, model, _kid, _kname, _t0,
+                    error_cooldown=cooldown_enabled,
                     on_finish=key_release,
                 ),
                 on_finish=key_release,
@@ -6348,7 +6505,8 @@ async def proxy(request: Request, path: str) -> Response:
     if is_chat and model:
         err_type, err_msg = _error_fields(resp.status_code, resp.content)
         if resp.status_code >= 400:
-            _record_model_error(model, resp.status_code)
+            if cooldown_enabled:
+                _record_model_error(model, resp.status_code)
         else:
             _record_model_success(model)
         log_store.record(
@@ -6493,6 +6651,7 @@ async def _sse_with_ping(
     api_key: str, model: str,
     kid: str = "", kname: str = "", t0: float = 0.0,
     unwrapper: Any | None = None,
+    error_cooldown: bool = True,
     on_finish: Callable[[], None] | None = None,
 ):
     """透传上游 SSE，等待期间插心跳；结束后把累计正文存进缓存。
@@ -6632,7 +6791,7 @@ async def _sse_with_ping(
             if outcome["kind"] == "ok":
                 _record_model_success(model)
                 quota_store.consume(api_key, model)
-            elif outcome["kind"] in ("error", "empty"):
+            elif outcome["kind"] in ("error", "empty") and error_cooldown:
                 _record_model_error(model, int(outcome.get("status") or 502))
             if outcome["kind"] == "ok":
                 if outcome["text"]:

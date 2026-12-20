@@ -7,7 +7,7 @@ import StatCard from '@/components/ui/StatCard.vue'
 import ModelStatsTable from '@/components/dashboard/ModelStatsTable.vue'
 import QuickApiExamples from '@/components/dashboard/QuickApiExamples.vue'
 import {
-  UserCheck,
+  RefreshCw,
   Users,
   Activity,
   AlertTriangle,
@@ -18,17 +18,50 @@ import {
 const accountsStore = useAccountsStore()
 const systemStore = useSystemStore()
 
-const activeAccountDisplay = computed(() => {
-  const acc = accountsStore.activeAccount
-  if (!acc) return '无激活账号'
-  const sub = acc.auth_user != null && acc.auth_user !== '' ? ` (u/${acc.auth_user})` : ''
-  return (acc.email || acc.name || acc.id) + sub
+const poolStats = computed(() => {
+  let ready = 0
+  let cooldown = 0
+  let expired = 0
+  let disabled = 0
+  for (const acc of accountsStore.accountRows) {
+    if (acc.enabled === false) {
+      disabled += 1
+      continue
+    }
+    if (acc.session_expired) {
+      expired += 1
+      continue
+    }
+    if (acc.is_available === false || (acc.cooldown_remaining || 0) > 0) {
+      cooldown += 1
+      continue
+    }
+    ready += 1
+  }
+  const total = accountsStore.accountRows.length
+  return {
+    total,
+    ready,
+    cooldown,
+    expired,
+    disabled,
+    readyPercent: total > 0 ? Math.round((ready / total) * 100) : 0,
+  }
 })
 
-const activeAccountTierDisplay = computed(() => {
-  const acc = accountsStore.activeAccount
-  if (!acc) return undefined
-  return `订阅: ${acc.tier || 'Free'}`
+const poolSummaryDisplay = computed(() => {
+  const { ready, cooldown, expired, disabled } = poolStats.value
+  const parts = [`可用 ${ready}`, `冷却 ${cooldown}`, `失效 ${expired}`]
+  if (disabled > 0) parts.push(`停用 ${disabled}`)
+  return parts.join(' · ')
+})
+
+const poolColor = computed<'default' | 'green' | 'amber' | 'red'>(() => {
+  const { total, ready } = poolStats.value
+  if (total === 0) return 'default'
+  if (ready === 0) return 'red'
+  if (ready === total) return 'green'
+  return 'amber'
 })
 
 const totalAccountsCount = computed(() => accountsStore.accountRows.length)
@@ -65,13 +98,13 @@ usePolling(loadData, 10000)
     <!-- Stat Cards Grid -->
     <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
       <StatCard
-        label="当前激活账号"
-        :value="activeAccountDisplay"
-        :sub-value="activeAccountTierDisplay"
-        :color="accountsStore.activeAccount ? 'green' : 'default'"
+        label="轮询池就绪率"
+        :value="`${poolStats.readyPercent}%`"
+        :sub-value="poolSummaryDisplay"
+        :color="poolColor"
       >
         <template #icon>
-          <UserCheck class="w-4 h-4 text-emerald-600" />
+          <RefreshCw class="w-4 h-4 text-emerald-600" />
         </template>
       </StatCard>
 

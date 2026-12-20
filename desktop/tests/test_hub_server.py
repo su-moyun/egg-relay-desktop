@@ -112,7 +112,7 @@ class FakeSupervisor:
     def restart_aistudio(self):
         self.calls.append(("restart_aistudio",))
 
-    def create_api_key(self, name: str):
+    def create_api_key(self, name: str, **kwargs):
         new_id = max((int(item["id"]) for item in self.keys), default=0) + 1
         item = {
             "id": new_id,
@@ -120,8 +120,12 @@ class FakeSupervisor:
             "key": f"sk-{name}-{new_id}",
             "status": 1,
         }
+        item.update(kwargs)
         self.keys.append(item)
-        self.calls.append(("create_api_key", name))
+        if kwargs:
+            self.calls.append(("create_api_key", name, dict(kwargs)))
+        else:
+            self.calls.append(("create_api_key", name))
         return dict(item)
 
     def toggle_api_key(self, token_id: int):
@@ -515,6 +519,11 @@ def test_hub_keys_tunnel_wizard_and_tool_actions(hub_env, monkeypatch):
     assert "confirmDeleteKey(" in html
     assert "/api/desktop/keys/known-models" in html
     assert "onEditKeyModelModeChange(" in html
+    assert "edit-key-error-cooldown-" in html
+    assert "错误过多冷却" in html
+    assert "免错误冷却" in html
+    assert "错误冷却:开启" in html
+    assert "错误冷却:关闭" in html
     assert "🥚" not in html
     assert 'src="/icon.png"' in html
     icon_resp = client.get("/icon.png")
@@ -637,6 +646,56 @@ def test_hub_keys_tunnel_wizard_and_tool_actions(hub_env, monkeypatch):
         headers=_AUTH,
         json={"target": "unknown"},
     ).status_code == 400
+
+
+def test_hub_key_error_cooldown_toggle_and_validation(hub_env):
+    hub, fake, paths, client, opened = hub_env
+
+    html = client.get("/").text
+    assert "edit-key-error-cooldown-" in html
+    assert "错误过多冷却" in html
+    assert "免错误冷却" in html
+    assert "错误冷却:开启" in html
+    assert "错误冷却:关闭" in html
+
+    r = client.post(
+        "/api/desktop/keys/create",
+        headers=_AUTH,
+        json={"name": "冷却关闭测试", "error_cooldown": False},
+    )
+    assert r.status_code == 200
+    created = r.json()["key"]
+    assert created["error_cooldown"] is False
+    assert ("create_api_key", "冷却关闭测试", {"error_cooldown": False}) in fake.calls
+
+    for bad_value in ("false", 0, 1, None):
+        r_bad = client.post(
+            "/api/desktop/keys/create",
+            headers=_AUTH,
+            json={"name": "坏值测试", "error_cooldown": bad_value},
+        )
+        assert r_bad.status_code == 400
+
+    r = client.post(
+        "/api/desktop/keys/update",
+        headers=_AUTH,
+        json={"id": created["id"], "error_cooldown": False},
+    )
+    assert r.status_code == 200
+    assert r.json()["key"]["error_cooldown"] is False
+    assert (
+        "update_api_key",
+        int(created["id"]),
+        {"error_cooldown": False},
+    ) in fake.calls
+
+    for bad_value in ("false", 0, 1, None):
+        r_bad = client.post(
+            "/api/desktop/keys/update",
+            headers=_AUTH,
+            json={"id": created["id"], "error_cooldown": bad_value},
+        )
+        assert r_bad.status_code == 400
 
 
 def test_hub_import_json_cookie_flow(hub_env, monkeypatch):
@@ -1240,6 +1299,12 @@ def test_hub_key_metadata_rotate_and_copy_info(hub_env):
     assert "/__gateway/guide/cf-worker" in html
     assert "CF_WORKER_FIXED_URL_GUIDE.md" in html
     assert "固定域名入口" in html
+    assert 'id="quick-local-card"' in html
+    assert "本机快速接入" in html
+    assert "copyHubApiUrl()" in html
+    assert "createHubSelfKey()" in html
+    assert "copyHubUrlAndKey()" in html
+    assert "随机上游端口仅作底层调试兜底" in html
 
     # Hub HTML includes purpose inputs for create and edit forms.
     assert 'id="key-purpose"' in html

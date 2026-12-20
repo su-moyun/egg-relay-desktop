@@ -17,6 +17,7 @@ import {
   Trash2,
   Folder,
   Check,
+  Puzzle,
 } from 'lucide-vue-next'
 const accountsStore = useAccountsStore()
 const systemStore = useSystemStore()
@@ -135,6 +136,21 @@ async function handleDeletePreset(presetId: string, name: string) {
           <Plus class="w-4 h-4" />
           <span>导入 Cookies</span>
         </Button>
+      </div>
+    </div>
+
+    <!-- Edge Extension Cookie Sync Hint -->
+    <div class="flex items-start gap-2.5 rounded-xl border border-sky-200/80 bg-sky-50/70 px-3.5 py-2.5 text-xs leading-relaxed text-sky-900">
+      <Puzzle class="w-3.5 h-3.5 text-sky-600 shrink-0 mt-0.5" />
+      <div>
+        <span class="font-semibold">Edge 扩展自动同步 Cookie：</span>
+        在 Edge
+        <code class="px-1 py-0.5 rounded bg-sky-100/80 font-mono text-[11px]">edge://extensions</code>
+        开启开发者模式后，加载仓库
+        <code class="px-1 py-0.5 rounded bg-sky-100/80 font-mono text-[11px]">extension/edge-cookie-sync</code>
+        即可自动探测导入包含
+        <code class="px-1 py-0.5 rounded bg-sky-100/80 font-mono text-[11px]">HttpOnly</code>
+        的 Cookie 并后台保活。
       </div>
     </div>
 

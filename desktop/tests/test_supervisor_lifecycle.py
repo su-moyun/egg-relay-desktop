@@ -177,6 +177,43 @@ def test_gateway_env_includes_cloudflared_protocol(tmp_path):
     assert default_supervisor.gateway_env(13001)["GATEWAY_CLOUDFLARED_PROTOCOL"] == "auto"
 
 
+def test_api_key_error_cooldown_passthrough(tmp_path, monkeypatch):
+    paths = resolve_app_paths(tmp_path / "root")
+    supervisor = RelaySupervisor(
+        paths,
+        settings=DesktopSettings(proxy_mode="direct"),
+        secrets=_dummy_secrets(),
+    )
+    captured: list[tuple[str, str, dict]] = []
+
+    def fake_gateway_json(method, path, **kwargs):
+        captured.append((method, path, kwargs))
+        body = kwargs.get("json_body") or {}
+        return {"success": True, "data": {"id": 1, **body}}
+
+    monkeypatch.setattr(supervisor, "_gateway_json", fake_gateway_json)
+
+    created = supervisor.create_api_key("cooldown-off", error_cooldown=False)
+    assert created.get("error_cooldown") is False
+    method, path, kwargs = captured[-1]
+    assert method == "POST"
+    assert path == "/api/token/"
+    assert kwargs["json_body"]["error_cooldown"] is False
+
+    updated = supervisor.update_api_key(1, error_cooldown=False)
+    assert updated.get("error_cooldown") is False
+    method, path, kwargs = captured[-1]
+    assert method == "PUT"
+    assert path == "/api/token/1"
+    assert kwargs["json_body"] == {"error_cooldown": False}
+
+    # Existing parameter shapes stay unchanged when the flag is omitted.
+    supervisor.create_api_key("plain")
+    assert "error_cooldown" not in captured[-1][2]["json_body"]
+    supervisor.update_api_key(1, name="plain-renamed")
+    assert captured[-1][2]["json_body"] == {"name": "plain-renamed"}
+
+
 def test_get_quick_tunnel_status_new_and_legacy_gateway(tmp_path, monkeypatch):
     paths = resolve_app_paths(tmp_path / "root")
     supervisor = RelaySupervisor(

@@ -1066,6 +1066,7 @@ class RelaySupervisor:
         ttl_seconds: int | None = None,
         expire_action: str | None = None,
         allow_web_search: bool | None = None,
+        error_cooldown: bool | None = None,
         max_concurrency: int | None = None,
         rate_limit_count: int | None = None,
         rate_limit_window: int | None = None,
@@ -1083,6 +1084,8 @@ class RelaySupervisor:
             body["expire_action"] = str(expire_action).strip()
         if allow_web_search is not None:
             body["allow_web_search"] = bool(allow_web_search)
+        if error_cooldown is not None:
+            body["error_cooldown"] = bool(error_cooldown)
         if max_concurrency is not None:
             body["max_concurrency"] = int(max_concurrency)
         if rate_limit_count is not None:
@@ -1170,6 +1173,7 @@ class RelaySupervisor:
         name: str | None = None,
         purpose: str | None = None,
         allow_web_search: bool | None = None,
+        error_cooldown: bool | None = None,
         status: int | None = None,
         ttl_seconds: Any = _UNSET,
         expire_action: str | None = None,
@@ -1188,6 +1192,8 @@ class RelaySupervisor:
             payload["purpose"] = str(purpose).strip()[:120]
         if allow_web_search is not None:
             payload["allow_web_search"] = bool(allow_web_search)
+        if error_cooldown is not None:
+            payload["error_cooldown"] = bool(error_cooldown)
         if status is not None:
             payload["status"] = int(status)
         if ttl_seconds is not _UNSET:

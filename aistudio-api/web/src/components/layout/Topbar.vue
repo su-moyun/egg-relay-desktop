@@ -1,9 +1,10 @@
 <script setup lang="ts">
+import { computed } from 'vue'
 import { Menu, Key, RefreshCw, ShieldAlert, ShieldCheck, Sun, Moon, Palette } from 'lucide-vue-next'
 import { useAuthStore } from '@/stores/auth.ts'
 import { useThemeStore } from '@/stores/theme.ts'
 
-defineProps<{
+const props = defineProps<{
   title: string
   refreshing?: boolean
   embedded?: boolean
@@ -18,6 +19,19 @@ const emit = defineEmits<{
 
 const authStore = useAuthStore()
 const theme = useThemeStore()
+
+// 内嵌在 Egg Relay 控制台（/admin）时由外层统一同步主题，隐藏重复的主题/外观入口；
+// 独立访问 :8080 时保持原样显示。
+const hideThemeControls = computed(() => {
+  if (props.embedded) return true
+  if (typeof window === 'undefined') return false
+  try {
+    if (window.self !== window.top) return true
+  } catch {
+    return true
+  }
+  return window.location.pathname.startsWith('/upstream')
+})
 </script>
 
 <template>
@@ -56,6 +70,7 @@ const theme = useThemeStore()
       </div>
 
       <button
+        v-if="!hideThemeControls"
         type="button"
         class="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium text-gray-700 bg-gray-100 hover:bg-gray-200/80 rounded-xl transition-colors cursor-pointer"
         :title="theme.state.mode === 'dark' ? '一键切换白天模式' : '一键切换暗夜模式'"
@@ -67,6 +82,7 @@ const theme = useThemeStore()
       </button>
 
       <button
+        v-if="!hideThemeControls"
         type="button"
         class="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium text-gray-700 bg-gray-100 hover:bg-gray-200/80 rounded-xl transition-colors cursor-pointer"
         title="自定义背景图片、主题颜色与毛玻璃效果"

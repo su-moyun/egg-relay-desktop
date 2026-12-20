@@ -1501,6 +1501,11 @@ class HubServer:
             if not isinstance(raw_search, bool):
                 raise ValueError("allow_web_search 必须是布尔值")
             kwargs["allow_web_search"] = raw_search
+        if "error_cooldown" in body:
+            raw_cooldown = body.get("error_cooldown")
+            if not isinstance(raw_cooldown, bool):
+                raise ValueError("error_cooldown 必须是布尔值")
+            kwargs["error_cooldown"] = raw_cooldown
         if "max_concurrency" in body:
             mc = _parse_optional_key_limit(body.get("max_concurrency"), "max_concurrency")
             if mc is not None:
@@ -1563,6 +1568,11 @@ class HubServer:
             if not isinstance(raw_search, bool):
                 raise ValueError("allow_web_search 必须是布尔值")
             payload["allow_web_search"] = raw_search
+        if "error_cooldown" in body:
+            raw_cooldown = body.get("error_cooldown")
+            if not isinstance(raw_cooldown, bool):
+                raise ValueError("error_cooldown 必须是布尔值")
+            payload["error_cooldown"] = raw_cooldown
         if "status" in body:
             raw_status = body.get("status")
             if (
@@ -2825,6 +2835,27 @@ window.__INITIAL_APPEARANCE__ = /*__INITIAL_APPEARANCE__*/{};
       </div>
     </section>
 
+    <section class="card span2" id="quick-local-card">
+      <div class="card-head"><h2>本机快速接入</h2><span class="hint">日常统一连网关 :3001/v1（兼容配额/缓存/日志），随机上游端口仅作底层调试兜底</span></div>
+      <div class="kv">
+        <div class="kv-row">
+          <span>网关 API 地址 (OpenAI Base URL)</span>
+          <b class="mono"><span id="hub-quick-api-url">尚未就绪</span> <button type="button" class="btn sm ghost" style="margin-left:8px" onclick="copyHubApiUrl()">复制地址</button></b>
+        </div>
+      </div>
+      <div class="key-form-row" style="margin-top:10px">
+        <select id="hub-quick-key-select" style="flex:1.4;min-width:210px;margin-top:0" onchange="onHubQuickKeyChange()">
+          <option value="">暂无可用密钥（点击右侧一键生成）</option>
+        </select>
+        <button type="button" class="btn" id="btn-hub-gen-self-key" style="flex:0 0 auto" onclick="createHubSelfKey()">+ 一键生成本机自用密钥</button>
+        <button type="button" class="btn primary" style="flex:0 0 auto" onclick="copyHubUrlAndKey()">复制 URL + 密钥</button>
+      </div>
+      <details class="manual" id="hub-upstream-direct-details">
+        <summary>高级：底层反代直连端口（仅调试兜底，绕过网关配额、缓存与调用日志）</summary>
+        <div id="hub-upstream-direct-body" class="kv" style="margin-top:8px"></div>
+      </details>
+    </section>
+
     <section class="card span2">
       <div class="card-head"><h2>Google 账号</h2><span class="hint">登录后自动导入 AI Studio 账号池</span></div>
       <div id="accounts-body"></div>
@@ -2954,7 +2985,7 @@ window.__INITIAL_APPEARANCE__ = /*__INITIAL_APPEARANCE__*/{};
 <div id="toast" class="toast"></div>
 <script>
 const HUB_TOKEN = "__HUB_TOKEN__";
-const pageState = { data: null, login: null, loginTimer: null, loginWasRunning: false, lastSuccessShown: false, editingKeyId: null, confirmDeleteKeyId: null, updateTimer: null, forceShowUpdate: false, knownModels: null, copyModalCtx: null, appearance: window.__INITIAL_APPEARANCE__ || {}, lastAppearanceSig: "" };
+const pageState = { data: null, login: null, loginTimer: null, loginWasRunning: false, lastSuccessShown: false, editingKeyId: null, confirmDeleteKeyId: null, updateTimer: null, forceShowUpdate: false, knownModels: null, copyModalCtx: null, selectedQuickKey: "", appearance: window.__INITIAL_APPEARANCE__ || {}, lastAppearanceSig: "" };
 
 function hubEffectiveDark(cfg) {
   const c = cfg || {};
@@ -3329,11 +3360,13 @@ function renderState(data) {
   }
   $("status-body").innerHTML =
     '<div class="kv-row"><span>上游 AI 服务</span><b>' + (svc.ai_healthy ? "正常" : "未连接") +
-      (svc.ai_port ? " · 端口 " + esc(svc.ai_port) : "") + '</b></div>' +
+      (svc.ai_port ? " · 端口 " + esc(svc.ai_port) + ' <span class="small">（随机端口仅作底层调试兜底）</span>' : "") + '</b></div>' +
     '<div class="kv-row"><span>网关服务</span><b>' + (svc.gateway_healthy ? "正常" : "未连接") +
       (svc.gateway_port ? " · 端口 " + esc(svc.gateway_port) : "") + '</b></div>' +
     '<div class="kv-row"><span>本机 API 地址</span><b class="mono">' +
-      esc(data.local_api_url || "尚未就绪") + '</b></div>' +
+      esc(data.local_api_url || "尚未就绪") +
+      (data.local_api_url ? ' <button type="button" class="btn sm ghost" style="margin-left:8px" onclick="copyHubApiUrl()">复制</button>' : '') +
+      '</b></div>' +
     (fdHasUrl ? '<div class="kv-row"><span>固定域名入口</span><b class="mono">' +
       esc(fdDisplayUrl) + '<span class="small">' + esc(fdStatusText) + '</span></b></div>' : "") +
     '<div class="kv-row"><span>临时公网隧道</span><b>' +
@@ -3387,6 +3420,7 @@ function renderState(data) {
 
   const keys = Array.isArray(data.api_keys) ? data.api_keys : [];
   renderKeys(keys);
+  renderQuickLocalConnect(data, keys);
 
   const proxy = data.proxy || {};
   $("proxy-mode").value = proxy.mode || "auto";
@@ -3617,6 +3651,95 @@ async function ensureKnownModelsLoaded(kid, refresh, selectedList) {
     }
   }
 }
+function renderQuickLocalConnect(data, keys) {
+  const apiUrlEl = $("hub-quick-api-url");
+  const apiUrl = String((data && data.local_api_url) || "").trim();
+  if (apiUrlEl) { apiUrlEl.textContent = apiUrl || "尚未就绪"; }
+
+  const sel = $("hub-quick-key-select");
+  if (sel) {
+    const activeKeys = (Array.isArray(keys) ? keys : []).filter(function (k) {
+      return k && Number(k.status) === 1 && k.key;
+    });
+    const prev = pageState.selectedQuickKey || sel.value || "";
+    if (activeKeys.length) {
+      sel.innerHTML = activeKeys.map(function (k) {
+        const fullKey = formatApiKey(k.key);
+        const label = (k.name || "API Key") + (k.purpose ? " · " + k.purpose : "") + " (" + fullKey.slice(0, 9) + "...)";
+        return '<option value="' + esc(fullKey) + '">' + esc(label) + '</option>';
+      }).join("");
+      const hasPrev = prev && activeKeys.some(function (k) { return formatApiKey(k.key) === prev; });
+      sel.value = hasPrev ? prev : formatApiKey(activeKeys[0].key);
+      pageState.selectedQuickKey = sel.value;
+    } else {
+      sel.innerHTML = '<option value="">暂无可用密钥（点击右侧一键生成）</option>';
+      pageState.selectedQuickKey = "";
+    }
+  }
+
+  const upBody = $("hub-upstream-direct-body");
+  if (upBody) {
+    const svc = (data && data.services) || {};
+    const aiBase = String(svc.ai_base_url || "").replace(/\\/+$/, "");
+    if (aiBase) {
+      const upV1 = aiBase + "/v1";
+      const upV1b = aiBase + "/v1beta";
+      upBody.innerHTML =
+        '<div class="kv-row"><span>底层 OpenAI /v1</span><b class="mono">' + esc(upV1) +
+        ' <button type="button" class="btn sm ghost" style="margin-left:8px" onclick="copyHubUpstreamUrl(0)">复制</button></b></div>' +
+        '<div class="kv-row"><span>底层 Gemini /v1beta</span><b class="mono">' + esc(upV1b) +
+        ' <button type="button" class="btn sm ghost" style="margin-left:8px" onclick="copyHubUpstreamUrl(1)">复制</button></b></div>';
+    } else {
+      upBody.innerHTML = '<div class="small">底层 AI 服务尚未就绪</div>';
+    }
+  }
+}
+function onHubQuickKeyChange() {
+  const sel = $("hub-quick-key-select");
+  pageState.selectedQuickKey = sel ? String(sel.value || "") : "";
+}
+function copyHubApiUrl() {
+  const apiUrl = String((pageState.data && pageState.data.local_api_url) || "").trim();
+  if (!apiUrl) { toast("本机网关地址尚未就绪", "err", { category: "gateway" }); return; }
+  copyText(apiUrl, "已复制本机网关地址：" + apiUrl);
+}
+function copyHubUpstreamUrl(kind) {
+  const svc = (pageState.data && pageState.data.services) || {};
+  const aiBase = String(svc.ai_base_url || "").replace(/\\/+$/, "");
+  if (!aiBase) { toast("底层 AI 服务尚未就绪", "err", { category: "aistudio" }); return; }
+  const target = (kind === 1 || kind === "v1beta") ? (aiBase + "/v1beta") : (aiBase + "/v1");
+  copyText(target, "已复制底层直连地址：" + target);
+}
+async function createHubSelfKey() {
+  const btn = $("btn-hub-gen-self-key");
+  const old = btn ? btn.textContent : "";
+  if (btn) { btn.disabled = true; btn.textContent = "生成中..."; }
+  try {
+    const res = await api("/api/desktop/keys/create", { name: "本机自用", purpose: "本机快速接入" });
+    if (res && res.key && res.key.key) {
+      pageState.selectedQuickKey = formatApiKey(res.key.key);
+    }
+    toast("已生成本机自用密钥", "ok");
+    await refreshState();
+  } catch (err) {
+    showErrorToast(err, "gateway");
+  } finally {
+    if (btn) { btn.disabled = false; btn.textContent = old || "+ 一键生成本机自用密钥"; }
+  }
+}
+function copyHubUrlAndKey() {
+  const apiUrl = String((pageState.data && pageState.data.local_api_url) || "").trim();
+  if (!apiUrl) { toast("本机网关地址尚未就绪", "err", { category: "gateway" }); return; }
+  const sel = $("hub-quick-key-select");
+  const keyVal = String((sel && sel.value) || pageState.selectedQuickKey || "").trim();
+  if (!keyVal) { toast("请先选择或点击「+ 一键生成本机自用密钥」", "err", { category: "gateway" }); return; }
+  const lines = [
+    "API 地址 (Base URL): " + apiUrl,
+    "API 密钥 (API Key): " + keyVal,
+    "提示: 日常请统一使用网关 /v1 地址（支持配额、缓存与日志）。"
+  ];
+  copyText(lines.join("\\n"), "已复制本机接入地址与密钥");
+}
 function onEditKeyModelModeChange(id) {
   const kid = Number(id);
   const sel = $("edit-key-model-mode-" + kid);
@@ -3708,6 +3831,7 @@ function renderKeys(keys, force) {
     ? list.map(function (key, index) {
         const disabled = Number(key.status) === 2;
         const allowSearch = key.allow_web_search !== false;
+        const errorCooldown = key.error_cooldown !== false;
         const modelMode = key.model_mode === "whitelist" ? "whitelist" : "all";
         const allowedModels = Array.isArray(key.allowed_models) ? key.allowed_models : [];
         const kid = Number(key.id);
@@ -3765,6 +3889,7 @@ function renderKeys(keys, force) {
             '<input id="edit-key-rate-win-' + kid + '" type="number" min="1" value="' + esc(rateWinVal) + '" placeholder="秒(60)">' +
             '</div>' +
             '<label class="chk-row"><input id="edit-key-search-' + kid + '" type="checkbox"' + (allowSearch ? " checked" : "") + '><span>允许联网搜索</span></label>' +
+            '<label class="chk-row"><input id="edit-key-error-cooldown-' + kid + '" type="checkbox"' + (errorCooldown ? " checked" : "") + '><span>错误过多冷却（防连续 503 等报错锁定，关闭后不锁定模型）</span></label>' +
             '<label class="small" for="edit-key-model-mode-' + kid + '">可用模型范围（与配额 0 解耦）</label>' +
             '<select id="edit-key-model-mode-' + kid + '" onchange="onEditKeyModelModeChange(' + kid + ')">' +
             '<option value="all"' + (modelMode === "all" ? " selected" : "") + '>全放开（全部模型可用）</option>' +
@@ -3821,6 +3946,7 @@ function renderKeys(keys, force) {
           purposeTag +
           '<span class="tag ' + (disabled ? "warn" : "ok") + '">' + (disabled ? "已停用" : "已启用") + '</span>' +
           '<span class="tag ' + (allowSearch ? "" : "warn") + '">' + (allowSearch ? "可联网" : "禁联网") + '</span>' +
+          (errorCooldown ? '' : '<span class="tag" title="已关闭错误过多自动冷却">免错误冷却</span>') +
           modelTag + expTag + concTag + winTag + '</div>' +
           '<span class="sub-line key-value">' + esc(formatApiKey(key.key)) + '</span>' + expLine + whitelistHint + '</div>' +
           '<div class="key-actions">' + actionsHtml + '</div></div>';
@@ -3912,6 +4038,7 @@ async function saveEditKey(id) {
   const nameInput = $("edit-key-name-" + kid);
   const purposeInput = $("edit-key-purpose-" + kid);
   const searchInput = $("edit-key-search-" + kid);
+  const cooldownInput = $("edit-key-error-cooldown-" + kid);
   const modeSel = $("edit-key-model-mode-" + kid);
   const customInput = $("edit-key-custom-models-" + kid);
   const name = nameInput ? nameInput.value.trim() : "";
@@ -3919,6 +4046,7 @@ async function saveEditKey(id) {
   const payload = { id: kid, name: name };
   if (purposeInput) { payload.purpose = purposeInput.value.trim(); }
   if (searchInput) { payload.allow_web_search = Boolean(searchInput.checked); }
+  if (cooldownInput) { payload.error_cooldown = Boolean(cooldownInput.checked); }
   const ttlSel = $("edit-key-ttl-" + kid);
   if (ttlSel) {
     if (ttlSel.value === "") {
@@ -4035,7 +4163,7 @@ function buildHubCopyText() {
     const modelPart = token.model_mode === "whitelist"
       ? (" · 可用模型: 仅限 " + (Array.isArray(token.allowed_models) ? token.allowed_models.length : 0) + " 个")
       : " · 可用模型: 全放开";
-    lines.push("权限与有效期: " + searchStr + modelPart + " · 有效期: " + expStr + concPart + winPart);
+    lines.push("权限与有效期: " + searchStr + " · " + (token.error_cooldown !== false ? "错误冷却:开启" : "错误冷却:关闭") + modelPart + " · 有效期: " + expStr + concPart + winPart);
   }
   if (includeQuota && quotaSummary && quotaSummary.default != null) {
     const defVal = quotaSummary.default;

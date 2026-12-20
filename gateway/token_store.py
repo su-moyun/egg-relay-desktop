@@ -180,10 +180,31 @@ def normalize_purpose(raw: object) -> str:
     return str(raw).strip()[:120]
 
 
+def normalize_error_cooldown(val: object, *, default: bool = True) -> bool:
+    """规范化单密钥「错误过多冷却」开关（默认开启）。"""
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, (int, float)):
+        if val == 0:
+            return False
+        if val == 1:
+            return True
+    if isinstance(val, str):
+        low = val.strip().lower()
+        if low in {"0", "false", "off", "no", "disabled"}:
+            return False
+        if low in {"1", "true", "on", "yes", "enabled"}:
+            return True
+    return default
+
+
 def _format_token(it: dict[str, Any]) -> dict[str, Any]:
     out = dict(it)
     out["purpose"] = normalize_purpose(out.get("purpose"))
     out.setdefault("allow_web_search", True)
+    out["error_cooldown"] = normalize_error_cooldown(
+        out.get("error_cooldown"), default=True
+    )
     out["ttl_seconds"] = _as_optional_int(out.get("ttl_seconds"))
     out["expires_at"] = _as_optional_int(out.get("expires_at"))
     out["expire_action"] = normalize_expire_action(out.get("expire_action"))
@@ -431,6 +452,7 @@ def create(
     expires_at: object = None,
     expire_action: object = "delete",
     allow_web_search: bool = True,
+    error_cooldown: bool = True,
     max_concurrency: object = None,
     rate_limit_count: object = None,
     rate_limit_window: object = None,
@@ -454,6 +476,7 @@ def create(
             "key": secrets.token_hex(24),
             "status": 1,
             "allow_web_search": bool(allow_web_search),
+            "error_cooldown": normalize_error_cooldown(error_cooldown, default=True),
             "created_at": cur_ts,
             "ttl_seconds": ttl,
             "expires_at": exp,
@@ -479,6 +502,7 @@ def update(
     expires_at: object = _UNSET,
     expire_action: object = _UNSET,
     allow_web_search: object = _UNSET,
+    error_cooldown: object = _UNSET,
     status: object = _UNSET,
     max_concurrency: object = _UNSET,
     rate_limit_count: object = _UNSET,
@@ -505,6 +529,11 @@ def update(
                 it["expire_action"] = normalize_expire_action(expire_action)
             if allow_web_search is not _UNSET and isinstance(allow_web_search, bool):
                 it["allow_web_search"] = allow_web_search
+            if error_cooldown is not _UNSET:
+                it["error_cooldown"] = normalize_error_cooldown(
+                    error_cooldown,
+                    default=normalize_error_cooldown(it.get("error_cooldown"), default=True),
+                )
             if status is not _UNSET and isinstance(status, int) and status in (1, 2):
                 it["status"] = status
             if max_concurrency is not _UNSET:
@@ -603,6 +632,7 @@ def seed_for_test(
     rate_limit_window: int | None = None,
     model_mode: str = "all",
     allowed_models: list[str] | None = None,
+    error_cooldown: bool = True,
 ) -> dict[str, Any]:
     load()
     global _NEXT_ID
@@ -626,6 +656,7 @@ def seed_for_test(
                 it["rate_limit_window"] = _as_optional_int(rate_limit_window)
                 it["model_mode"] = normalize_model_mode(model_mode)
                 it["allowed_models"] = normalize_allowed_models(allowed_models)
+                it["error_cooldown"] = normalize_error_cooldown(error_cooldown, default=True)
                 _persist()
                 return _format_token(it)
         tid = _NEXT_ID
@@ -637,6 +668,7 @@ def seed_for_test(
             "key": raw,
             "status": status,
             "allow_web_search": True,
+            "error_cooldown": normalize_error_cooldown(error_cooldown, default=True),
             "created_at": cur_ts,
             "ttl_seconds": ttl,
             "expires_at": exp,
