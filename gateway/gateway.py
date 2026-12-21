@@ -77,7 +77,10 @@ import admin_ui
 import cache_store
 import log_store
 import quota_store
+import repo_updater
 import token_store
+
+_UPDATE_LOCK = asyncio.Lock()
 SEGMENTED_PREFIX = "流式扛截断-"
 
 UPSTREAM = os.getenv("GATEWAY_UPSTREAM", "http://127.0.0.1:8080").rstrip("/")
@@ -469,55 +472,358 @@ def _quick_guard(
 
 
 _CN_ERROR_HINTS = [
-    ("high demand", "上游模型繁忙，请稍后重试"),
-    ("rate limit", "触发上游限流，请稍后重试"),
-    ("too many requests", "请求过于频繁，请稍后重试"),
-    ("quota", "上游额度不足，请联系管理员"),
-    ("overload", "上游服务过载，请稍后重试"),
-    ("unavailable", "上游服务暂时不可用，请稍后重试"),
-    ("deadline", "上游响应超时，请重试"),
-    ("timed out", "上游响应超时，请重试"),
-    ("timeout", "上游响应超时，请重试"),
-    ("unauthorized", "上游认证失败，请联系管理员"),
-    ("prohibited_content", "触发上游内容拦截，请调整预设或措辞"),
-    ("model turn", "预设末尾不能是 model 轮次，请检查预填充设置"),
-    ("only works in thinking mode", "该模型必须开启思考模式，请调高思考强度"),
-    ("location is not supported", "当前出口地区不受支持，请联系管理员"),
-    ("region not supported", "当前出口地区不受支持，请联系管理员"),
-    ("invalid argument", "请求包含无效参数，请检查预设或附加参数"),
-    ("permission", "上游权限不足，请联系管理员"),
-    ("invalid api key", "上游密钥无效，请联系管理员"),
-    ("invalid token", "密钥无效或已被停用，请联系管理员"),
-    ("not found", "上游模型不存在"),
-    ("internal", "上游内部错误，请稍后重试"),
+    (
+        "expired sessions",
+        "上游账号登录态全部失效；解决方案：请让管理员在「本地反代 → 账号池与 Cookie」重新导入 Cookie 或使用 Edge 扩展同步",
+    ),
+    (
+        "please import fresh cookies",
+        "上游账号登录态全部失效；解决方案：请让管理员在「本地反代 → 账号池与 Cookie」重新导入 Cookie 或使用 Edge 扩展同步",
+    ),
+    (
+        "session expired",
+        "上游账号登录态全部失效；解决方案：请让管理员在「本地反代 → 账号池与 Cookie」重新导入 Cookie 或使用 Edge 扩展同步",
+    ),
+    (
+        "no available account",
+        "上游可用账号当前全部处于冷却或限额中；解决方案：请稍候重试、切换其他模型或等待每日 16:00 配额重置",
+    ),
+    (
+        "all accounts",
+        "上游可用账号当前全部处于冷却或限额中；解决方案：请稍候重试、切换其他模型或等待每日 16:00 配额重置",
+    ),
+    (
+        "cooldown",
+        "上游可用账号当前全部处于冷却或限额中；解决方案：请稍候重试、切换其他模型或等待每日 16:00 配额重置",
+    ),
+    (
+        "proxyerror",
+        "网络代理连接异常；解决方案：请检查本机代理端口是否开启、代理节点是否可用及分流规则",
+    ),
+    (
+        "tunnel connection failed",
+        "网络代理连接异常；解决方案：请检查本机代理端口是否开启、代理节点是否可用及分流规则",
+    ),
+    (
+        "socks",
+        "网络代理连接异常；解决方案：请检查本机代理端口是否开启、代理节点是否可用及分流规则",
+    ),
+    (
+        "connecterror",
+        "无法连接本地反代或独立上游；解决方案：请检查上游服务是否已启动、端口与 GATEWAY_UPSTREAM 地址是否一致",
+    ),
+    (
+        "all connection attempts failed",
+        "无法连接本地反代或独立上游；解决方案：请检查上游服务是否已启动、端口与 GATEWAY_UPSTREAM 地址是否一致",
+    ),
+    (
+        "connection refused",
+        "无法连接本地反代或独立上游；解决方案：请检查上游服务是否已启动、端口与 GATEWAY_UPSTREAM 地址是否一致",
+    ),
+    (
+        "10061",
+        "无法连接本地反代或独立上游；解决方案：请检查上游服务是否已启动、端口与 GATEWAY_UPSTREAM 地址是否一致",
+    ),
+    (
+        "name or service not known",
+        "无法连接本地反代或独立上游；解决方案：请检查上游服务是否已启动、端口与 GATEWAY_UPSTREAM 地址是否一致",
+    ),
+    (
+        "nodename nor servname",
+        "无法连接本地反代或独立上游；解决方案：请检查上游服务是否已启动、端口与 GATEWAY_UPSTREAM 地址是否一致",
+    ),
+    (
+        "ssl",
+        "TLS/HTTP 连接异常或中途断开；解决方案：请检查代理稳定性或开启流式「流式扛截断-」重试",
+    ),
+    (
+        "tls",
+        "TLS/HTTP 连接异常或中途断开；解决方案：请检查代理稳定性或开启流式「流式扛截断-」重试",
+    ),
+    (
+        "handshake",
+        "TLS/HTTP 连接异常或中途断开；解决方案：请检查代理稳定性或开启流式「流式扛截断-」重试",
+    ),
+    (
+        "remoteprotocolerror",
+        "TLS/HTTP 连接异常或中途断开；解决方案：请检查代理稳定性或开启流式「流式扛截断-」重试",
+    ),
+    (
+        "readtimeout",
+        "请求等待上游超时；解决方案：建议开启流式传输并改用「流式扛截断-」模型保活，或检查代理/独立上游连通性",
+    ),
+    (
+        "connecttimeout",
+        "请求等待上游超时；解决方案：建议开启流式传输并改用「流式扛截断-」模型保活，或检查代理/独立上游连通性",
+    ),
+    (
+        "deadline",
+        "请求等待上游超时；解决方案：建议开启流式传输并改用「流式扛截断-」模型保活，或检查代理/独立上游连通性",
+    ),
+    (
+        "timed out",
+        "请求等待上游超时；解决方案：建议开启流式传输并改用「流式扛截断-」模型保活，或检查代理/独立上游连通性",
+    ),
+    (
+        "timeout",
+        "请求等待上游超时；解决方案：建议开启流式传输并改用「流式扛截断-」模型保活，或检查代理/独立上游连通性",
+    ),
+    (
+        "high demand",
+        "上游模型当前高负载繁忙；解决方案：请稍等数秒重试，或临时切换其他可用模型",
+    ),
+    (
+        "overload",
+        "上游服务过载（当前高负载繁忙）；解决方案：请稍等数秒重试，或临时切换其他可用模型",
+    ),
+    (
+        "rate limit",
+        "触发上游限流（频率/并发限制）；解决方案：请降低请求并发与频率，稍后再试或切换其他模型",
+    ),
+    (
+        "too many requests",
+        "触发上游限流（频率/并发限制）；解决方案：请降低请求并发与频率，稍后再试或切换其他模型",
+    ),
+    (
+        "resource_exhausted",
+        "触发上游限流（频率/并发限制）；解决方案：请降低请求并发与频率，稍后再试或切换其他模型",
+    ),
+    (
+        "quota",
+        "上游账号当日额度不足；解决方案：请切换其他模型、补充号池账号或等待每日 16:00 配额刷新",
+    ),
+    (
+        "unavailable",
+        "上游服务暂时不可用；解决方案：请稍后重试或切换其他模型",
+    ),
+    (
+        "prohibited_content",
+        "触发上游内容安全策略拦截；解决方案：请调整对话预设、破甲词或改写高敏感表达后重试",
+    ),
+    (
+        "safety",
+        "触发上游内容安全策略拦截；解决方案：请调整对话预设、破甲词或改写高敏感表达后重试",
+    ),
+    (
+        "blocklist",
+        "触发上游内容安全策略拦截；解决方案：请调整对话预设、破甲词或改写高敏感表达后重试",
+    ),
+    (
+        "model turn",
+        "请求消息角色顺序错误（预设末尾不能是 model 轮次）；解决方案：请检查客户端预设或对话末尾是否为 user 轮次，关闭末尾预填充后重试",
+    ),
+    (
+        "only works in thinking mode",
+        "思考模式参数与当前模型不兼容；解决方案：请在管理台把该模型思考强度调为低/中/高（勿设为 0）后重试",
+    ),
+    (
+        "thinking_budget",
+        "思考模式参数与当前模型不兼容；解决方案：请在管理台把该模型思考强度调为低/中/高（勿设为 0）后重试",
+    ),
+    (
+        "location is not supported",
+        "当前出口 IP 地区不受 Google 支持；解决方案：请将代理节点切换至美国、日本或新加坡等支持地区",
+    ),
+    (
+        "region not supported",
+        "当前出口 IP 地区不受 Google 支持；解决方案：请将代理节点切换至美国、日本或新加坡等支持地区",
+    ),
+    (
+        "131072",
+        "输入上下文或生成长度超出模型上限；解决方案：请精简历史消息、关闭部分世界书或调低 max_tokens",
+    ),
+    (
+        "context length",
+        "输入上下文或生成长度超出模型上限；解决方案：请精简历史消息、关闭部分世界书或调低 max_tokens",
+    ),
+    (
+        "too long",
+        "输入上下文或生成长度超出模型上限；解决方案：请精简历史消息、关闭部分世界书或调低 max_tokens",
+    ),
+    (
+        "max_tokens",
+        "输入上下文或生成长度超出模型上限；解决方案：请精简历史消息、关闭部分世界书或调低 max_tokens",
+    ),
+    (
+        "waa",
+        "本地 WAA 签名服务异常；解决方案：请重启本地反代服务或检查 waa-signer 运行状态",
+    ),
+    (
+        "botguard",
+        "本地 WAA 签名服务异常；解决方案：请重启本地反代服务或检查 waa-signer 运行状态",
+    ),
+    (
+        "unauthorized",
+        "上游认证密钥或登录凭据无效；解决方案：请核对 GATEWAY_UPSTREAM_API_KEY、独立上游 Key 与 Cookie 状态",
+    ),
+    (
+        "unauthenticated",
+        "上游认证密钥或登录凭据无效；解决方案：请核对 GATEWAY_UPSTREAM_API_KEY、独立上游 Key 与 Cookie 状态",
+    ),
+    (
+        "invalid api key",
+        "上游认证密钥或登录凭据无效；解决方案：请核对 GATEWAY_UPSTREAM_API_KEY、独立上游 Key 与 Cookie 状态",
+    ),
+    (
+        "invalid token",
+        "API 密钥无效或已被禁用；解决方案：请向管理员确认密钥状态或重新获取有效 sk- 密钥",
+    ),
+    (
+        "permission",
+        "当前账号等级无权调用该模型；解决方案：请切换有权限的模型，或联系管理员补充 Pro/Ultra 账号",
+    ),
+    (
+        "invalid argument",
+        "请求参数格式无效；解决方案：请检查客户端模型名称、参数范围或预填充格式",
+    ),
+    (
+        "not found",
+        "请求的模型或接口路径不存在；解决方案：请重新拉取模型列表并确认 Base URL 末尾是否正确填写 /v1",
+    ),
+    (
+        "internal",
+        "上游内部异常；解决方案：请稍后重试或更换其他模型",
+    ),
 ]
+
+_HTML_TAG_RE = re.compile(r"<!doctype\s+html|<html\b|<head\b|<body\b|<title\b", re.IGNORECASE)
+_HTML_TITLE_RE = re.compile(r"<title[^>]*>(.*?)</title>", re.IGNORECASE | re.DOTALL)
+_HTML_STRIP_RE = re.compile(r"<[^>]+>")
+
+
+def _match_cn_error_hint(text: str) -> str | None:
+    low = (text or "").lower()
+    for kw, hint in _CN_ERROR_HINTS:
+        if kw in low:
+            return hint
+    return None
+
+
+def _describe_gateway_exception(exc: Exception) -> str:
+    """把网关连上游时抛出的 httpx / 网络 / 超时 / 协议异常翻译为中文原因与解决方案。"""
+    exc_name = type(exc).__name__
+    exc_str = str(exc).strip()
+    raw_detail = f"{exc_name}: {exc_str}" if exc_str else exc_name
+    low = raw_detail.lower()
+
+    cn: str | None = None
+    if isinstance(exc, httpx.ProxyError) or any(
+        k in low for k in ("proxyerror", "tunnel connection failed", "socks")
+    ):
+        cn = "网络代理连接异常；解决方案：请检查本机代理端口是否开启、代理节点是否可用及分流规则"
+    elif isinstance(exc, (httpx.TimeoutException, asyncio.TimeoutError, TimeoutError)):
+        cn = "请求等待上游超时；解决方案：建议开启流式传输并改用「流式扛截断-」模型保活，或检查代理/独立上游连通性"
+    elif any(k in low for k in ("ssl", "tls", "handshake")):
+        cn = "TLS/HTTP 连接异常或中途断开；解决方案：请检查代理稳定性或开启流式「流式扛截断-」重试"
+    elif isinstance(exc, (httpx.ConnectError, ConnectionRefusedError, socket.gaierror)):
+        cn = "无法连接本地反代或独立上游；解决方案：请检查上游服务是否已启动、端口与 GATEWAY_UPSTREAM 地址是否一致"
+    elif isinstance(exc, (httpx.RemoteProtocolError, httpx.ProtocolError, ConnectionResetError, BrokenPipeError)):
+        cn = "TLS/HTTP 连接异常或中途断开；解决方案：请检查代理稳定性或开启流式「流式扛截断-」重试"
+    else:
+        cn = _match_cn_error_hint(raw_detail)
+
+    if cn is None:
+        cn = "无法连接上游服务或连接异常中断；解决方案：请检查本地反代/独立上游运行状态及网络代理连通性后重试"
+    return f"{cn}（原始信息：{raw_detail[:220]}）"
+
+
+def _localize_non_json_error(raw: bytes, status: int) -> tuple[str, str] | None:
+    """清洗非 JSON / HTML 上游错误页并翻译成 (err_type, 中文原因 + 解决方案)。"""
+    text = raw.decode("utf-8", "ignore").strip()
+    if not text and status < 400:
+        return None
+    is_html = bool(_HTML_TAG_RE.search(text))
+    low_full = text.lower()
+    has_known_status = status in (401, 403, 404, 429, 500, 502, 503, 504, 520, 521, 522, 523, 524, 525, 526)
+    if not is_html and not has_known_status and not _match_cn_error_hint(text):
+        return None
+
+    summary = ""
+    if is_html:
+        m = _HTML_TITLE_RE.search(text)
+        if m:
+            summary = re.sub(r"\s+", " ", html.unescape(m.group(1))).strip()
+        if not summary:
+            cleaned = re.sub(r"(?is)<(script|style)[^>]*>.*?</\1>", " ", text)
+            cleaned = _HTML_STRIP_RE.sub(" ", cleaned)
+            summary = re.sub(r"\s+", " ", html.unescape(cleaned)).strip()
+    else:
+        summary = re.sub(r"\s+", " ", text).strip()
+
+    low = f"{summary.lower()} {low_full[:400]}"
+    cn: str | None = None
+    if (
+        status == 403
+        and ("cloudflare" in low or "just a moment" in low or "attention required" in low or "access denied" in low or is_html)
+    ):
+        cn = "请求被 Cloudflare 或上游防火墙拦截（HTTP 403）；解决方案：请切换代理节点、降低请求频率或检查上游访问策略"
+    elif status == 502 or "502 bad gateway" in low or "bad gateway" in low:
+        cn = "上游网关返回 502 Bad Gateway（上游服务未就绪或连接异常）；解决方案：请检查本地反代/独立上游是否正常运行，或稍后重试"
+    elif status in (504, 524) or "504 gateway" in low or "gateway time-out" in low or "gateway timeout" in low or "a timeout occurred" in low:
+        cn = f"上游或隧道等待响应超时（HTTP {status if status >= 400 else 504}）；解决方案：建议开启流式传输并改用「流式扛截断-」模型保活，或检查代理与隧道连通性"
+    elif status == 503 or "503 service" in low:
+        cn = "上游服务暂时不可用（HTTP 503）；解决方案：请稍候重试，或检查本地反代与账号池状态"
+    elif 520 <= status <= 526 or ("cloudflare" in low and status >= 500):
+        cn = f"Cloudflare 与源站连接异常（HTTP {status}）；解决方案：请检查本地网关、反代进程及隧道状态后重试"
+    elif status == 429:
+        cn = "触发上游限流（频率/并发限制）；解决方案：请降低请求并发与频率，稍后再试或切换其他模型"
+    elif status == 401:
+        cn = "上游认证密钥或登录凭据无效；解决方案：请核对 GATEWAY_UPSTREAM_API_KEY、独立上游 Key 与 Cookie 状态"
+    elif status == 404:
+        cn = "请求的模型或接口路径不存在；解决方案：请重新拉取模型列表并确认 Base URL 末尾是否正确填写 /v1"
+    else:
+        cn = _match_cn_error_hint(summary or text[:400])
+        if cn is None:
+            cn = (
+                f"上游返回非预期错误响应（HTTP {status}）；解决方案：请检查上游服务地址（GATEWAY_UPSTREAM）与代理状态后稍后重试"
+                if status >= 500
+                else f"请求被上游拒绝（HTTP {status}）；解决方案：请检查模型名称、密钥权限与请求参数后重试"
+            )
+
+    if status == 429:
+        err_type = "rate_limit_error"
+    elif status == 401:
+        err_type = "authentication_error"
+    elif status == 403:
+        err_type = "permission_error"
+    else:
+        err_type = "upstream_error"
+
+    tail = f"（原始信息：{summary[:220]}）" if summary else ""
+    return err_type, f"{cn}{tail}"
 
 
 def _localize_error(raw: bytes, status: int) -> bytes | None:
     """把上游英文错误转成中文，同时把 type/code 对齐 aistudio-api。"""
+    obj: Any = None
     try:
         obj = json.loads(raw.decode("utf-8"))
     except Exception:
-        return None
-    if not isinstance(obj, dict):
-        return None
-    err = obj.get("error")
-    if not isinstance(err, dict):
-        return None
+        obj = None
 
+    if not isinstance(obj, dict) or not isinstance(obj.get("error"), dict):
+        non_json = _localize_non_json_error(raw, status)
+        if non_json is None:
+            return None
+        err_type, msg = non_json
+        return json.dumps(
+            {"error": {"message": msg, "type": err_type, "code": status}},
+            ensure_ascii=False,
+        ).encode("utf-8")
+
+    err = obj["error"]
     raw_msg = str(err.get("message") or "")
     if "（原始信息：" in raw_msg:
         # 已中文化过：原样保留，避免二次翻译把真实原因抹成通用文案
         err["message"] = raw_msg
     else:
-        low = raw_msg.lower()
-        cn = None
-        for kw, text in _CN_ERROR_HINTS:
-            if kw in low:
-                cn = text
-                break
+        cn = _match_cn_error_hint(raw_msg)
         if cn is None:
-            cn = "上游返回错误，请稍后重试" if status >= 500 else "请求失败"
+            cn = (
+                "上游返回错误；解决方案：请稍后重试或切换其他模型"
+                if status >= 500
+                else "请求失败或参数不被上游接受；解决方案：请检查模型名称、参数范围与密钥权限后重试"
+            )
         tail = f"（原始信息：{raw_msg[:220]}）" if raw_msg else ""
         err["message"] = f"{cn}{tail}"
 
@@ -569,7 +875,11 @@ def _parse_upstream_error(raw: bytes, fallback_status: int) -> tuple[int, str, s
             pass
 
     if not message:
-        message = raw.decode("utf-8", "ignore").strip()[:220] or f"上游返回 HTTP {code}"
+        plain = raw.decode("utf-8", "ignore").strip()[:220]
+        if plain:
+            message = f"上游返回异常（HTTP {code}）；解决方案：请检查上游服务状态后稍后重试（原始信息：{plain}）"
+        else:
+            message = f"上游返回空错误响应（HTTP {code}）；解决方案：请检查上游服务状态后稍后重试"
     return code, err_type, message
 
 
@@ -817,15 +1127,20 @@ async def list_models(request: Request) -> Response:
     try:
         resp = await _client.request("GET", url, headers=headers)
     except Exception as exc:  # noqa: BLE001
-        return JSONResponse(
-            {"error": {"message": f"gateway upstream error: {exc}"}}, status_code=502
-        )
+        return _oa_error(502, _describe_gateway_exception(exc), "api_error")
 
     if resp.status_code != 200:
+        out_body = resp.content
+        out_headers = _back_headers(resp)
+        localized = _localize_error(out_body, resp.status_code)
+        if localized is not None:
+            out_body = localized
+            out_headers["content-type"] = "application/json; charset=utf-8"
+            out_headers["content-length"] = str(len(out_body))
         return Response(
-            content=resp.content,
+            content=out_body,
             status_code=resp.status_code,
-            headers=_back_headers(resp),
+            headers=out_headers,
         )
 
     try:
@@ -982,11 +1297,19 @@ f.onsubmit=async function(e){
       msg.textContent='登录成功，正在进入...';msg.className='msg ok';
       location.replace('/admin');
     }else{
-      msg.textContent=j.message||'密码错误';msg.className='msg err';
+      var em=j.message||(j.error&&j.error.message)||'';
+      if(!em){
+        if(r.status===502||r.status===503){em='网关服务暂时不可用（HTTP '+r.status+'）；解决方案：请检查终端网关服务是否运行后刷新重试';}
+        else if(r.status===504||r.status===524){em='网关响应超时（HTTP '+r.status+'）；解决方案：请检查代理或隧道连通性后重试';}
+        else{em='密码错误或请求被拒绝（HTTP '+r.status+'）；解决方案：请核对管理员密码后重试';}
+      }
+      msg.textContent=em;msg.className='msg err';
       sb.disabled=false;sb.textContent='立即登录';
     }
   }catch(err){
-    msg.textContent='网络错误，请重试';msg.className='msg err';
+    var raw=(err&&err.message)?String(err.message):String(err||'');
+    msg.textContent='无法连接网关服务（网关可能未启动或网络已断开）；解决方案：请检查终端服务是否运行后刷新页面重试'+(raw?'（原始信息：'+raw+'）':'');
+    msg.className='msg err';
     sb.disabled=false;sb.textContent='立即登录';
   }
 };
@@ -5663,6 +5986,74 @@ async def gateway_instabox_scheduler_run_once(request: Request) -> Response:
         return JSONResponse({"success": False, "message": f"触发失败: {exc}"}, status_code=502)
 
 
+@app.get("/__gateway/update/status")
+async def gateway_update_status(request: Request) -> Response:
+    deny = _require_admin_api(request)
+    if deny is not None:
+        return deny
+    info = await asyncio.to_thread(repo_updater.get_local_version_info)
+    return JSONResponse({"success": True, "busy": _UPDATE_LOCK.locked(), **info})
+
+
+@app.post("/__gateway/update/check")
+async def gateway_update_check(request: Request) -> Response:
+    deny = _require_admin_api(request)
+    if deny is not None:
+        return deny
+    if _UPDATE_LOCK.locked():
+        return JSONResponse(
+            {"success": False, "message": "已有更新任务正在执行，请稍后再试"},
+            status_code=409,
+        )
+    async with _UPDATE_LOCK:
+        result = await asyncio.to_thread(repo_updater.check_repo_update)
+    return JSONResponse({"success": not bool(result.get("error")), **result})
+
+
+@app.post("/__gateway/update/apply")
+async def gateway_update_apply(request: Request) -> Response:
+    deny = _require_admin_api(request)
+    if deny is not None:
+        return deny
+    raw_body = await request.body()
+    allow_autostash = False
+    if raw_body and raw_body.strip():
+        try:
+            body = json.loads(raw_body.decode("utf-8"))
+        except Exception:
+            return JSONResponse({"success": False, "message": "请求格式错误"}, status_code=400)
+        if not isinstance(body, dict):
+            return JSONResponse({"success": False, "message": "请求格式错误"}, status_code=400)
+        allow_autostash = bool(body.get("allow_autostash", False))
+    if _UPDATE_LOCK.locked():
+        return JSONResponse(
+            {"success": False, "message": "已有更新任务正在执行，请稍后再试"},
+            status_code=409,
+        )
+    async with _UPDATE_LOCK:
+        result = await asyncio.to_thread(
+            repo_updater.apply_repo_update,
+            allow_autostash=allow_autostash,
+        )
+    return JSONResponse(result)
+
+
+@app.post("/__gateway/update/restart")
+async def gateway_update_restart(request: Request) -> Response:
+    deny = _require_admin_api(request)
+    if deny is not None:
+        return deny
+    if _UPDATE_LOCK.locked():
+        return JSONResponse(
+            {"success": False, "message": "仓库更新尚未完成，请稍后再重启"},
+            status_code=409,
+        )
+    ok, msg = repo_updater.schedule_gateway_restart(Path(__file__).resolve())
+    if not ok:
+        return JSONResponse({"success": False, "message": msg}, status_code=400)
+    return JSONResponse({"success": True, "message": "正在重启网关，请稍候 3~5 秒自动刷新..."})
+
+
 @app.delete("/api/token/{token_id}")
 async def api_token_delete(request: Request, token_id: int) -> Any:
     deny = _require_admin_api(request)
@@ -5830,8 +6221,16 @@ $('f').addEventListener('submit', async (e) => {
       headers: {'Content-Type': 'application/json'},
       body: JSON.stringify({key})
     });
-    const d = await r.json();
-    if (!r.ok || !d.success) throw new Error(d.message || '查询失败');
+    const d = await r.json().catch(() => ({}));
+    if (!r.ok || !d.success) {
+      let em = d.message || (d.error && d.error.message) || '';
+      if (!em) {
+        if (r.status === 502 || r.status === 503) em = `网关服务暂时不可用（HTTP ${r.status}）；解决方案：请检查网关是否正在运行后重试`;
+        else if (r.status === 504 || r.status === 524) em = `查询请求超时（HTTP ${r.status}）；解决方案：请检查网络或隧道连通性后重试`;
+        else em = `查询失败（HTTP ${r.status}）；解决方案：请确认 sk- 密钥是否正确后重试`;
+      }
+      throw new Error(em);
+    }
     const st = d.stats || {};
     const rows = d.rows || [];
     const expText = (() => {
@@ -5877,7 +6276,13 @@ $('f').addEventListener('submit', async (e) => {
       </table>`;
     $('res').classList.remove('hidden');
   } catch (err) {
-    $('msg').textContent = err && err.message ? err.message : String(err);
+    const raw = err && err.message ? String(err.message) : String(err || '');
+    const low = raw.toLowerCase();
+    if (low.includes('failed to fetch') || low.includes('networkerror') || low.includes('load failed')) {
+      $('msg').textContent = `无法连接网关服务（网关进程可能未启动或网络已断开）；解决方案：请检查服务状态或刷新页面后重试（原始信息：${raw}）`;
+    } else {
+      $('msg').textContent = raw || '查询失败，请稍后重试';
+    }
   } finally {
     $('btn').disabled = false;
   }
@@ -6163,10 +6568,7 @@ async def _handle_upstream_console(request: Request, subpath: str) -> Response:
                 "</div></body></html>"
             )
             return HTMLResponse(err_html, status_code=502)
-        return JSONResponse(
-            {"error": {"message": f"无法连接上游控制台 ({UPSTREAM}): {str(exc)[:160]}"}},
-            status_code=502,
-        )
+        return _oa_error(502, _describe_gateway_exception(exc), "api_error")
 
     out_headers = _back_headers(resp)
     for k in list(out_headers.keys()):
@@ -6338,15 +6740,23 @@ async def proxy(request: Request, path: str) -> Response:
         try:
             resp = await _client.request(method, url, headers=headers, content=body)
         except Exception as exc:  # noqa: BLE001
-            return _oa_error(502, f"网关连接上游失败，请稍后重试（{str(exc)[:100]}）", "api_error")
+            return _oa_error(502, _describe_gateway_exception(exc), "api_error")
         finally:
             if pt_release is not None:
                 pt_release()
 
+        out_body = resp.content
+        out_headers = _back_headers(resp)
+        if resp.status_code >= 400:
+            localized = _localize_error(out_body, resp.status_code)
+            if localized is not None:
+                out_body = localized
+                out_headers["content-type"] = "application/json; charset=utf-8"
+                out_headers["content-length"] = str(len(out_body))
         return Response(
-            content=resp.content,
+            content=out_body,
             status_code=resp.status_code,
-            headers=_back_headers(resp),
+            headers=out_headers,
         )
 
     # ---------- 虚拟模型：查询额度（不消耗配额，不打上游） ----------
@@ -6488,10 +6898,27 @@ async def proxy(request: Request, path: str) -> Response:
                 "X-Gateway-Mode": "newline-keepalive",
             },
         )
-    except Exception:
+    except Exception as exc:  # noqa: BLE001
         if not task.done():
             task.cancel()
-        raise
+            with contextlib.suppress(BaseException):
+                await task
+        err_msg = _describe_gateway_exception(exc)
+        if is_chat and model:
+            if cooldown_enabled:
+                _record_model_error(model, 502)
+            log_store.record(
+                key_id=_kid,
+                key_name=_kname,
+                model=model,
+                status=502,
+                duration_ms=(time.time() - _t0) * 1000,
+                is_cache=False,
+                is_stream=False,
+                error_type="api_error",
+                error_message=err_msg[:300],
+            )
+        return _oa_error(502, err_msg, "api_error")
     finally:
         if not handed_to_stream and key_release is not None:
             key_release()
@@ -6520,6 +6947,7 @@ async def proxy(request: Request, path: str) -> Response:
         )
     out_headers = _back_headers(resp)
     if out_body is not resp.content:
+        out_headers["content-type"] = "application/json; charset=utf-8"
         out_headers["content-length"] = str(len(out_body))
     return Response(
         content=out_body,
@@ -6603,7 +7031,7 @@ async def _newline_keepalive(
         raise
     except Exception as exc:  # noqa: BLE001
         fail = 502
-        fail_msg = f"网关连接上游失败，请稍后重试（{str(exc)[:100]}）"
+        fail_msg = _describe_gateway_exception(exc)
         payload = json.dumps(
             {
                 "error": {
@@ -6691,7 +7119,7 @@ async def _sse_with_ping(
                         await queue.put(("data", tail))
             await queue.put(("done", b""))
         except Exception as exc:  # noqa: BLE001
-            await queue.put(("err", str(exc).encode("utf-8", "ignore")))
+            await queue.put(("err", _describe_gateway_exception(exc).encode("utf-8", "ignore")))
 
     rt = asyncio.create_task(reader())
     cancelled = False
@@ -6712,7 +7140,8 @@ async def _sse_with_ping(
                 else:
                     code, err_type = 502, "api_error"
                     msg = gateway_error = (
-                        f"网关连接上游失败，请稍后重试（{payload.decode('utf-8', 'ignore')[:200]}）"
+                        payload.decode("utf-8", "ignore").strip()
+                        or "无法连接上游服务或连接异常中断；解决方案：请检查本地反代/独立上游运行状态及网络代理连通性后重试"
                     )
                 frame = json.dumps(
                     {"error": {"message": msg, "type": err_type, "code": code}},

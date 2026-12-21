@@ -324,6 +324,7 @@ def test_build_gateway_env_paths_and_cleared_proxy(tmp_path):
         ),
         "GATEWAY_CLOUDFLARED_PROTOCOL": "auto",
         "NO_PROXY": "127.0.0.1,localhost,::1",
+        "EGG_RELAY_DESKTOP": "1",
         "PYTHONUTF8": "1",
     }
     for key, value in expected.items():

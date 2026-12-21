@@ -12,6 +12,7 @@ import threading
 import time
 import uuid
 import weakref
+from html import unescape
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit, urlunsplit
@@ -150,6 +151,245 @@ def _describe_upstream_fetch_error(exc: Exception, url: str) -> str:
             "也请检查本机 DNS 与网络。"
         )
     return f"拉取模型失败：{exc}（{url}）"
+
+
+_CJK_RE = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff]")
+_HTML_SCRIPT_STYLE_RE = re.compile(
+    r"<(script|style)\b[^>]*>.*?</\1>", re.IGNORECASE | re.DOTALL
+)
+_HTML_TAG_RE = re.compile(r"<[^>]+>")
+_WS_RE = re.compile(r"\s+")
+
+
+def _contains_cjk(text: str) -> bool:
+    return bool(_CJK_RE.search(text or ""))
+
+
+def _clean_html_error_text(text: str) -> str:
+    """把上游返回的 HTML 错误页压缩成一段可读文本。"""
+    cleaned = _HTML_SCRIPT_STYLE_RE.sub(" ", text or "")
+    cleaned = _HTML_TAG_RE.sub(" ", cleaned)
+    cleaned = unescape(cleaned)
+    return _WS_RE.sub(" ", cleaned).strip()
+
+
+def _upstream_http_hint(status_code: int) -> tuple[str, str]:
+    """返回独立上游 HTTP 错误的中文原因与解决方案。"""
+    if status_code == 400:
+        return (
+            "上游认为请求参数无效",
+            "请检查模型名、messages/工具调用参数是否合法，以及是否使用了上游不支持的字段后重试。",
+        )
+    if status_code == 401:
+        return (
+            "上游认证失败（API Key 无效或已过期）",
+            "请检查独立上游的 API Key 是否正确、已启用且拥有访问该模型的权限。",
+        )
+    if status_code == 403:
+        return (
+            "上游拒绝访问（无权限、账号或地区受限）",
+            "请检查 API Key 权限、账号状态及访问地区限制，必要时更换 Key、账号或代理节点。",
+        )
+    if status_code == 404:
+        return (
+            "上游接口或模型不存在",
+            "请检查独立上游 Base URL 是否正确（只填协议+域名，可带 /v1，不要填 /portal-<令牌> 管理入口）以及模型名是否可用。",
+        )
+    if status_code == 429:
+        return (
+            "上游限流或配额耗尽",
+            "请稍后重试、降低并发与请求频率，或检查独立上游账户额度是否充足。",
+        )
+    if status_code in (502, 503):
+        return (
+            f"上游网关或服务暂时不可用（HTTP {status_code}）",
+            "请稍后重试；若持续失败，请检查独立上游服务是否在线、Base URL/端口与网络代理是否正常，"
+            "也可尝试开启流式（stream=true）或增大等待时间。",
+        )
+    if status_code == 504:
+        return (
+            "上游响应超时（HTTP 504）",
+            "请稍后重试；建议在客户端开启流式（stream=true）或增大等待时间，"
+            "并检查独立上游服务负载、网络与代理是否正常。",
+        )
+    if status_code >= 500:
+        return (
+            f"上游内部错误（HTTP {status_code}）",
+            "请稍后重试；若持续出现，请联系独立上游维护者查看服务日志并检查上游服务状态。",
+        )
+    return (
+        f"上游返回错误（HTTP {status_code}）",
+        "请检查请求参数与独立上游配置后重试。",
+    )
+
+
+def _format_upstream_conn_error(upstream_name: str, exc: Exception) -> str:
+    """把独立上游建连/超时/代理/TLS/流式读取异常转为中文原因与解决方案。"""
+    label = str(upstream_name or "upstream")
+    raw = str(exc).strip() or exc.__class__.__name__
+    low = raw.lower()
+    prefix = f"独立上游 [{label}] "
+    suffix = f"（原始信息：{raw}）"
+
+    if (
+        isinstance(exc, httpx.TimeoutException)
+        or "timeout" in low
+        or "timed out" in low
+    ):
+        return (
+            prefix
+            + "请求超时：在设定时间内没有收到上游响应。"
+            "解决方案：请在客户端开启流式（stream=true）并适当增大超时/等待时间后重试；"
+            "同时检查本机网络、代理节点以及独立上游服务是否在线。"
+            + suffix
+        )
+    if (
+        isinstance(exc, httpx.ProxyError)
+        or "proxy" in low
+        or "fake-ip" in low
+        or "198.18." in low
+    ):
+        return (
+            prefix
+            + "代理或 fake-ip 解析异常：无法通过当前代理正常访问独立上游。"
+            "解决方案：请检查代理分流规则（将该独立上游域名加入直连或正确的代理规则），"
+            "调整 Clash/Mihomo 的 fake-ip 与 TUN 设置，并确认代理节点可用。"
+            + suffix
+        )
+    if any(
+        marker in low
+        for marker in ("certificate", "ssl", "tls", "handshake", "cert verify")
+    ):
+        return (
+            prefix
+            + "TLS/证书校验失败：无法与独立上游建立安全连接。"
+            "解决方案：请确认 Base URL 的 http/https 协议正确、对方证书有效且未过期；"
+            "若使用代理（尤其是 HTTPS 解密）或自签证书，请检查代理证书设置。"
+            + suffix
+        )
+    if isinstance(exc, httpx.ConnectError) or any(
+        marker in low
+        for marker in (
+            "refused",
+            "getaddrinfo",
+            "name resolution",
+            "nodename nor servname",
+            "10061",
+        )
+    ):
+        if "refused" in low or "10061" in low:
+            return (
+                prefix
+                + "连接被拒绝：目标地址没有在监听或拒绝了连接。"
+                "解决方案：请检查独立上游 Base URL 与端口是否正确、对方服务是否已启动，"
+                "并确认本机防火墙/代理没有拦截该端口。"
+                + suffix
+            )
+        return (
+            prefix
+            + "无法连接：域名解析或网络连接失败。"
+            "解决方案：请检查独立上游 Base URL 是否填写正确（只填协议+域名，可带 /v1，不要填管理入口路径），"
+            "确认临时隧道/服务地址仍在线、本机 DNS 与网络正常，并检查代理分流设置。"
+            + suffix
+        )
+    if isinstance(exc, httpx.StreamError) or any(
+        marker in low
+        for marker in (
+            "stream",
+            "peer closed",
+            "incomplete chunked",
+            "remote protocol",
+            "remoteprotocol",
+            "read error",
+            "connection reset",
+        )
+    ):
+        return (
+            prefix
+            + "流式读取异常：连接在传输过程中被中断或响应不完整。"
+            "解决方案：请重试请求；若频繁中断，请检查网络/代理稳定性，"
+            "或暂时关闭流式（stream=false）后重试，并确认独立上游服务未异常重启。"
+            + suffix
+        )
+    return (
+        prefix
+        + "连接失败：请求未能完成。"
+        "解决方案：请稍后重试；若持续失败，请检查独立上游 Base URL/端口、API Key、"
+        "对方服务状态以及本机网络与代理分流设置。"
+        + suffix
+    )
+
+
+def _localize_upstream_http_error(
+    upstream_name: str, status_code: int, raw_bytes: bytes
+) -> bytes | None:
+    """把独立上游 HTTP 错误响应本地化为标准 OpenAI JSON 错误。
+
+    返回 None 表示原始响应已是中文错误或无需改写；返回 bytes 表示已清洗/翻译。
+    """
+    if 200 <= status_code < 400:
+        return None
+    label = str(upstream_name or "upstream")
+    raw_text = (
+        raw_bytes.decode("utf-8", errors="replace").strip() if raw_bytes else ""
+    )
+    if _contains_cjk(raw_text):
+        return None
+
+    stripped = raw_text.lstrip()
+    is_html = bool(stripped) and (
+        stripped[:120].lower().startswith(("<!doctype html", "<html"))
+        or "<body" in stripped[:500].lower()
+        or "</html>" in stripped[-500:].lower()
+    )
+
+    if is_html:
+        detail = _clean_html_error_text(raw_text)[:300]
+    elif not raw_text:
+        detail = ""
+    else:
+        detail = raw_text[:300]
+        if stripped.startswith(("{", "[")):
+            try:
+                parsed = json.loads(raw_text)
+            except ValueError:
+                parsed = None
+            if isinstance(parsed, dict):
+                err = parsed.get("error")
+                if isinstance(err, dict):
+                    detail = str(
+                        err.get("message")
+                        or err.get("detail")
+                        or err.get("status")
+                        or ""
+                    ).strip()
+                elif isinstance(err, str):
+                    detail = err.strip()
+                if not detail:
+                    detail = str(
+                        parsed.get("message")
+                        or parsed.get("detail")
+                        or parsed.get("status")
+                        or ""
+                    ).strip()
+                if not detail:
+                    detail = raw_text[:300]
+            if _contains_cjk(detail):
+                return None
+        detail = detail[:300]
+
+    reason, solution = _upstream_http_hint(status_code)
+    message = f"独立上游 [{label}] {reason}。解决方案：{solution}"
+    if detail:
+        message = f"{message}（上游原始信息：{detail}）"
+    payload = {
+        "error": {
+            "message": message,
+            "type": "upstream_error",
+            "code": status_code,
+        }
+    }
+    return json.dumps(payload, ensure_ascii=False).encode("utf-8")
 
 
 def _validate_upstream_url(base_url: str) -> str:
@@ -684,6 +924,15 @@ async def forward_openai_chat(
                 else:
                     stats["error_count"] += 1
                     stats["last_error"] = f"HTTP {resp.status_code}"
+                    localized = _localize_upstream_http_error(
+                        u["name"], resp.status_code, resp.content
+                    )
+                    if localized is not None:
+                        return Response(
+                            content=localized,
+                            status_code=resp.status_code,
+                            media_type="application/json",
+                        )
                 return Response(
                     content=resp.content,
                     status_code=resp.status_code,
@@ -697,7 +946,7 @@ async def forward_openai_chat(
                     status_code=502,
                     content={
                         "error": {
-                            "message": f"独立上游 [{u['name']}] 连接失败: {exc}",
+                            "message": _format_upstream_conn_error(u["name"], exc),
                             "type": "upstream_error",
                             "code": 502,
                         }
@@ -730,7 +979,7 @@ async def forward_openai_chat(
             status_code=502,
             content={
                 "error": {
-                    "message": f"独立上游 [{u['name']}] 连接失败: {exc}",
+                    "message": _format_upstream_conn_error(u["name"], exc),
                     "type": "upstream_error",
                     "code": 502,
                 }
@@ -745,10 +994,17 @@ async def forward_openai_chat(
         stats["error_count"] += 1
         stats["last_error"] = f"HTTP {resp.status_code}"
         sem.release()
+        localized = _localize_upstream_http_error(
+            u["name"], resp.status_code, err_bytes
+        )
         return Response(
-            content=err_bytes,
+            content=localized if localized is not None else err_bytes,
             status_code=resp.status_code,
-            media_type=resp.headers.get("content-type", "application/json"),
+            media_type=(
+                "application/json"
+                if localized is not None
+                else resp.headers.get("content-type", "application/json")
+            ),
         )
 
     raw_iter = resp.aiter_raw().__aiter__()
@@ -776,7 +1032,17 @@ async def forward_openai_chat(
                 sem.release()
                 return JSONResponse(
                     status_code=502,
-                    content={"error": {"message": "上游返回了空回复", "type": "empty_response", "code": 502}},
+                    content={
+                        "error": {
+                            "message": (
+                                f"独立上游 [{u['name']}] 返回了空回复（未收到任何流式数据）。"
+                                "解决方案：请重试；若反复为空，请确认独立上游模型可用、降低并发，"
+                                "或暂时关闭流式（stream=false）后重试。"
+                            ),
+                            "type": "empty_response",
+                            "code": 502,
+                        }
+                    },
                 )
             except Exception as exc:  # noqa: BLE001
                 await resp.aclose()
@@ -787,7 +1053,13 @@ async def forward_openai_chat(
                 sem.release()
                 return JSONResponse(
                     status_code=502,
-                    content={"error": {"message": f"上游流式读取异常: {exc}", "type": "upstream_error", "code": 502}},
+                    content={
+                        "error": {
+                            "message": _format_upstream_conn_error(u["name"], exc),
+                            "type": "upstream_error",
+                            "code": 502,
+                        }
+                    },
                 )
 
             from aistudio_api.application import request_log

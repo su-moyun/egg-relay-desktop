@@ -12,6 +12,7 @@ from urllib.parse import urlsplit
 import httpx
 
 from .constants import LOCAL_PROXY_PROBE_PORTS
+from .error_messages import format_error, humanize_error
 
 GOOGLE_PROBE_URL = "https://aistudio.google.com/"
 
@@ -43,17 +44,47 @@ def normalize_proxy_url(raw: str | None) -> str | None:
     parsed = urlsplit(candidate)
     scheme = parsed.scheme.lower()
     if scheme not in _ALLOWED_SCHEMES:
-        raise ValueError(f"不支持的代理协议: {parsed.scheme or '(空)'}")
+        raise ValueError(
+            format_error(
+                f"不支持的代理协议（{parsed.scheme or '空'}）",
+                "请使用 http://、https://、socks5:// 或 socks5h:// 协议，例如 http://127.0.0.1:7890",
+                raw=text,
+            )
+        )
     if not parsed.hostname:
-        raise ValueError("代理地址缺少主机名")
+        raise ValueError(
+            format_error(
+                "代理地址缺少主机名",
+                "请填写完整的代理主机与端口，例如 http://127.0.0.1:7890",
+                raw=text,
+            )
+        )
     if any(ch.isspace() for ch in parsed.netloc):
-        raise ValueError("代理地址包含空白字符")
+        raise ValueError(
+            format_error(
+                "代理地址包含空白字符",
+                "请删除代理地址中的多余空格或换行后重试",
+                raw=text,
+            )
+        )
     try:
         port = parsed.port
     except ValueError as exc:
-        raise ValueError("代理端口无效") from exc
+        raise ValueError(
+            format_error(
+                "代理端口无效",
+                "请填写 1-65535 之间的数字端口号，例如 http://127.0.0.1:7890",
+                raw=text,
+            )
+        ) from exc
     if port is not None and not (1 <= port <= 65535):
-        raise ValueError("代理端口超出范围")
+        raise ValueError(
+            format_error(
+                "代理端口超出范围",
+                "请将代理端口修改为 1-65535 之间的有效端口号",
+                raw=text,
+            )
+        )
     return f"{scheme}://{parsed.netloc}"
 
 
@@ -204,7 +235,9 @@ def test_google_connectivity(
     try:
         normalized = normalize_proxy_url(proxy_url)
     except ValueError as exc:
-        result["error"] = f"代理地址格式无效: {exc}"
+        result["error"] = humanize_error(
+            exc, category="proxy", context="代理地址格式无效"
+        )
         result["error_type"] = "invalid_proxy"
         return result
     result["proxy_url"] = _redact_proxy_url(normalized)
@@ -225,26 +258,60 @@ def test_google_connectivity(
         if 200 <= int(response.status_code) < 400:
             result["ok"] = True
         else:
-            result["error"] = f"HTTP {response.status_code}"
+            status_code = int(response.status_code)
+            if status_code == 403:
+                result["error"] = format_error(
+                    "访问 Google AI Studio 被拒绝（HTTP 403）",
+                    "当前出口 IP 地区可能不受支持或触发风控，请切换至美国、日本或新加坡等支持地区的代理节点后重试",
+                    raw=f"HTTP {status_code}",
+                )
+            elif status_code == 429:
+                result["error"] = format_error(
+                    "访问 Google AI Studio 触发频率限制（HTTP 429）",
+                    "请稍候数秒后重试，或切换其他代理节点",
+                    raw=f"HTTP {status_code}",
+                )
+            else:
+                result["error"] = format_error(
+                    f"访问 Google AI Studio 返回异常状态（HTTP {status_code}）",
+                    "请稍候重试，或检查代理节点稳定性后重新测通",
+                    raw=f"HTTP {status_code}",
+                )
             result["error_type"] = "http_status"
-    except httpx.TimeoutException:
+    except httpx.TimeoutException as exc:
         result["latency_ms"] = round((time.perf_counter() - start) * 1000, 1)
-        result["error"] = "连接 Google AI Studio 超时"
+        result["error"] = format_error(
+            "连接 Google AI Studio 超时",
+            "请检查本机网络与代理节点延迟，确认代理软件已启动且能正常访问 Google 后重试",
+            raw=exc,
+        )
         result["error_type"] = "timeout"
     except httpx.ProxyError as exc:
         result["latency_ms"] = round((time.perf_counter() - start) * 1000, 1)
-        result["error"] = f"代理连接失败: {exc}"
+        result["error"] = format_error(
+            "代理连接失败，无法通过当前代理访问 Google AI Studio",
+            "请确认代理软件已启动、端口与协议（http/socks5）填写正确，并检查节点是否可用",
+            raw=exc,
+        )
         result["error_type"] = "proxy"
     except httpx.ConnectError as exc:
         result["latency_ms"] = round((time.perf_counter() - start) * 1000, 1)
-        result["error"] = f"网络连接失败: {exc}"
+        result["error"] = format_error(
+            "网络连接失败，无法连接到 Google AI Studio",
+            "请检查网络连通性、DNS 设置或开启可用的代理节点后重试",
+            raw=exc,
+        )
         result["error_type"] = "connect"
     except httpx.HTTPError as exc:
         result["latency_ms"] = round((time.perf_counter() - start) * 1000, 1)
-        result["error"] = f"HTTP 客户端错误: {exc}"
+        result["error"] = humanize_error(
+            exc, category="proxy", context="访问 Google AI Studio 时发生 HTTP 客户端错误"
+        )
         result["error_type"] = "http_error"
     except Exception as exc:  # noqa: BLE001 - diagnostics should never raise
         result["latency_ms"] = round((time.perf_counter() - start) * 1000, 1)
-        result["error"] = f"未知错误: {exc}"
+        result["error"] = humanize_error(
+            exc, category="proxy", context="测通 Google AI Studio 时发生未知错误"
+        )
         result["error_type"] = "unknown"
     return result

@@ -3940,5 +3940,434 @@ class TestDirectConnectAndUpstreamLinkages(unittest.TestCase):
             gateway._client = orig_client
 
 
+class RepoUpdaterAndApiTests(unittest.TestCase):
+    """仓库版本检查、安全快照更新与后台 /__gateway/update/* 接口单测。"""
+
+    def _admin_client(self) -> TestClient:
+        cli = TestClient(gateway.app, base_url=ADMIN_HOST)
+        token = "ut-update-admin-token"
+        csrf = "ut-update-csrf-token"
+        gateway._ADMIN_SESSIONS[token] = time.time() + 3600
+        cli.cookies.set(gateway._ADMIN_COOKIE, token, domain="admin.example.com")
+        cli.cookies.set(gateway._ADMIN_CSRF_COOKIE, csrf, domain="admin.example.com")
+        cli.headers.update({"X-CSRF-Token": csrf})
+        return cli
+
+    def test_repo_branch_and_url_validation(self):
+        import repo_updater
+
+        self.assertEqual(repo_updater.validate_repo_slug("sumo-yunran/egg-relay"), "sumo-yunran/egg-relay")
+        self.assertEqual(repo_updater.validate_repo_slug("org_1.2/repo-name_3"), "org_1.2/repo-name_3")
+        for bad_repo in (
+            "",
+            "no-slash",
+            "a/b/c",
+            "../evil",
+            "owner/..",
+            "owner/repo;rm -rf /",
+            "https://github.com/a/b",
+        ):
+            with self.assertRaises(ValueError):
+                repo_updater.validate_repo_slug(bad_repo)
+
+        self.assertEqual(repo_updater.validate_branch_name("main"), "main")
+        self.assertEqual(repo_updater.validate_branch_name("release/v1.2"), "release/v1.2")
+        for bad_branch in ("", "-bad", "main..dev", "a//b", "branch@{1}", "bad branch"):
+            with self.assertRaises(ValueError):
+                repo_updater.validate_branch_name(bad_branch)
+
+        self.assertEqual(
+            repo_updater.validate_update_url("https://api.github.com/repos/sumo-yunran/egg-relay/commits/main"),
+            "https://api.github.com/repos/sumo-yunran/egg-relay/commits/main",
+        )
+        self.assertEqual(
+            repo_updater.validate_update_url("https://codeload.github.com/sumo-yunran/egg-relay/zip/refs/heads/main"),
+            "https://codeload.github.com/sumo-yunran/egg-relay/zip/refs/heads/main",
+        )
+        for bad_url in (
+            "http://github.com/sumo-yunran/egg-relay",
+            "https://evil.example.com/archive.zip",
+            "https://github.com.evil.com/archive.zip",
+            "https://user:pass@github.com/a/b",
+        ):
+            with self.assertRaises(ValueError):
+                repo_updater.validate_update_url(bad_url)
+
+    def test_zip_slip_rejection_and_snapshot_preserves_runtime_files(self):
+        import tempfile
+        import zipfile
+        import repo_updater
+
+        # 1. 路径校验函数拒绝穿越与绝对路径
+        for bad_entry in (
+            "../evil.txt",
+            "egg-relay-main/../../escape.py",
+            "/etc/passwd",
+            "\\windows\\system32\\evil.dll",
+            "C:\\evil.py",
+            "foo/bar/../../baz/../../out.txt",
+        ):
+            ok, _ = repo_updater.is_safe_archive_relpath(bad_entry)
+            self.assertFalse(ok, f"Expected Zip Slip path to be rejected: {bad_entry}")
+
+        with tempfile.TemporaryDirectory(prefix="ut_upd_snap_") as td:
+            root = Path(td) / "repo"
+            root.mkdir()
+
+            # 预置敏感与运行期保留文件
+            (root / ".env").write_text("SECRET=keep-me\n", encoding="utf-8")
+            (root / ".env.local").write_text("LOCAL=keep-me\n", encoding="utf-8")
+            (root / ".env.example").write_text("OLD_EXAMPLE=1\n", encoding="utf-8")
+            (root / "gateway" / "cache").mkdir(parents=True)
+            (root / "gateway" / "cache" / "tokens.json").write_text('{"keep":true}', encoding="utf-8")
+            (root / "aistudio-api" / "data").mkdir(parents=True)
+            (root / "aistudio-api" / "data" / "accounts.json").write_text('{"acc":1}', encoding="utf-8")
+            (root / "cloudflared").mkdir(parents=True)
+            (root / "cloudflared" / "current-url.txt").write_text("https://keep.trycloudflare.com", encoding="utf-8")
+            (root / "tailscale-state").mkdir(parents=True)
+            (root / "tailscale-state" / "state.json").write_text("ts-keep", encoding="utf-8")
+            (root / "gateway" / "gateway.py").write_text("# old code\n", encoding="utf-8")
+
+            # 2. 恶意 Zip Slip 压缩包：必须整体拒绝且不修改任何已有文件
+            evil_zip = Path(td) / "evil.zip"
+            with zipfile.ZipFile(evil_zip, "w") as zf:
+                zf.writestr("egg-relay-main/gateway/gateway.py", "# should not write\n")
+                zf.writestr("egg-relay-main/../../pwned.txt", "pwned")
+            with self.assertRaises(ValueError):
+                repo_updater.extract_snapshot_zip(evil_zip, root)
+            self.assertEqual((root / "gateway" / "gateway.py").read_text(encoding="utf-8"), "# old code\n")
+            self.assertFalse((Path(td) / "pwned.txt").exists())
+
+            # 3. 合法快照包：覆盖源码与 .env.example，严格保留所有运行期/敏感路径
+            good_zip = Path(td) / "good.zip"
+            with zipfile.ZipFile(good_zip, "w") as zf:
+                zf.comment = b"deadbeef1234567890"
+                zf.writestr("egg-relay-main/gateway/gateway.py", "# new code\n")
+                zf.writestr("egg-relay-main/.env", "SECRET=OVERWRITTEN\n")
+                zf.writestr("egg-relay-main/.env.local", "LOCAL=OVERWRITTEN\n")
+                zf.writestr("egg-relay-main/.env.example", "NEW_EXAMPLE=2\n")
+                zf.writestr("egg-relay-main/gateway/cache/tokens.json", '{"wiped":true}')
+                zf.writestr("egg-relay-main/aistudio-api/data/accounts.json", '{"wiped":true}')
+                zf.writestr("egg-relay-main/cloudflared/current-url.txt", "overwritten")
+                zf.writestr("egg-relay-main/tailscale-state/state.json", "overwritten")
+                zf.writestr("egg-relay-main/.venv/bin/python", "fake")
+
+            res = repo_updater.extract_snapshot_zip(good_zip, root)
+            self.assertEqual(res["files_updated"], 2)
+            self.assertGreaterEqual(res["files_skipped"], 7)
+            self.assertEqual(res["archive_sha"], "deadbeef1234567890")
+
+            # 源码与 .env.example 已更新
+            self.assertEqual((root / "gateway" / "gateway.py").read_text(encoding="utf-8"), "# new code\n")
+            self.assertEqual((root / ".env.example").read_text(encoding="utf-8"), "NEW_EXAMPLE=2\n")
+            # 保留区全部完好无损
+            self.assertEqual((root / ".env").read_text(encoding="utf-8"), "SECRET=keep-me\n")
+            self.assertEqual((root / ".env.local").read_text(encoding="utf-8"), "LOCAL=keep-me\n")
+            self.assertEqual((root / "gateway" / "cache" / "tokens.json").read_text(encoding="utf-8"), '{"keep":true}')
+            self.assertEqual((root / "aistudio-api" / "data" / "accounts.json").read_text(encoding="utf-8"), '{"acc":1}')
+            self.assertEqual(
+                (root / "cloudflared" / "current-url.txt").read_text(encoding="utf-8"),
+                "https://keep.trycloudflare.com",
+            )
+            self.assertEqual((root / "tailscale-state" / "state.json").read_text(encoding="utf-8"), "ts-keep")
+            self.assertFalse((root / ".venv" / "bin" / "python").exists())
+
+    def test_desktop_managed_and_docker_guards(self):
+        from unittest import mock
+        import repo_updater
+
+        with mock.patch.dict(os.environ, {"EGG_RELAY_DESKTOP": "1"}, clear=False):
+            self.assertEqual(repo_updater.detect_deploy_mode(), "desktop_managed")
+            chk = repo_updater.check_repo_update()
+            self.assertEqual(chk["mode"], "desktop_managed")
+            self.assertFalse(chk["has_update"])
+            self.assertIn("快捷助手", chk["message"])
+
+            app_res = repo_updater.apply_repo_update()
+            self.assertFalse(app_res["success"])
+            self.assertEqual(app_res["mode"], "desktop_managed")
+
+            ok_rst, msg_rst = repo_updater.schedule_gateway_restart(Path(gateway.__file__))
+            self.assertFalse(ok_rst)
+            self.assertIn("桌面端", msg_rst)
+
+        with mock.patch.dict(
+            os.environ,
+            {"EGG_RELAY_DESKTOP": "", "EGG_RELAY_MANAGED_BY_DESKTOP": "", "GATEWAY_IN_DOCKER": "1"},
+            clear=False,
+        ):
+            self.assertEqual(repo_updater.detect_deploy_mode(), "docker")
+            dock_res = repo_updater.apply_repo_update()
+            self.assertFalse(dock_res["success"])
+            self.assertEqual(dock_res["manual_command"], "git pull && docker compose up -d --build")
+
+    def test_update_api_admin_auth_and_mocked_endpoints(self):
+        from unittest import mock
+
+        # 1. 未登录与非管理域名必须被拦截
+        anon_admin = TestClient(gateway.app, base_url=ADMIN_HOST)
+        self.assertEqual(anon_admin.get("/__gateway/update/status").status_code, 401)
+        self.assertEqual(anon_admin.post("/__gateway/update/check").status_code, 401)
+        self.assertEqual(anon_admin.post("/__gateway/update/apply", json={}).status_code, 401)
+        self.assertEqual(anon_admin.post("/__gateway/update/restart").status_code, 401)
+
+        pub = TestClient(gateway.app, base_url="http://friend.example.com")
+        self.assertEqual(pub.get("/__gateway/update/status").status_code, 404)
+        self.assertEqual(pub.post("/__gateway/update/check").status_code, 404)
+
+        # 2. 管理员已登录 + mock repo_updater
+        adm = self._admin_client()
+        fake_status = {
+            "mode": "git",
+            "mode_label": "Git 源码",
+            "repo": "sumo-yunran/egg-relay",
+            "branch": "main",
+            "sha": "11111112222222",
+            "short_sha": "1111111",
+            "summary": "init commit",
+            "date": "2026-12-20T00:00:00Z",
+            "version_known": True,
+            "dirty_files": [],
+            "has_dirty_files": False,
+            "can_apply": True,
+            "can_restart": True,
+            "manual_command": "git pull --ff-only origin main",
+        }
+        fake_check = {
+            **fake_status,
+            "checked": True,
+            "has_update": True,
+            "behind_count": 2,
+            "latest_sha": "aaaaaaa3333333",
+            "latest_short_sha": "aaaaaaa",
+            "latest_summary": "feat: updater",
+            "latest_date": "2026-12-21T10:00:00Z",
+            "commits": [{"sha": "aaaaaaa", "summary": "feat: updater", "line": "aaaaaaa feat: updater"}],
+            "source": "git",
+            "error": "",
+            "message": "发现 2 个新提交可拉取",
+        }
+        fake_apply = {
+            "success": True,
+            "updated": True,
+            "mode": "git",
+            "old_sha": "11111112222222",
+            "new_sha": "aaaaaaa3333333",
+            "deps_updated": False,
+            "needs_restart": True,
+            "can_restart": True,
+            "message": "已更新至 aaaaaaa",
+        }
+
+        with (
+            mock.patch.object(gateway.repo_updater, "get_local_version_info", return_value=fake_status),
+            mock.patch.object(gateway.repo_updater, "check_repo_update", return_value=fake_check),
+            mock.patch.object(gateway.repo_updater, "apply_repo_update", return_value=fake_apply) as m_apply,
+            mock.patch.object(
+                gateway.repo_updater,
+                "schedule_gateway_restart",
+                return_value=(True, "正在重启网关，请稍候 3~5 秒自动刷新..."),
+            ) as m_restart,
+        ):
+            rs = adm.get("/__gateway/update/status")
+            self.assertEqual(rs.status_code, 200)
+            self.assertTrue(rs.json()["success"])
+            self.assertEqual(rs.json()["short_sha"], "1111111")
+
+            rc = adm.post("/__gateway/update/check")
+            self.assertEqual(rc.status_code, 200)
+            self.assertTrue(rc.json()["has_update"])
+            self.assertEqual(rc.json()["behind_count"], 2)
+
+            ra = adm.post("/__gateway/update/apply", json={"allow_autostash": True})
+            self.assertEqual(ra.status_code, 200)
+            self.assertTrue(ra.json()["success"])
+            self.assertTrue(ra.json()["needs_restart"])
+            m_apply.assert_called_once_with(allow_autostash=True)
+
+            rr = adm.post("/__gateway/update/restart")
+            self.assertEqual(rr.status_code, 200)
+            self.assertTrue(rr.json()["success"])
+            self.assertIn("正在重启网关", rr.json()["message"])
+            m_restart.assert_called_once()
+
+        # 3. 检查管理后台 HTML 包含版本标签与更新卡片
+        html = gateway.admin_ui.ADMIN_HTML
+        for marker in (
+            'id="nav-version-badge"',
+            'id="ov-update-box"',
+            "btn-ov-update-check",
+            "btn-ov-update-apply",
+            "btn-ov-update-restart",
+            "ov-update-autostash",
+            "/__gateway/update/restart",
+        ):
+            self.assertIn(marker, html)
+
+
+class TestUnifiedChineseErrorMessages(unittest.TestCase):
+    """验证网关异常翻译、HTML 错误页清洗、非流式异常 502 JSON 与 /v1/models 中文报错。"""
+
+    def test_describe_gateway_exception_covers_common_httpx_errors(self):
+        msg_conn = gateway._describe_gateway_exception(
+            gateway.httpx.ConnectError("All connection attempts failed")
+        )
+        self.assertIn("无法连接本地反代或独立上游", msg_conn)
+        self.assertIn("解决方案：", msg_conn)
+        self.assertIn("（原始信息：", msg_conn)
+
+        msg_to = gateway._describe_gateway_exception(
+            gateway.httpx.ReadTimeout("timed out reading upstream")
+        )
+        self.assertIn("请求等待上游超时", msg_to)
+        self.assertIn("解决方案：", msg_to)
+        self.assertIn("流式扛截断-", msg_to)
+        self.assertIn("（原始信息：", msg_to)
+
+        msg_proxy = gateway._describe_gateway_exception(
+            gateway.httpx.ProxyError("Tunnel connection failed: 502")
+        )
+        self.assertIn("网络代理连接异常", msg_proxy)
+        self.assertIn("解决方案：", msg_proxy)
+        self.assertIn("（原始信息：", msg_proxy)
+
+    def test_html_502_bad_gateway_is_cleaned_and_localized(self):
+        html_502 = (
+            b"<!DOCTYPE html><html><head><title>502 Bad gateway</title></head>"
+            b"<body><h1>Bad gateway</h1><p>Cloudflare edge error</p></body></html>"
+        )
+        localized = gateway._localize_error(html_502, 502)
+        self.assertIsNotNone(localized)
+        obj = json.loads(localized.decode("utf-8"))
+        msg = obj["error"]["message"]
+        self.assertIn("502 Bad Gateway", msg)
+        self.assertIn("解决方案：", msg)
+        self.assertIn("（原始信息：502 Bad gateway）", msg)
+        self.assertNotIn("<!DOCTYPE html>", msg)
+        self.assertNotIn("<body>", msg)
+
+        code, err_type, parsed_msg = gateway._parse_upstream_error(html_502, 502)
+        self.assertEqual(code, 502)
+        self.assertEqual(err_type, "upstream_error")
+        self.assertIn("解决方案：", parsed_msg)
+        self.assertNotIn("<html>", parsed_msg)
+
+    def test_nonstream_proxy_exception_returns_chinese_502_json_and_logs(self):
+        class _BoomClient:
+            async def request(self, method, url, headers=None, content=None, timeout=None):
+                raise gateway.httpx.ConnectError("Connection refused (10061)")
+
+        orig_index = gateway._token_index_cached
+        gateway._MODEL_CIRCUIT.clear()
+        gateway._token_index_cached = lambda: {}
+        try:
+            with TestClient(gateway.app, base_url=ADMIN_HOST) as cli:
+                orig_client = gateway._client
+                log_store.clear()
+                gateway.token_store.seed_for_test(KEY.removeprefix("Bearer "), name="err-friend")
+                gateway._client = _BoomClient()
+                try:
+                    r = cli.post(
+                        "/v1/chat/completions",
+                        json={"model": MODEL, "stream": False, "messages": [{"role": "user", "content": "hi"}]},
+                        headers={"Authorization": KEY},
+                    )
+                finally:
+                    gateway._client = orig_client
+            self.assertEqual(r.status_code, 502)
+            body = r.json()
+            msg = body["error"]["message"]
+            self.assertEqual(body["error"]["type"], "api_error")
+            self.assertEqual(body["error"]["code"], 502)
+            self.assertIn("无法连接本地反代或独立上游", msg)
+            self.assertIn("解决方案：", msg)
+            self.assertIn("（原始信息：", msg)
+            rows = log_store.query()
+            self.assertEqual(len(rows), 1)
+            self.assertEqual(rows[0]["status"], 502)
+            self.assertIn("解决方案：", rows[0]["error_message"])
+        finally:
+            gateway._token_index_cached = orig_index
+
+    def test_list_models_upstream_exception_and_html_error_return_chinese(self):
+        class _FailModelsClient:
+            def __init__(self, mode: str):
+                self.mode = mode
+
+            async def request(self, method, url, headers=None, content=None, timeout=None):
+                if self.mode == "exc":
+                    raise gateway.httpx.ReadTimeout("upstream models timeout")
+                return gateway.httpx.Response(
+                    502,
+                    content=b"<!DOCTYPE html><html><head><title>502 Bad gateway</title></head><body>err</body></html>",
+                    headers={"content-type": "text/html; charset=utf-8"},
+                )
+
+        orig_index = gateway._token_index_cached
+        gateway._token_index_cached = lambda: {}
+        try:
+            with TestClient(gateway.app, base_url=ADMIN_HOST) as cli:
+                orig_client = gateway._client
+                gateway.token_store.seed_for_test(KEY.removeprefix("Bearer "), name="models-friend")
+                try:
+                    gateway._client = _FailModelsClient("exc")
+                    r_exc = cli.get("/v1/models", headers={"Authorization": KEY})
+                    gateway._client = _FailModelsClient("html")
+                    r_html = cli.get("/v1/models", headers={"Authorization": KEY})
+                finally:
+                    gateway._client = orig_client
+
+            self.assertEqual(r_exc.status_code, 502)
+            msg_exc = r_exc.json()["error"]["message"]
+            self.assertIn("请求等待上游超时", msg_exc)
+            self.assertIn("解决方案：", msg_exc)
+            self.assertIn("（原始信息：", msg_exc)
+
+            self.assertEqual(r_html.status_code, 502)
+            msg_html = r_html.json()["error"]["message"]
+            self.assertIn("502 Bad Gateway", msg_html)
+            self.assertIn("解决方案：", msg_html)
+            self.assertNotIn("<html>", msg_html)
+        finally:
+            gateway._token_index_cached = orig_index
+
+    def test_admin_ui_humanizes_browser_fetch_errors(self):
+        import re as _re
+        import shutil as _shutil
+        import subprocess as _subprocess
+
+        html_ui = gateway.admin_ui.ADMIN_HTML
+        for marker in (
+            "function humanizeClientError",
+            "failed to fetch",
+            "无法连接网关服务",
+            "解决方案：",
+        ):
+            self.assertIn(marker, html_ui)
+
+        node = _shutil.which("node")
+        if node:
+            for label, page_html in (
+                ("admin_ui", gateway.admin_ui.ADMIN_HTML),
+                ("login_html", gateway.LOGIN_HTML),
+                ("my_quota_html", gateway.MY_QUOTA_HTML),
+            ):
+                scripts = _re.findall(r"<script[^>]*>([\s\S]*?)</script>", page_html, _re.IGNORECASE)
+                for idx, script in enumerate(scripts):
+                    js_file = _tmp_path(f"{label}_{idx}.js")
+                    js_file.write_text(script, encoding="utf-8")
+                    proc = _subprocess.run(
+                        [node, "--check", str(js_file)],
+                        capture_output=True,
+                        text=True,
+                        timeout=15,
+                    )
+                    self.assertEqual(
+                        proc.returncode,
+                        0,
+                        f"node --check failed for {label}[{idx}]: {proc.stderr or proc.stdout}",
+                    )
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

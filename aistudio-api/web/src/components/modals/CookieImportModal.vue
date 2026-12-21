@@ -264,6 +264,10 @@ async function handleSubmit() {
             placeholder="[ { &quot;name&quot;: &quot;SAPISID&quot;, &quot;value&quot;: &quot;...&quot; }, ... ] 或&#10;SID=xxx; SSID=xxx; HSID=xxx; SAPISID=xxx; ..."
             class="w-full p-3 font-mono text-xs bg-gray-50 border border-gray-200 rounded-xl outline-none focus:bg-white focus:border-brand-500 focus:ring-2 focus:ring-brand-500/20 transition-all"
           />
+          <div class="flex items-start gap-1.5 px-2.5 py-2 bg-amber-50 border border-amber-200/70 rounded-lg text-[11px] leading-relaxed text-amber-800">
+            <span class="shrink-0">⚠️</span>
+            <span>手动导 Cookie 需包含 HttpOnly 关键凭据（如 __Secure-1PSID、SID、__Secure-1PSIDTS）及 .google.com 域，缺凭据会导致无法调用或误判为 Free；推荐优先勾选下方多身份探测或使用 Edge 扩展自动同步。</span>
+          </div>
         </div>
 
         <!-- Auto Probe Toggle -->

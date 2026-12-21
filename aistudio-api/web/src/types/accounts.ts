@@ -73,6 +73,8 @@ export interface ImportCookiesResponse {
   cookie_count: number
   auth_user: string
   tier?: string
+  tier_probed?: boolean
+  warning?: string | null
 }
 
 export interface ProbeAndImportRequest {

@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Linux / InstaBox 一键拉起与保活恢复脚本
 # - 在仓库根目录或 /data/relay 下均可直接执行
+# - 支持 `--update`（或 AUTO_UPDATE=1）在重启服务前先拉取仓库最新代码
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" && pwd)"
@@ -34,6 +35,42 @@ if [ -f "$RELAY_DIR/.env" ]; then
   done < "$RELAY_DIR/.env"
 fi
 
+# 可选自更新：命令行 `--update` 或 .env / 环境变量 AUTO_UPDATE=1
+UPDATE_REQUESTED=0
+for _arg in "$@"; do
+  case "$_arg" in
+    --update) UPDATE_REQUESTED=1 ;;
+  esac
+done
+if [ "${AUTO_UPDATE:-0}" = "1" ]; then
+  UPDATE_REQUESTED=1
+fi
+REQUIREMENTS_CHANGED=0
+if [ "$UPDATE_REQUESTED" = "1" ]; then
+  UPDATE_BRANCH="${GATEWAY_UPDATE_BRANCH:-main}"
+  if [ -d "$RELAY_DIR/.git" ] && command -v git >/dev/null 2>&1; then
+    echo "[start] 检测到更新请求，正在拉取仓库最新代码 (origin/${UPDATE_BRANCH})..."
+    OLD_HEAD="$(git -C "$RELAY_DIR" -c safe.directory="$RELAY_DIR" rev-parse HEAD 2>/dev/null || true)"
+    if GIT_TERMINAL_PROMPT=0 git -C "$RELAY_DIR" -c safe.directory="$RELAY_DIR" pull --ff-only origin "$UPDATE_BRANCH"; then
+      NEW_HEAD="$(git -C "$RELAY_DIR" -c safe.directory="$RELAY_DIR" rev-parse HEAD 2>/dev/null || true)"
+      if [ -n "$OLD_HEAD" ] && [ -n "$NEW_HEAD" ] && [ "$OLD_HEAD" != "$NEW_HEAD" ]; then
+        echo "[start] 代码已更新: ${OLD_HEAD:0:7} -> ${NEW_HEAD:0:7}"
+        if git -C "$RELAY_DIR" -c safe.directory="$RELAY_DIR" diff --name-only "$OLD_HEAD" "$NEW_HEAD" -- requirements.txt 2>/dev/null | grep -q .; then
+          REQUIREMENTS_CHANGED=1
+        fi
+      else
+        echo "[start] 当前已是 ${UPDATE_BRANCH} 最新代码，无需更新"
+      fi
+    else
+      echo "[start] 警告: git pull --ff-only origin ${UPDATE_BRANCH} 失败，请手动检查本地修改/未提交改动或分支冲突后再重试（也可在管理台 /admin → 概览 → 版本与仓库更新 中查看并拉取）" >&2
+    fi
+  elif [ -d "$RELAY_DIR/.git" ]; then
+    echo "[start] 警告: 未找到 git 命令，无法自动拉取更新；请安装 git，或使用管理台 /admin → 概览 → 版本与仓库更新" >&2
+  elif command -v curl >/dev/null 2>&1 && { command -v unzip >/dev/null 2>&1 || command -v python3 >/dev/null 2>&1; }; then
+    echo "[start] 提示: 当前部署目录缺少 .git，无法自动 git pull；可在管理台 /admin → 概览 → 版本与仓库更新 一键检查并拉取更新（自动以 ZIP 快照安全覆盖，保留 .env/cache/data/cloudflared），或改用 git clone 方式部署以便自动拉取更新"
+  fi
+fi
+
 DOMAIN="${RELAY_DOMAIN:-example.com}"
 TUNNEL_NAME="${CF_TUNNEL_NAME:-egg-relay}"
 GW_PORT="${GATEWAY_PORT:-3001}"
@@ -48,6 +85,7 @@ else
   exit 1
 fi
 
+VENV_CREATED=0
 if [ -x "$RELAY_DIR/.venv/bin/python" ]; then
   VENV_PY="$RELAY_DIR/.venv/bin/python"
 elif [ -x "$RELAY_DIR/venv/bin/python" ]; then
@@ -57,10 +95,18 @@ else
   python3 -m venv "$RELAY_DIR/.venv"
   "$RELAY_DIR/.venv/bin/pip" install -q -r "$RELAY_DIR/requirements.txt"
   VENV_PY="$RELAY_DIR/.venv/bin/python"
+  VENV_CREATED=1
 fi
 
 if ! "$VENV_PY" -c "import fastapi, uvicorn, httpx" >/dev/null 2>&1; then
   "$VENV_PY" -m pip install -q -r "$RELAY_DIR/requirements.txt"
+fi
+
+if [ "$REQUIREMENTS_CHANGED" = "1" ] && [ "$VENV_CREATED" = "0" ]; then
+  echo "[start] requirements.txt 已更新，正在同步虚拟环境依赖..."
+  if ! "$VENV_PY" -m pip install -q -r "$RELAY_DIR/requirements.txt"; then
+    echo "[start] 警告: 依赖更新失败，请手动执行 \"$VENV_PY\" -m pip install -r \"$RELAY_DIR/requirements.txt\"" >&2
+  fi
 fi
 
 if [ "${ENABLE_TAILSCALE:-1}" != "0" ] && command -v tailscaled >/dev/null 2>&1; then

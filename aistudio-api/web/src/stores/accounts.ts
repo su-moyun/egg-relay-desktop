@@ -213,7 +213,17 @@ export const useAccountsStore = defineStore('accounts', () => {
     importing.value = true
     try {
       const res = await accountsApi.importCookies(payload)
-      toast.success(`导入成功: 解析出 ${res.cookie_count} 个 Cookie (u/${res.auth_user})`)
+      if (res.warning || res.tier_probed === false) {
+        const warnMsg =
+          res.warning ||
+          '订阅等级自动探测失败，当前可能被误判为 Free。请确认 Cookie 包含关键凭据后点击账号等级胶囊手动重新探测。'
+        toast.warning(
+          `导入成功（解析出 ${res.cookie_count} 个 Cookie, u/${res.auth_user}），但订阅等级探测异常: ${warnMsg}`,
+          6000,
+        )
+      } else {
+        toast.success(`导入成功: 解析出 ${res.cookie_count} 个 Cookie (u/${res.auth_user})`)
+      }
       await fetchAll()
       return true
     } catch (err: unknown) {

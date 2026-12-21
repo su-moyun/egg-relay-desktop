@@ -152,7 +152,7 @@ async function handleDetectTier() {
         <!-- Benefit Tier Badge: Free / Plus / Pro Trial / Pro / Ultra -->
         <button
           type="button"
-          class="px-2 py-0.5 rounded-full text-[11px] font-mono font-semibold shrink-0 transition-opacity hover:opacity-80 cursor-pointer"
+          class="group inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-mono font-semibold shrink-0 transition-opacity hover:opacity-80 cursor-pointer"
           :class="[
             accountTier.startsWith('Ultra')
               ? 'bg-purple-100 text-purple-800 border border-purple-300'
@@ -166,10 +166,14 @@ async function handleDetectTier() {
             { 'opacity-50 cursor-wait': detectingTier },
           ]"
           :disabled="detectingTier"
-          title="点击重新探测此子账号的订阅类型 (Free / Plus / Pro Trial / Pro / Ultra)"
+          title="点击向 Google 重新探测订阅等级（顶栏刷新仅刷新列表）"
           @click="handleDetectTier"
         >
-          {{ detectingTier ? '...' : (accountTier === 'Pro_Trial' ? 'Pro Trial' : accountTier) }}
+          <span>{{ accountTier === 'Pro_Trial' ? 'Pro Trial' : accountTier }}</span>
+          <RefreshCw
+            class="w-3 h-3 transition-opacity"
+            :class="detectingTier ? 'animate-spin opacity-100' : 'opacity-50 group-hover:opacity-100'"
+          />
         </button>
 
         <!-- Group Tag / Inline Editor -->
@@ -302,7 +306,7 @@ async function handleDetectTier() {
             type="button"
             class="p-1 text-gray-400 hover:text-brand-600 hover:bg-gray-100 rounded-lg transition-colors cursor-pointer"
             :class="{ 'opacity-50 cursor-not-allowed': detectingEmail }"
-            title="自动识别并记录此子账号真实邮箱与订阅类型"
+            title="自动探测此子账号邮箱并同步刷新订阅等级"
             :disabled="detectingEmail"
             @click="handleDetectEmail"
           >

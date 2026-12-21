@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import unittest
 from unittest.mock import patch
 
@@ -435,6 +436,237 @@ class TestMoonUpstream(unittest.IsolatedAsyncioTestCase):
             )
         self.assertEqual(direct_resp.status_code, 200)
         self.assertEqual(seen_post[0]["model"], "流式扛截断-gemini-4-carbon")
+
+
+class TestUpstreamErrorLocalization(unittest.IsolatedAsyncioTestCase):
+    def test_format_upstream_conn_error_variants(self):
+        timeout_msg = moon_upstream._format_upstream_conn_error(
+            "moon", httpx.ConnectTimeout("timed out")
+        )
+        self.assertIn("超时", timeout_msg)
+        self.assertIn("解决方案", timeout_msg)
+        self.assertIn("流式", timeout_msg)
+
+        refused_msg = moon_upstream._format_upstream_conn_error(
+            "moon", httpx.ConnectError("[WinError 10061] connection refused")
+        )
+        self.assertIn("连接被拒绝", refused_msg)
+        self.assertIn("Base URL", refused_msg)
+        self.assertIn("端口", refused_msg)
+
+        proxy_msg = moon_upstream._format_upstream_conn_error(
+            "moon", httpx.ConnectError("fake-ip 198.18.0.10 proxy failed")
+        )
+        self.assertIn("代理", proxy_msg)
+        self.assertIn("分流", proxy_msg)
+
+        tls_msg = moon_upstream._format_upstream_conn_error(
+            "moon", httpx.ConnectError("CERTIFICATE_VERIFY_FAILED")
+        )
+        self.assertIn("TLS", tls_msg)
+        self.assertIn("解决方案", tls_msg)
+
+    def test_localize_html_502_and_english_error(self):
+        html = (
+            b"<!DOCTYPE html><html><head><title>502 Bad Gateway</title>"
+            b"<style>body{color:red}</style></head>"
+            b"<body><h1>502 Bad Gateway</h1><p>nginx</p></body></html>"
+        )
+        localized = moon_upstream._localize_upstream_http_error("moon", 502, html)
+        self.assertIsNotNone(localized)
+        err = json.loads(localized.decode("utf-8"))["error"]
+        self.assertEqual(err["code"], 502)
+        self.assertEqual(err["type"], "upstream_error")
+        self.assertIn("502", err["message"])
+        self.assertIn("解决方案", err["message"])
+        self.assertIn("nginx", err["message"])
+        self.assertNotIn("<!DOCTYPE", err["message"])
+        self.assertNotIn("<h1>", err["message"])
+
+        zh_payload = '{"error":{"message":"上游已有中文说明"}}'.encode("utf-8")
+        self.assertIsNone(
+            moon_upstream._localize_upstream_http_error("moon", 502, zh_payload)
+        )
+
+        en_localized = moon_upstream._localize_upstream_http_error(
+            "moon", 503, b'{"error":{"message":"Bad Gateway"}}'
+        )
+        self.assertIsNotNone(en_localized)
+        en_msg = json.loads(en_localized.decode("utf-8"))["error"]["message"]
+        self.assertIn("解决方案", en_msg)
+        self.assertIn("Bad Gateway", en_msg)
+
+    async def test_forward_non_stream_timeout_returns_chinese_solution(self):
+        fake_up = {
+            "id": "moon",
+            "name": "moon",
+            "enabled": True,
+            "base_url": "https://example.invalid",
+            "api_key": "sk-test",
+            "prefix": "moon-",
+            "max_concurrency": 1,
+        }
+
+        class TimeoutClient:
+            def __init__(self, *args, **kwargs):
+                pass
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *args):
+                return False
+
+            async def post(self, url, headers=None, json=None):
+                raise httpx.ConnectTimeout("timed out")
+
+        body = {
+            "model": "moon-gemini-4-neon",
+            "messages": [{"role": "user", "content": "hi"}],
+            "stream": False,
+        }
+        with patch.object(moon_upstream.httpx, "AsyncClient", TimeoutClient):
+            resp = await moon_upstream.forward_openai_chat(
+                body, "moon-gemini-4-neon", upstream=fake_up
+            )
+        self.assertEqual(resp.status_code, 502)
+        msg = json.loads(resp.body.decode("utf-8"))["error"]["message"]
+        self.assertIn("超时", msg)
+        self.assertIn("解决方案", msg)
+        self.assertIn("流式", msg)
+
+    async def test_forward_stream_connect_timeout_returns_chinese_solution(self):
+        fake_up = {
+            "id": "moon",
+            "name": "moon",
+            "enabled": True,
+            "base_url": "https://example.invalid",
+            "api_key": "sk-test",
+            "prefix": "moon-",
+            "max_concurrency": 1,
+        }
+
+        class TimeoutStreamClient:
+            def __init__(self, *args, **kwargs):
+                pass
+
+            def build_request(self, method, url, headers=None, json=None):
+                return httpx.Request(method, url)
+
+            async def send(self, req, stream=False):
+                raise httpx.ConnectTimeout("timed out")
+
+            async def aclose(self):
+                pass
+
+        body = {
+            "model": "moon-gemini-4-neon",
+            "messages": [{"role": "user", "content": "hi"}],
+            "stream": True,
+        }
+        with patch.object(moon_upstream.httpx, "AsyncClient", TimeoutStreamClient):
+            resp = await moon_upstream.forward_openai_chat(
+                body, "moon-gemini-4-neon", upstream=fake_up
+            )
+        self.assertEqual(resp.status_code, 502)
+        msg = json.loads(resp.body.decode("utf-8"))["error"]["message"]
+        self.assertIn("超时", msg)
+        self.assertIn("解决方案", msg)
+
+    async def test_forward_non_stream_html_502_returns_chinese_json(self):
+        fake_up = {
+            "id": "moon",
+            "name": "moon",
+            "enabled": True,
+            "base_url": "https://example.invalid",
+            "api_key": "sk-test",
+            "prefix": "moon-",
+            "max_concurrency": 1,
+        }
+        html = (
+            b"<!DOCTYPE html><html><body><h1>502 Bad Gateway</h1>"
+            b"<p>nginx</p></body></html>"
+        )
+
+        class Html502Client:
+            def __init__(self, *args, **kwargs):
+                pass
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *args):
+                return False
+
+            async def post(self, url, headers=None, json=None):
+                return httpx.Response(
+                    502, content=html, headers={"content-type": "text/html"}
+                )
+
+        body = {
+            "model": "moon-gemini-4-neon",
+            "messages": [{"role": "user", "content": "hi"}],
+            "stream": False,
+        }
+        with patch.object(moon_upstream.httpx, "AsyncClient", Html502Client):
+            resp = await moon_upstream.forward_openai_chat(
+                body, "moon-gemini-4-neon", upstream=fake_up
+            )
+        self.assertEqual(resp.status_code, 502)
+        self.assertIn("application/json", resp.headers.get("content-type", ""))
+        err = json.loads(resp.body.decode("utf-8"))["error"]
+        self.assertIn("解决方案", err["message"])
+        self.assertIn("nginx", err["message"])
+        self.assertNotIn("<html", err["message"])
+
+
+class TestOpenAIErrorMessageLocalization(unittest.TestCase):
+    def test_as_message_localizes_session_expired_and_transport(self):
+        from aistudio_api.api.routes_openai import (
+            _as_message,
+            _localize_request_value_error,
+        )
+        from aistudio_api.domain.errors import (
+            AuthError,
+            RequestError,
+            SessionExpiredError,
+            TransportError,
+            UsageLimitExceeded,
+        )
+
+        code, msg, err_type = _as_message(SessionExpiredError("expired"))
+        self.assertEqual(code, 401)
+        self.assertEqual(err_type, "authentication_error")
+        self.assertIn("解决方案", msg)
+        self.assertIn("Cookie", msg)
+        self.assertIn("原始信息", msg)
+        self.assertIn("All accounts have expired sessions", msg)
+
+        code, msg, err_type = _as_message(
+            TransportError("streaming request failed: Failed to fetch")
+        )
+        self.assertEqual(code, 502)
+        self.assertEqual(err_type, "api_error")
+        self.assertIn("解决方案", msg)
+        self.assertIn("传输", msg)
+        self.assertIn("原始信息", msg)
+
+        for exc, expect_code in (
+            (AuthError("auth forbidden"), 403),
+            (UsageLimitExceeded("quota exceeded"), 429),
+            (RequestError(503, "high demand"), 503),
+        ):
+            code, msg, _ = _as_message(exc)
+            self.assertEqual(code, expect_code)
+            self.assertIn("解决方案", msg)
+            self.assertIn("原始信息", msg)
+
+        raw = _localize_request_value_error("messages must not be empty")
+        self.assertIn("解决方案", raw)
+        self.assertIn("messages must not be empty", raw)
+
+        zh = _localize_request_value_error("messages 不能为空")
+        self.assertEqual(zh, "messages 不能为空")
 
 
 if __name__ == "__main__":

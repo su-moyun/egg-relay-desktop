@@ -634,3 +634,174 @@ def test_model_discovery_parses_trial_blocked_and_gates_pro_trial(monkeypatch, t
     assert svc.is_model_allowed_for_tier("gemini-3.1-pro-preview", "Pro_Trial") is True
     assert svc.is_model_allowed_for_tier("gemini-helium", "Free") is True
     assert svc.is_model_allowed_for_tier("gemini-helium", "Pro_Trial") is True
+
+
+def test_parse_benefit_tier_sparse_jspb_and_string_preservation():
+    """验证 JSPB 稀疏数组空洞修复兼容 Ultra/Pro_Trial，且不破坏字符串字面量内的连续逗号。"""
+    import json
+
+    from aistudio_api.infrastructure.account.cookie_parser import (
+        _repair_jspb_sparse_arrays,
+        has_minimal_login_cookies,
+        parse_benefit_tier_response,
+    )
+
+    assert parse_benefit_tier_response("[2,,1]") == "Ultra"
+    assert parse_benefit_tier_response(")]}'\n[2,,1]") == "Ultra"
+    assert parse_benefit_tier_response("[1,,0]") == "Pro_Trial"
+    assert parse_benefit_tier_response("[,null,0]") == "Free"
+    assert parse_benefit_tier_response("[2,]") == "Ultra"
+    assert parse_benefit_tier_response('[2,"a,,b",0]') == "Ultra_Trial"
+
+    repaired = _repair_jspb_sparse_arrays('[2,"a,,b",,1]')
+    assert json.loads(repaired) == [2, "a,,b", None, 1]
+    repaired_escaped = _repair_jspb_sparse_arrays(r'[1,"x\",,y",0]')
+    assert json.loads(repaired_escaped) == [1, 'x",,y', 0]
+
+    ok_both, missing_both = has_minimal_login_cookies("SID=s1; SAPISID=sap1")
+    assert ok_both is True
+    assert missing_both == []
+
+    ok_no_session, missing_session = has_minimal_login_cookies("SAPISID=sap1")
+    assert ok_no_session is False
+    assert missing_session == ["session"]
+
+    ok_no_signing, missing_signing = has_minimal_login_cookies("__Secure-1PSID=p1")
+    assert ok_no_signing is False
+    assert missing_signing == ["signing"]
+
+
+@pytest.mark.asyncio
+async def test_import_cookies_rejects_missing_httponly_core_credentials(
+    tmp_path, monkeypatch
+):
+    """import-cookies 缺少 HttpOnly 核心登录凭据时必须返回 400；探测失败时返回 tier_probed=False 与 warning。"""
+    from unittest.mock import AsyncMock
+
+    from fastapi import HTTPException
+
+    from aistudio_api.api import routes_accounts
+    from aistudio_api.api.routes_accounts import ImportCookiesRequest, import_cookies
+    from aistudio_api.api.state import RuntimeState
+    from aistudio_api.application.account_service import AccountService
+    from aistudio_api.infrastructure.account.account_store import AccountStore
+
+    store = AccountStore(accounts_dir=tmp_path / "accounts_import_core")
+    svc = AccountService(store)
+    state = RuntimeState(account_service=svc)
+
+    # 仅含非 HttpOnly 的普通 Cookie（缺 __Secure-1PSID/SID 会话凭据）-> 400
+    with pytest.raises(HTTPException) as exc_missing_session:
+        await import_cookies(
+            ImportCookiesRequest(cookies="SAPISID=only_sapisid; PREF=f1"),
+            account_service=svc,
+            runtime_state=state,
+        )
+    assert exc_missing_session.value.status_code == 400
+    assert "核心登录凭据" in str(exc_missing_session.value.detail)
+
+    # 仅含会话凭据而缺 SAPISID 签名凭据 -> 400
+    with pytest.raises(HTTPException) as exc_missing_signing:
+        await import_cookies(
+            ImportCookiesRequest(cookies="__Secure-1PSID=only_psid"),
+            account_service=svc,
+            runtime_state=state,
+        )
+    assert exc_missing_signing.value.status_code == 400
+
+    # 完整核心凭据但上游等级探测返回 401 -> 允许导入但标记 tier_probed=False 且返回中文 warning
+    monkeypatch.setattr(
+        routes_accounts, "probe_account_email", AsyncMock(return_value="u@example.com")
+    )
+    monkeypatch.setattr(
+        routes_accounts,
+        "probe_account_benefit_tier_detail",
+        AsyncMock(return_value=(None, "Google 鉴权失败 (HTTP 401)", 401)),
+    )
+    res = await import_cookies(
+        ImportCookiesRequest(cookies="__Secure-1PSID=psid_ok; SAPISID=sap_ok"),
+        account_service=svc,
+        runtime_state=state,
+    )
+    assert res.tier == "Free"
+    assert res.tier_probed is False
+    assert res.warning is not None and "401" in res.warning
+
+
+@pytest.mark.asyncio
+async def test_detect_tier_errors_on_401_or_network_failure_and_upgrades_on_ultra(
+    tmp_path, monkeypatch
+):
+    """detect-tier 在 401/网络失败时返回非 200 错误，在 [2,null,1] 时成功升级为 Ultra。"""
+    import httpx
+    from fastapi import HTTPException
+
+    from aistudio_api.api.routes_accounts import detect_account_tier
+    from aistudio_api.application.account_service import AccountService
+    from aistudio_api.infrastructure.account.account_store import AccountStore
+
+    store = AccountStore(accounts_dir=tmp_path / "accounts_detect_tier")
+    svc = AccountService(store)
+
+    # 1. 本地 Cookie 缺失核心凭据 -> 400
+    acc_incomplete = svc.save_account_from_cookies(
+        name="Incomplete Cookie Acc",
+        email="inc@example.com",
+        storage_state={"cookies": [{"name": "PREF", "value": "x"}]},
+        tier="Free",
+    )
+    with pytest.raises(HTTPException) as exc_incomplete:
+        await detect_account_tier(acc_incomplete.id, account_service=svc)
+    assert exc_incomplete.value.status_code == 400
+    assert "核心 Cookie" in str(exc_incomplete.value.detail)
+
+    acc = svc.save_account_from_cookies(
+        name="Real Acc",
+        email="real@example.com",
+        storage_state={
+            "cookies": [
+                {"name": "__Secure-1PSID", "value": "psid_val"},
+                {"name": "SAPISID", "value": "sapisid_val"},
+            ]
+        },
+        tier="Free",
+    )
+
+    real_async_client = httpx.AsyncClient
+
+    def _patch_httpx_client(handler):
+        class _FakeAsyncClient:
+            def __init__(self, *args, **kwargs):
+                self._inner = real_async_client(transport=httpx.MockTransport(handler))
+
+            async def __aenter__(self):
+                return await self._inner.__aenter__()
+
+            async def __aexit__(self, *args):
+                return await self._inner.__aexit__(*args)
+
+        monkeypatch.setattr(httpx, "AsyncClient", _FakeAsyncClient)
+
+    # 2. 上游返回 401 -> 抛出 HTTP 400（不再假返回 200 Free）
+    _patch_httpx_client(lambda _req: httpx.Response(401, text="Unauthorized"))
+    with pytest.raises(HTTPException) as exc_401:
+        await detect_account_tier(acc.id, account_service=svc)
+    assert exc_401.value.status_code == 400
+    assert "401" in str(exc_401.value.detail)
+
+    # 3. 上游网络失败 -> 抛出 HTTP 502（带代理排查提示）
+    def _raise_network_error(req: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectTimeout("proxy timeout", request=req)
+
+    _patch_httpx_client(_raise_network_error)
+    with pytest.raises(HTTPException) as exc_net:
+        await detect_account_tier(acc.id, account_service=svc)
+    assert exc_net.value.status_code == 502
+    assert "代理" in str(exc_net.value.detail)
+
+    # 4. 上游返回 [2,null,1] -> 成功升级为 Ultra 并持久化
+    _patch_httpx_client(lambda _req: httpx.Response(200, text="[2,null,1]"))
+    upgraded = await detect_account_tier(acc.id, account_service=svc)
+    assert upgraded.tier == "Ultra"
+    reloaded = svc.get_account(acc.id)
+    assert reloaded is not None and reloaded.tier == "Ultra"

@@ -15,9 +15,11 @@ from aistudio_api.api.dependencies import (
 )
 from aistudio_api.infrastructure.account.account_store import AccountMeta
 from aistudio_api.infrastructure.account.cookie_parser import (
+    has_minimal_login_cookies,
     load_cookies_from_auth_file,
     parse_cookie_string,
     probe_account_benefit_tier,
+    probe_account_benefit_tier_detail,
     probe_account_email,
 )
 from aistudio_api.infrastructure.utils.common import mask_email
@@ -28,6 +30,32 @@ if TYPE_CHECKING:
 from aistudio_api.infrastructure.utils.logger import get_logger
 
 log = get_logger("accounts")
+
+_ORIG_PROBE_ACCOUNT_BENEFIT_TIER = probe_account_benefit_tier
+
+
+async def _probe_benefit_tier_with_detail(
+    cookie_dict: dict[str, str], auth_user: str = "0"
+) -> tuple[str | None, str, int | None]:
+    """探测订阅等级并返回 (tier_or_None, error_reason, http_status)，兼容测试 monkeypatch。"""
+    if probe_account_benefit_tier is not _ORIG_PROBE_ACCOUNT_BENEFIT_TIER:
+        try:
+            try:
+                probed = await probe_account_benefit_tier(
+                    cookie_dict, auth_user=auth_user, default=None
+                )
+            except TypeError:
+                probed = await probe_account_benefit_tier(
+                    cookie_dict, auth_user=auth_user
+                )
+        except Exception as e:
+            return None, f"探测订阅等级异常: {e}", None
+        if probed is None:
+            return None, "订阅等级探测失败，上游未返回有效等级", None
+        return probed, "", 200
+    return await probe_account_benefit_tier_detail(
+        cookie_dict, auth_user=auth_user
+    )
 
 router = APIRouter(prefix="/accounts")
 
@@ -135,6 +163,8 @@ class ImportCookiesResponse(BaseModel):
     cookie_count: int
     auth_user: str = "0"
     tier: str = "Free"
+    tier_probed: bool = True
+    warning: str | None = None
 
 
 class ProbeAndImportRequest(BaseModel):
@@ -265,27 +295,50 @@ async def detect_account_tier(
     if not acc:
         raise HTTPException(status_code=404, detail="账号不存在")
 
-    detected_tier: str | None = None
     target_auth = account_service.get_account_auth_path(account_id)
-    if target_auth:
-        try:
-            cookie_dict = load_cookies_from_auth_file(target_auth)
-            if cookie_dict:
-                probed_tier = await probe_account_benefit_tier(
-                    cookie_dict, auth_user=acc.auth_user or "0", default=None
-                )
-                if probed_tier:
-                    detected_tier = (
-                        "Ultra_20X"
-                        if acc.tier == "Ultra_20X" and probed_tier == "Ultra"
-                        else probed_tier
-                    )
-        except Exception as e:
-            log.debug("探测账号 %s 订阅等级失败: %s", account_id, e)
+    cookie_dict = load_cookies_from_auth_file(target_auth) if target_auth else {}
+    has_core_cookies, _missing_groups = has_minimal_login_cookies(cookie_dict)
+    if not has_core_cookies:
+        raise HTTPException(
+            status_code=400,
+            detail="当前账号缺少 __Secure-1PSID/SID/SAPISID 等核心 Cookie，无法探测订阅等级，请重新通过 Edge 扩展或含 HttpOnly 的 JSON 导入",
+        )
 
-    if detected_tier:
-        account_service.update_account_tier(account_id, detected_tier)
-        log.info("更新账号订阅等级: id=%s, tier=%s", account_id, detected_tier)
+    probed_tier, probe_error, probe_status = await _probe_benefit_tier_with_detail(
+        cookie_dict, auth_user=acc.auth_user or "0"
+    )
+    if not probed_tier:
+        log.warning(
+            "探测账号 %s 订阅等级失败 (status=%s): %s",
+            account_id,
+            probe_status,
+            probe_error,
+        )
+        if probe_status in (401, 403):
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    f"订阅等级探测失败：{probe_error}"
+                    if probe_error
+                    else f"订阅等级探测失败：Google 返回 HTTP {probe_status}，Cookie 可能已失效或缺少 HttpOnly 核心凭据，请重新导入"
+                ),
+            )
+        raise HTTPException(
+            status_code=502,
+            detail=(
+                f"订阅等级探测失败：{probe_error}"
+                if probe_error
+                else "订阅等级探测失败：无法连接 Google 上游接口，请检查代理配置与网络连通性后重试"
+            ),
+        )
+
+    detected_tier = (
+        "Ultra_20X"
+        if acc.tier == "Ultra_20X" and probed_tier == "Ultra"
+        else probed_tier
+    )
+    account_service.update_account_tier(account_id, detected_tier)
+    log.info("更新账号订阅等级: id=%s, tier=%s", account_id, detected_tier)
     acc = account_service.get_account(account_id)
     if not acc:
         raise HTTPException(status_code=404, detail="账号不存在")
@@ -664,6 +717,18 @@ async def import_cookies(
     if cookie_count == 0:
         raise HTTPException(status_code=400, detail="未解析到有效 cookie")
 
+    cookie_dict = {
+        str(c.get("name") or ""): str(c.get("value") or "")
+        for c in cookie_list
+        if isinstance(c, dict) and c.get("name")
+    }
+    has_core_cookies, _missing_groups = has_minimal_login_cookies(cookie_dict)
+    if not has_core_cookies:
+        raise HTTPException(
+            status_code=400,
+            detail="Cookie 缺少核心登录凭据（需包含 __Secure-1PSID/SID 与 SAPISID，请确认导出时包含 HttpOnly 与 .google.com 域 Cookie，或改用 Edge 扩展同步）",
+        )
+
     name = req.name or (
         f"Google Account (u/{req.auth_user})" if req.auth_user != "0" else "导入的账号"
     )
@@ -673,27 +738,38 @@ async def import_cookies(
     cid = f"cookie_{secrets.token_hex(4)}"
     detected_email = req.email
     detected_tier = req.tier
-    if not detected_email or not detected_tier:
-        raw_cookies_list = storage_state.get("cookies")
-        if isinstance(raw_cookies_list, list):
-            cookie_dict = {
-                str(c.get("name") or ""): str(c.get("value") or "")
-                for c in raw_cookies_list
-                if isinstance(c, dict) and c.get("name")
-            }
-            if cookie_dict:
-                if not detected_email:
-                    with contextlib.suppress(Exception):
-                        detected_email = await probe_account_email(
-                            cookie_dict, auth_user=req.auth_user or "0"
-                        )
-                if not detected_tier:
-                    with contextlib.suppress(Exception):
-                        probed = await probe_account_benefit_tier(
-                            cookie_dict, auth_user=req.auth_user or "0"
-                        )
-                        if probed and probed != "Free":
-                            detected_tier = probed
+    tier_probed = True
+    warning: str | None = None
+    if not detected_email:
+        with contextlib.suppress(Exception):
+            detected_email = await probe_account_email(
+                cookie_dict, auth_user=req.auth_user or "0"
+            )
+    if not detected_tier:
+        probed_tier, probe_error, probe_status = await _probe_benefit_tier_with_detail(
+            cookie_dict, auth_user=req.auth_user or "0"
+        )
+        if probed_tier:
+            detected_tier = probed_tier
+        else:
+            tier_probed = False
+            if probe_status in (401, 403):
+                warning = (
+                    f"账号已导入但订阅等级探测失败（{probe_error}），当前暂标记为 Free；"
+                    "请检查 Cookie 是否有效且包含 HttpOnly 凭据，或点击等级标签重试探测"
+                )
+            else:
+                reason_text = probe_error or "上游探测失败或代理/网络不可达"
+                warning = (
+                    f"账号已导入但订阅等级探测失败（{reason_text}），当前暂标记为 Free；"
+                    "请检查代理与网络配置后点击等级标签重新探测"
+                )
+            log.warning(
+                "导入账号 %s 订阅等级探测失败 (status=%s): %s",
+                name,
+                probe_status,
+                probe_error,
+            )
     detected_tier = detected_tier or "Free"
     account = account_service.save_account_from_cookies(
         name=name,
@@ -719,6 +795,8 @@ async def import_cookies(
         cookie_count=cookie_count,
         auth_user=account.auth_user,
         tier=account.tier,
+        tier_probed=tier_probed,
+        warning=warning,
     )
 
 

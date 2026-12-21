@@ -470,6 +470,7 @@ def build_gateway_env(
                 cloudflared_protocol
             ),
             "NO_PROXY": _NO_PROXY_VALUE,
+            "EGG_RELAY_DESKTOP": "1",
             "PYTHONUTF8": "1",
             "PYTHONDONTWRITEBYTECODE": "1",
         }

@@ -220,20 +220,31 @@ async def test_detect_account_tier_preserves_paid_tier_on_probe_failure(tmp_path
         )
         assert probed is None
 
+    from fastapi import HTTPException
+
     store = AccountStore(accounts_dir=tmp_path / "accounts_tier_preserve")
     svc = AccountService(store)
     acc = svc.save_account_from_cookies(
         name="Ultra 20X Acc",
         email="u20@gmail.com",
-        storage_state={"cookies": [{"name": "SID", "value": "s1"}]},
+        storage_state={
+            "cookies": [
+                {"name": "SID", "value": "s1"},
+                {"name": "SAPISID", "value": "sap1"},
+            ]
+        },
         tier="Ultra_20X",
     )
     with patch(
         "aistudio_api.api.routes_accounts.probe_account_benefit_tier",
         new=AsyncMock(return_value=None),
     ):
-        res = await detect_account_tier(acc.id, account_service=svc)
-        assert res.tier == "Ultra_20X"
+        with pytest.raises(HTTPException) as exc_info:
+            await detect_account_tier(acc.id, account_service=svc)
+        assert exc_info.value.status_code in (400, 502)
+        saved = svc.get_account(acc.id)
+        assert saved is not None
+        assert saved.tier == "Ultra_20X"
 
 
 @pytest.mark.asyncio

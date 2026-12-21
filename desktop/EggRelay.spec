@@ -145,6 +145,7 @@ hiddenimports.extend(
         "cache_store",
         "log_store",
         "quota_store",
+        "repo_updater",
         "token_store",
         # pytray / webview backend modules are imported lazily at runtime.
         "pystray._win32",

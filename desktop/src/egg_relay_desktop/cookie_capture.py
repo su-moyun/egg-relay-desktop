@@ -41,6 +41,7 @@ from .constants import (
     ROTATING_COOKIE_NAMES,
     should_keep_cookie,
 )
+from .error_messages import format_error, humanize_error
 from .paths import AppPaths, resolve_app_paths
 from .proxy import normalize_proxy_url
 from .supervisor import find_free_port
@@ -509,9 +510,19 @@ def import_cookies_to_aistudio(
     base = str(ai_base_url or "").strip().rstrip("/")
     password = str(web_password or "").strip()
     if not base:
-        raise ValueError("ai_base_url 不能为空")
+        raise ValueError(
+            format_error(
+                "本地 AI 服务地址（ai_base_url）不能为空",
+                "请等待本地 AI 服务启动完成后再试",
+            )
+        )
     if not password:
-        raise ValueError("web_password 不能为空")
+        raise ValueError(
+            format_error(
+                "本地 AI 服务凭据（web_password）不能为空",
+                "请重启桌面应用以重新加载本地凭据",
+            )
+        )
 
     if isinstance(cookies, str):
         cookie_list = parse_cookie_input(cookies)
@@ -519,9 +530,19 @@ def import_cookies_to_aistudio(
         cookie_list = parse_cookie_input(cookies)
     cookie_list = [format_cookie(cookie) for cookie in cookie_list]
     if not cookie_list:
-        raise ValueError("Cookie 列表为空")
+        raise ValueError(
+            format_error(
+                "Cookie 列表为空",
+                "请先在浏览器登录 Google AI Studio 并导出完整 Cookie JSON 后再粘贴",
+            )
+        )
     if not has_login_credentials(cookie_list):
-        raise ValueError("Cookie 中缺少有效的 Google 登录凭据（SID 与 SAPISID 系列）")
+        raise ValueError(
+            format_error(
+                "Cookie 中缺少有效的 Google 登录凭据（SID 与 SAPISID 系列）",
+                "请先在浏览器完成 Google AI Studio 登录并进入主界面，再重新提取或粘贴完整 Cookie",
+            )
+        )
 
     normalized_base = base if "://" in base else f"http://{base}"
     url = f"{normalized_base}/api/accounts/probe-import"
@@ -543,20 +564,39 @@ def import_cookies_to_aistudio(
             with httpx.Client(trust_env=False, timeout=timeout) as http_client:
                 response = http_client.post(url, headers=headers, json=payload)
     except httpx.TimeoutException as exc:
-        raise RuntimeError("导入 Google 账号超时，请检查本地服务是否正常") from exc
+        raise RuntimeError(
+            format_error(
+                "导入 Google 账号超时",
+                "请检查本地 AI 服务是否正常运行，并确认当前代理能顺畅访问 Google 后重试",
+                raw=exc,
+            )
+        ) from exc
     except httpx.HTTPError as exc:
-        raise RuntimeError(f"导入 Google 账号失败: {exc}") from exc
+        raise RuntimeError(
+            humanize_error(exc, category="aistudio", context="导入 Google 账号失败")
+        ) from exc
 
     if response.status_code >= 400:
+        detail = _extract_error_message(response)
         raise RuntimeError(
-            f"导入 Google 账号失败: HTTP {response.status_code} "
-            f"{_extract_error_message(response)}"
+            humanize_error(
+                f"HTTP {response.status_code} {detail}",
+                category="aistudio",
+                context="导入 Google 账号失败",
+                status_code=response.status_code,
+            )
         )
 
     try:
         data = response.json()
     except ValueError as exc:
-        raise RuntimeError("导入 Google 账号失败: 本地服务返回了无效 JSON") from exc
+        raise RuntimeError(
+            format_error(
+                "导入 Google 账号失败：本地服务返回了无效 JSON",
+                "请查看 aistudio-api.log 确认本地 AI 服务状态后重试",
+                raw=exc,
+            )
+        ) from exc
     if isinstance(data, Mapping):
         accounts = data.get("accounts")
     elif isinstance(data, list):
@@ -580,16 +620,32 @@ def parse_cdp_version_response(data: Any) -> dict[str, Any]:
         try:
             payload = json.loads(data)
         except (ValueError, json.JSONDecodeError) as exc:
-            raise CookieCaptureError("无法解析 /json/version 响应") from exc
+            raise CookieCaptureError(
+                format_error(
+                    "无法解析浏览器调试版本响应（/json/version）",
+                    "请关闭冲突的浏览器进程后重试，或改用「内嵌登录窗口」导入",
+                    raw=exc,
+                )
+            ) from exc
     if not isinstance(payload, Mapping):
-        raise CookieCaptureError("/json/version 响应格式无效")
+        raise CookieCaptureError(
+            format_error(
+                "浏览器调试版本响应格式无效（/json/version）",
+                "请重新发起独立 Edge 登录采集，或改用「内嵌登录窗口」导入",
+            )
+        )
     ws_url = str(
         payload.get("webSocketDebuggerUrl")
         or payload.get("webSocketDebuggerURL")
         or ""
     ).strip()
     if not ws_url:
-        raise CookieCaptureError("/json/version 响应缺少 webSocketDebuggerUrl")
+        raise CookieCaptureError(
+            format_error(
+                "浏览器调试响应缺少 WebSocket 地址（webSocketDebuggerUrl）",
+                "请确认浏览器未被策略禁用远程调试后重试，或改用「内嵌登录窗口」导入",
+            )
+        )
     return {
         "browser": str(payload.get("Browser") or payload.get("browser") or ""),
         "protocol_version": str(
@@ -607,7 +663,13 @@ def parse_cdp_targets(data: Any) -> list[dict[str, Any]]:
         try:
             payload = json.loads(data)
         except (ValueError, json.JSONDecodeError) as exc:
-            raise CookieCaptureError("无法解析 /json/list 响应") from exc
+            raise CookieCaptureError(
+                format_error(
+                    "无法解析浏览器页面列表响应（/json/list）",
+                    "请重新发起独立 Edge 登录采集，或改用「内嵌登录窗口」导入",
+                    raw=exc,
+                )
+            ) from exc
     if isinstance(payload, Mapping):
         payload = payload.get("targets")
     if not isinstance(payload, list):
@@ -637,16 +699,33 @@ def parse_cdp_cookies_response(message: Any) -> list[dict[str, Any]]:
         try:
             payload = json.loads(message)
         except (ValueError, json.JSONDecodeError) as exc:
-            raise CookieCaptureError("无法解析 CDP 响应") from exc
+            raise CookieCaptureError(
+                format_error(
+                    "无法解析浏览器 CDP 响应",
+                    "请重新发起独立 Edge 登录采集，或改用「内嵌登录窗口」导入",
+                    raw=exc,
+                )
+            ) from exc
     if not isinstance(payload, Mapping):
-        raise CookieCaptureError("CDP 响应格式无效")
+        raise CookieCaptureError(
+            format_error(
+                "浏览器 CDP 响应格式无效",
+                "请重新发起独立 Edge 登录采集，或改用「内嵌登录窗口」导入",
+            )
+        )
     error = payload.get("error")
     if error:
         if isinstance(error, Mapping):
             text = str(error.get("message") or error)
         else:
             text = str(error)
-        raise CookieCaptureError(f"CDP 调用失败: {text}")
+        raise CookieCaptureError(
+            format_error(
+                "浏览器 CDP 协议调用失败",
+                "请确认浏览器窗口未被关闭后重试，或改用「内嵌登录窗口」导入",
+                raw=text,
+            )
+        )
     result = payload.get("result")
     if not isinstance(result, Mapping):
         return []
@@ -917,10 +996,19 @@ class EdgeCdpCapture:
         executable = self.browser_executable or find_browser_executable()
         if executable is None:
             raise CookieCaptureError(
-                "未找到本机 Edge 或 Chrome 浏览器，请先安装 Microsoft Edge"
+                format_error(
+                    "未找到本机 Edge 或 Chrome 浏览器",
+                    "请先安装 Microsoft Edge，或改用「内嵌登录窗口」/「粘贴 Cookie JSON」方式导入",
+                )
             )
         if not executable.is_file():
-            raise CookieCaptureError(f"浏览器可执行文件不存在: {executable}")
+            raise CookieCaptureError(
+                format_error(
+                    "浏览器可执行文件不存在",
+                    "请检查本机 Edge/Chrome 安装路径或 EGG_RELAY_BROWSER_EXE 配置，也可改用「内嵌登录窗口」导入",
+                    raw=str(executable),
+                )
+            )
         self.user_data_dir.mkdir(parents=True, exist_ok=True)
         port = find_free_port(self.preferred_port)
         command = build_browser_command(
@@ -934,7 +1022,13 @@ class EdgeCdpCapture:
         try:
             proc = subprocess.Popen(command, **self._popen_kwargs())
         except OSError as exc:
-            raise CookieCaptureError(f"启动浏览器失败: {exc}") from exc
+            raise CookieCaptureError(
+                format_error(
+                    "启动隔离浏览器失败",
+                    "请检查杀毒软件是否拦截或浏览器安装是否完整，也可改用「内嵌登录窗口」导入",
+                    raw=exc,
+                )
+            ) from exc
         with self._lock:
             self._proc = proc
             self._port = port
@@ -949,17 +1043,31 @@ class EdgeCdpCapture:
     def _wait_for_cdp(self, timeout: float = 45.0) -> dict[str, Any]:
         """Poll ``/json/version`` until CDP is ready or timeout/cancel."""
         if self._port is None:
-            raise CookieCaptureError("浏览器尚未启动")
+            raise CookieCaptureError(
+                format_error(
+                    "浏览器尚未启动",
+                    "请重新点击登录按钮启动独立浏览器采集会话",
+                )
+            )
         version_url = f"http://127.0.0.1:{self._port}/json/version"
         deadline = time.monotonic() + max(1.0, float(timeout))
         last_error = ""
         while time.monotonic() < deadline:
             if self._cancel_event.is_set():
-                raise CookieCaptureError("已取消浏览器登录采集")
+                raise CookieCaptureError(
+                    format_error(
+                        "已取消浏览器登录采集",
+                        "如需导入账号，请重新点击登录按钮",
+                    )
+                )
             proc = self._proc
             if proc is not None and proc.poll() is not None:
                 raise CookieCaptureError(
-                    f"浏览器提前退出 (exit={proc.returncode})"
+                    format_error(
+                        "浏览器提前退出",
+                        "请勿在完成导入前关闭浏览器窗口；若持续闪退，请关闭残留 Edge 进程或改用「内嵌登录窗口」导入",
+                        raw=f"exit={proc.returncode}",
+                    )
                 )
             try:
                 with httpx.Client(trust_env=False, timeout=1.5) as client:
@@ -974,7 +1082,11 @@ class EdgeCdpCapture:
                 last_error = str(exc)
             self._cancel_event.wait(0.25)
         raise CookieCaptureError(
-            f"等待浏览器调试端口超时: {last_error or '无响应'}"
+            format_error(
+                "等待浏览器调试端口超时",
+                "请关闭残留的 Edge/Chrome 调试进程后重试，或改用「内嵌登录窗口」导入",
+                raw=last_error or "无响应",
+            )
         )
 
     def _fetch_targets(self) -> list[dict[str, Any]]:
@@ -1014,12 +1126,21 @@ class EdgeCdpCapture:
         timeout: float = 15.0,
     ) -> dict[str, Any]:
         if not ws_url:
-            raise CookieCaptureError("缺少 CDP WebSocket 地址")
+            raise CookieCaptureError(
+                format_error(
+                    "缺少 CDP WebSocket 地址",
+                    "请重新发起独立 Edge 登录采集，或改用「内嵌登录窗口」导入",
+                )
+            )
         try:
             from websockets.sync.client import connect as ws_connect
         except ImportError as exc:  # pragma: no cover - dependency optional at import
             raise CookieCaptureError(
-                "缺少 websockets 依赖，无法通过 CDP 读取 Cookie"
+                format_error(
+                    "缺少 websockets 依赖，无法通过 CDP 读取 Cookie",
+                    "请安装 websockets 依赖后重试，或改用「内嵌登录窗口」/「粘贴 Cookie JSON」导入",
+                    raw=exc,
+                )
             ) from exc
         request_id = 1
         message = json.dumps(
@@ -1036,7 +1157,12 @@ class EdgeCdpCapture:
                 deadline = time.monotonic() + max(1.0, float(timeout))
                 while time.monotonic() < deadline:
                     if self._cancel_event.is_set():
-                        raise CookieCaptureError("已取消 CDP 请求")
+                        raise CookieCaptureError(
+                            format_error(
+                                "已取消 CDP 请求",
+                                "如需导入账号，请重新点击登录按钮",
+                            )
+                        )
                     remaining = max(0.1, deadline - time.monotonic())
                     raw = connection.recv(timeout=remaining)
                     payload = json.loads(raw)
@@ -1046,8 +1172,19 @@ class EdgeCdpCapture:
         except CookieCaptureError:
             raise
         except Exception as exc:  # noqa: BLE001 - surface as capture error
-            raise CookieCaptureError(f"CDP 通信失败: {exc}") from exc
-        raise CookieCaptureError("CDP 请求超时")
+            raise CookieCaptureError(
+                format_error(
+                    "浏览器 CDP 通信失败",
+                    "请确认浏览器窗口仍在运行且未被安全软件拦截，也可改用「内嵌登录窗口」导入",
+                    raw=exc,
+                )
+            ) from exc
+        raise CookieCaptureError(
+            format_error(
+                "浏览器 CDP 请求超时",
+                "请重试登录采集，或改用「内嵌登录窗口」导入",
+            )
+        )
 
     def _fetch_cookies_via_cdp(self) -> list[dict[str, Any]]:
         """Call ``Storage.getCookies`` on the browser websocket, with page fallback."""
@@ -1069,7 +1206,12 @@ class EdgeCdpCapture:
             if target.get("type") == "page" and target_ws:
                 ws_candidates.append(target_ws)
         if not ws_candidates:
-            raise CookieCaptureError("无法获取 CDP WebSocket 地址")
+            raise CookieCaptureError(
+                format_error(
+                    "无法获取 CDP WebSocket 地址",
+                    "请确认浏览器页面已正常打开后重试，或改用「内嵌登录窗口」导入",
+                )
+            )
         last_error: Exception | None = None
         for ws_url in ws_candidates:
             try:
@@ -1078,7 +1220,13 @@ class EdgeCdpCapture:
             except CookieCaptureError as exc:
                 last_error = exc
                 continue
-        raise CookieCaptureError(str(last_error or "读取浏览器 Cookie 失败"))
+        raise CookieCaptureError(
+            humanize_error(
+                last_error or "读取浏览器 Cookie 失败",
+                category="login",
+                context="读取浏览器 Cookie 失败",
+            )
+        )
 
     # ------------------------------------------------------------------ capture
 
@@ -1123,7 +1271,10 @@ class EdgeCdpCapture:
         snapshot = self.collect_snapshot()
         if not snapshot["has_login_credentials"]:
             raise CookieCaptureError(
-                "尚未检测到有效的 Google 登录凭据，请先在打开的浏览器中完成登录"
+                format_error(
+                    "尚未检测到有效的 Google 登录凭据",
+                    "请先在打开的浏览器中完成 Google AI Studio 登录并进入主界面后再同步",
+                )
             )
         return self._import_snapshot(snapshot)
 
@@ -1179,7 +1330,9 @@ class EdgeCdpCapture:
                         result = {
                             "ok": False,
                             "status": "error",
-                            "message": f"导入 Google 账号失败: {exc}",
+                            "message": humanize_error(
+                                exc, category="aistudio", context="导入 Google 账号失败"
+                            ),
                             "accounts": [],
                             "imported_count": 0,
                             "cookie_count": int(snapshot["count"]),
@@ -1201,7 +1354,10 @@ class EdgeCdpCapture:
                 result = {
                     "ok": False,
                     "status": "timeout",
-                    "message": "等待登录超时，请重试并确认已在浏览器中登录",
+                    "message": format_error(
+                        "等待登录超时",
+                        "请重新发起登录，并在打开的浏览器中完成 Google AI Studio 登录直至进入主界面",
+                    ),
                     "accounts": [],
                     "imported_count": 0,
                     "cookie_count": int(self.state().get("cookie_count") or 0),
@@ -1212,7 +1368,9 @@ class EdgeCdpCapture:
             result = {
                 "ok": False,
                 "status": "error",
-                "message": str(exc),
+                "message": humanize_error(
+                    exc, category="login", context="Edge 登录采集失败"
+                ),
                 "accounts": [],
                 "imported_count": 0,
                 "cookie_count": int(self.state().get("cookie_count") or 0),

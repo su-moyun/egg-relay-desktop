@@ -42,6 +42,7 @@ from .constants import (
     UPDATE_PORTABLE_ASSET,
     UPDATE_REPO,
 )
+from .error_messages import format_error, humanize_error, is_humanized_error
 from .paths import AppPaths, is_frozen
 from .proxy import detect_system_proxy, normalize_proxy_url
 
@@ -287,13 +288,29 @@ def _open_stream_with_safe_redirects(
             location = sent.headers.get("location") or ""
             sent.close()
             if not location:
-                raise RuntimeError("更新下载重定向缺少目标地址")
+                raise RuntimeError(
+                    format_error(
+                        "更新下载重定向缺少目标地址",
+                        "请稍后重试，或点击「打开下载页」从官方 GitHub Releases 手动下载",
+                    )
+                )
             if not _is_allowed_redirect_target(location, allowed_repo=allowed_repo):
-                raise RuntimeError(f"已拦截非受信任的更新重定向地址: {location}")
+                raise RuntimeError(
+                    format_error(
+                        "已拦截非受信任的更新重定向地址",
+                        "出于安全原因已中止下载，请点击「打开下载页」从官方 GitHub Releases 手动下载",
+                        raw=location,
+                    )
+                )
             current = location
             continue
         return sent
-    raise RuntimeError("更新下载重定向次数过多")
+    raise RuntimeError(
+        format_error(
+            "更新下载重定向次数过多",
+            "请检查网络代理设置后重试，或点击「打开下载页」手动下载",
+        )
+    )
 
 
 def check_for_update(
@@ -320,27 +337,62 @@ def check_for_update(
             with factory(proxy_url, timeout) as client:
                 response = client.get(api_url)
             if response.status_code == 404:
-                raise RuntimeError("仓库暂无已发布的正式版本")
+                raise RuntimeError(
+                    format_error(
+                        "仓库暂无已发布的正式版本",
+                        "请稍后再试，或点击「打开下载页」查看官方发布记录",
+                        raw="HTTP 404",
+                    )
+                )
             if response.status_code == 403 and "rate limit" in response.text.lower():
-                raise RuntimeError("GitHub API 触发频率限制，请稍后重试")
+                raise RuntimeError(
+                    format_error(
+                        "GitHub API 触发频率限制",
+                        "请稍等数分钟后重试，或切换代理节点 / 点击「打开下载页」手动下载",
+                        raw="HTTP 403 rate limit",
+                    )
+                )
             if response.status_code != 200:
-                raise RuntimeError(f"检查更新失败 (HTTP {response.status_code})")
+                raise RuntimeError(
+                    humanize_error(
+                        f"HTTP {response.status_code}",
+                        category="update",
+                        context=f"检查更新失败（HTTP {response.status_code}）",
+                        status_code=response.status_code,
+                    )
+                )
             decoded = response.json()
             if not isinstance(decoded, dict):
-                raise RuntimeError("更新接口返回格式异常")
+                raise RuntimeError(
+                    format_error(
+                        "更新接口返回格式异常",
+                        "请稍后重试，或点击「打开下载页」手动确认最新版本",
+                    )
+                )
             payload = decoded
             break
         except (httpx.HTTPError, OSError, ValueError) as exc:
-            last_error = str(exc)
+            last_error = str(exc) or type(exc).__name__
             continue
 
     if payload is None:
-        raise RuntimeError(f"无法连接更新服务器：{last_error or '网络错误'}")
+        raise RuntimeError(
+            humanize_error(
+                last_error or "网络错误",
+                category="update",
+                context="无法连接更新服务器",
+            )
+        )
 
     tag_name = str(payload.get("tag_name") or payload.get("name") or "").strip()
     latest_version = normalize_version_label(tag_name)
     if not latest_version:
-        raise RuntimeError("最新版本信息缺少版本号")
+        raise RuntimeError(
+            format_error(
+                "最新版本信息缺少版本号",
+                "请稍后重试，或点击「打开下载页」手动查看发布版本",
+            )
+        )
 
     assets = payload.get("assets")
     asset_list = assets if isinstance(assets, list) else []
@@ -419,11 +471,27 @@ def download_and_verify_update(
     checksums_url = str(info.get("checksums_url") or "").strip()
 
     if not version:
-        raise ValueError("缺少目标版本号")
+        raise ValueError(
+            format_error(
+                "缺少目标版本号",
+                "请先点击「检查更新」获取最新版本信息后再试",
+            )
+        )
     if not is_allowed_release_url(download_url, allowed_repo=allowed_repo):
-        raise ValueError("安装包下载地址无效或不在官方仓库白名单内")
+        raise ValueError(
+            format_error(
+                "安装包下载地址无效或不在官方仓库白名单内",
+                "出于安全原因已拒绝下载，请点击「打开下载页」从官方 GitHub Releases 手动下载",
+                raw=download_url or "empty",
+            )
+        )
     if not is_allowed_release_url(checksums_url, allowed_repo=allowed_repo):
-        raise ValueError("缺少官方 SHA256SUMS.txt 校验文件，已拒绝自动更新")
+        raise ValueError(
+            format_error(
+                "缺少官方 SHA256SUMS.txt 校验文件，已拒绝自动更新",
+                "请等待发布页补齐校验文件，或点击「打开下载页」手动下载",
+            )
+        )
 
     dest_dir.mkdir(parents=True, exist_ok=True)
     final_path = dest_dir / asset_name
@@ -445,7 +513,11 @@ def download_and_verify_update(
                 try:
                     if sum_resp.status_code != 200:
                         raise RuntimeError(
-                            f"下载 SHA256SUMS.txt 失败 (HTTP {sum_resp.status_code})"
+                            format_error(
+                                f"下载 SHA256SUMS.txt 失败（HTTP {sum_resp.status_code}）",
+                                "请检查网络代理后重试，或点击「打开下载页」手动下载",
+                                raw=f"HTTP {sum_resp.status_code}",
+                            )
                         )
                     sum_text = b"".join(sum_resp.iter_bytes()).decode(
                         "utf-8", errors="replace"
@@ -457,7 +529,10 @@ def download_and_verify_update(
                 expected_sha = sums.get(asset_name, "")
                 if not expected_sha:
                     raise RuntimeError(
-                        f"SHA256SUMS.txt 中未找到 {asset_name} 的校验值"
+                        format_error(
+                            f"SHA256SUMS.txt 中未找到 {asset_name} 的校验值",
+                            "出于安全原因已中止自动更新，请点击「打开下载页」手动下载并核验",
+                        )
                     )
 
                 pkg_resp = _open_stream_with_safe_redirects(
@@ -466,7 +541,11 @@ def download_and_verify_update(
                 try:
                     if pkg_resp.status_code != 200:
                         raise RuntimeError(
-                            f"下载更新包失败 (HTTP {pkg_resp.status_code})"
+                            format_error(
+                                f"下载更新包失败（HTTP {pkg_resp.status_code}）",
+                                "请检查网络与代理节点后重试，或点击「打开下载页」手动下载",
+                                raw=f"HTTP {pkg_resp.status_code}",
+                            )
                         )
                     header_len = pkg_resp.headers.get("content-length")
                     total = expected_total or (
@@ -490,7 +569,11 @@ def download_and_verify_update(
             if actual_sha != expected_sha:
                 part_path.unlink(missing_ok=True)
                 raise RuntimeError(
-                    f"更新包 SHA-256 校验失败（期望 {expected_sha[:12]}...，实际 {actual_sha[:12]}...）"
+                    format_error(
+                        "更新包 SHA-256 校验失败",
+                        "下载文件可能不完整或已损坏，请重新下载，或点击「打开下载页」手动核验安装",
+                        raw=f"期望 {expected_sha[:12]}...，实际 {actual_sha[:12]}...",
+                    )
                 )
             os.replace(part_path, final_path)
             return {
@@ -504,13 +587,19 @@ def download_and_verify_update(
             }
         except (httpx.HTTPError, OSError) as exc:
             part_path.unlink(missing_ok=True)
-            last_error = str(exc)
+            last_error = str(exc) or type(exc).__name__
             continue
         except Exception:
             part_path.unlink(missing_ok=True)
             raise
 
-    raise RuntimeError(f"下载更新失败：{last_error or '网络错误'}")
+    raise RuntimeError(
+        humanize_error(
+            last_error or "网络错误",
+            category="update",
+            context="下载更新失败",
+        )
+    )
 
 
 def safe_extract_zip(archive_path: Path, extract_dir: Path) -> Path:
@@ -521,7 +610,13 @@ def safe_extract_zip(archive_path: Path, extract_dir: Path) -> Path:
         for member in zf.infolist():
             member_path = (extract_dir / member.filename).resolve()
             if member_path != root and root not in member_path.parents:
-                raise RuntimeError(f"更新压缩包包含非法路径：{member.filename}")
+                raise RuntimeError(
+                    format_error(
+                        "更新压缩包包含非法路径，已中止解压",
+                        "出于安全原因已拒绝安装，请重新下载或点击「打开下载页」手动获取",
+                        raw=member.filename,
+                    )
+                )
         zf.extractall(extract_dir)
     return extract_dir
 
@@ -536,7 +631,12 @@ def locate_staged_app_dir(extract_dir: Path, exe_name: str = "EggRelay.exe") -> 
         parent = exe.parent
         if (parent / "_internal").is_dir():
             return parent
-    raise RuntimeError(f"更新包中未找到 {exe_name} 与 _internal 目录")
+    raise RuntimeError(
+        format_error(
+            f"更新包中未找到 {exe_name} 与 _internal 目录",
+            "更新包结构不完整，请重新下载，或点击「打开下载页」手动获取便携版压缩包",
+        )
+    )
 
 
 def build_portable_apply_script(
@@ -713,11 +813,22 @@ def _spawn_detached_powershell(script_path: Path) -> None:
                 raise
             continue
     if proc is None:
-        raise RuntimeError("无法启动更新辅助进程")
+        raise RuntimeError(
+            format_error(
+                "无法启动更新辅助进程",
+                "请检查 Windows PowerShell 是否可用或杀毒软件是否拦截，也可点击「打开下载页」手动更新",
+            )
+        )
     time.sleep(0.15)
     early_rc = proc.poll()
     if early_rc is not None:
-        raise RuntimeError(f"更新辅助进程提前退出 (code={early_rc})")
+        raise RuntimeError(
+            format_error(
+                "更新辅助进程提前退出",
+                "请查看 updater.log 并检查杀毒软件拦截，或点击「打开下载页」手动更新",
+                raw=f"code={early_rc}",
+            )
+        )
 
 
 def stage_and_launch_update(
@@ -731,9 +842,19 @@ def stage_and_launch_update(
     """Prepare the verified package and launch the detached updater script."""
     install_mode = str(verified.get("install_mode") or detect_install_mode())
     if install_mode == "source":
-        raise RuntimeError("当前为源码运行模式，请通过 git pull 更新")
+        raise RuntimeError(
+            format_error(
+                "当前为源码运行模式，不支持自动覆盖更新",
+                "请在项目目录执行 git pull 更新源码并重启应用",
+            )
+        )
     if not sys.platform.startswith("win") and spawn_fn is None:
-        raise RuntimeError("自动替换目前仅支持 Windows 客户端，请打开下载页手动更新")
+        raise RuntimeError(
+            format_error(
+                "自动替换目前仅支持 Windows 客户端",
+                "请点击「打开下载页」手动下载并安装最新版本",
+            )
+        )
 
     package_path = Path(verified["path"])
     version = normalize_version_label(str(verified.get("version") or "latest"))
@@ -876,12 +997,15 @@ class UpdateManager:
                     )
             return self.snapshot()
         except Exception as exc:  # noqa: BLE001
-            _LOGGER.warning("检查更新失败: %s", exc)
+            formatted = humanize_error(exc, category="update", context="检查更新失败")
+            _LOGGER.warning("检查更新失败: %s", formatted)
             with self._lock:
                 self._status = "error"
-                self._error = str(exc)
-                self._message = str(exc)
-            raise
+                self._error = formatted
+                self._message = formatted
+            if is_humanized_error(str(exc)):
+                raise
+            raise RuntimeError(formatted) from exc
 
     def start_apply(
         self,
@@ -889,7 +1013,12 @@ class UpdateManager:
         on_request_exit: Callable[[], None] | None = None,
     ) -> dict[str, Any]:
         if self.install_mode == "source":
-            raise RuntimeError("当前为源码运行模式，请通过 git pull 更新")
+            raise RuntimeError(
+                format_error(
+                    "当前为源码运行模式，不支持自动覆盖更新",
+                    "请在项目目录执行 git pull 更新源码并重启应用",
+                )
+            )
         with self._lock:
             if self._status in ("downloading", "applying"):
                 return self.snapshot()
@@ -966,8 +1095,9 @@ class UpdateManager:
                 time.sleep(0.4)
                 on_request_exit()
         except Exception as exc:  # noqa: BLE001
-            _LOGGER.warning("自动更新失败: %s", exc)
+            formatted = humanize_error(exc, category="update", context="自动更新失败")
+            _LOGGER.warning("自动更新失败: %s", formatted)
             with self._lock:
                 self._status = "error"
-                self._error = str(exc)
-                self._message = f"更新失败：{exc}"
+                self._error = formatted
+                self._message = formatted

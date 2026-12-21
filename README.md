@@ -29,6 +29,8 @@ cp .env.example .env
 docker compose up -d --build
 ```
 
+> 后续更新：可在管理台 `/admin → 系统概览 → 版本与仓库更新` 一键检查并拉取，或执行 `git pull && docker compose up -d --build` 重建容器（详见下方「版本更新」）。
+
 启动完成后：
 1. **进入统一管理控制台（一站式管理中转站 + 本地反代）**：浏览器打开 **`http://127.0.0.1:3001/login`**。
    - **登录密码**：使用 `.env` 中设置的 `GATEWAY_ADMIN_PASSWORD`；若留空，首次启动会自动生成随机初始密码并写入 `gateway/cache/.admin_password`（同时打印在 `docker compose logs gateway` 中）。
@@ -37,6 +39,7 @@ docker compose up -d --build
      - 左侧 **「本地反代 (`aistudio-api`)」**：直接内嵌操作账号池与 Cookie、模型额度总量、系统与模型配置、独立上游与请求明细（配置了 `AISTUDIO_WEB_PASSWORD` 时自动免密联通；若首次使用 Docker Compose 留空了 `.env`，可先查看 `aistudio-api/data/.web_password` 并建议在「系统与模型配置 → API 密钥管理」新建一条仅用于推理的 Key 填入 `.env` 的 `GATEWAY_UPSTREAM_API_KEY` 实现权限隔离；`start.sh` 启动原生一体包时会自动隔离生成两套随机凭据）。也支持单独打开 `http://127.0.0.1:8080`，侧栏底部带有一键跳转回 Egg Relay 的入口。
 2. **导入 Google AI Studio 账号 Cookie**：
    - 在本地浏览器安装仓库自带 Edge 扩展 **`extension/edge-cookie-sync/`**（开启 Edge 开发者模式 →「加载解压缩的扩展」），即可全自动获取并同步 Google AI Studio 登录 Cookie（含 `HttpOnly` 凭据）；也可在统一控制台「本地反代 → 账号池与 Cookie」中手动粘贴 Cookie JSON。
+   - **导入校验与等级探测修复**：手动导入会**强制检查核心 `HttpOnly` 登录凭据**（会话 `__Secure-1PSID`/`SID` 与签名 `SAPISID` 等，缺任一即直接返回明确中文错误并拒绝导入，避免导入“空壳账号”后被误判为 `Free`）；导入完成若订阅等级探测失败会弹出黄色警告并保留 `Free` 占位提示（不再静默成功）；在账号列表点击**等级胶囊**重新探测时，鉴权失败/网络异常会直接返回明确中文错误提示（例如提示 Cookie 失效或缺少 `HttpOnly` 核心凭据、检查代理连通性），**不再误报为 `Free`**。
 
 ### 放进 InstaBox / 不用 Cloudflare 域名，怎么打开管理面板？
 
@@ -82,20 +85,40 @@ docker compose up -d --build
    ```
    Linux / InstaBox 环境也可使用后台一键脚本 `bash scripts/linux/start.sh`。
 
+### 版本更新（管理台一键检查与拉取仓库更新）
+
+双端 DIY 版（原生 Python / InstaBox / Docker 部署）均支持在统一控制台 **`/admin → 系统概览 → 版本与仓库更新`** 一键操作：
+
+- **一键检测**：查询 `sumo-yunran/egg-relay` 最新提交（当前分支 / `main`），展示本地版本与远端差异；
+- **一键拉取**：有 `.git` 时自动执行 `git pull --ff-only`；若为无 `.git` 的部署（如 ZIP 解压 / InstaBox 持久目录），则下载最新 **ZIP 快照安全覆盖**，并自动保留 `.env`、`cache/`、`data/`、`cloudflared/` 等本地配置与数据；
+- **重启生效**：拉取完成后自动重启网关进程，刷新管理台即可使用新版本（提示更新 `requirements.txt` 时会同步安装 `.venv` 依赖）。
+
+命令行方式（等价能力）：
+
+```bash
+# Linux / InstaBox 一体部署：拉取更新（或 .env 中设置 AUTO_UPDATE=1）后继续拉起/重启服务
+bash scripts/linux/start.sh --update
+
+# Docker 模式：按管理台提示执行
+git pull && docker compose up -d --build
+```
+
 ---
 
 ## 核心特性
 
 1. **独立中转网关与统一控制台 (`gateway/`)**：
-   - `/login` 与 `/admin` 单密码管理入口，支持本地回环、`admin.<域名>`、局域网 / Tailscale / VPS IP 以及 `/portal-<令牌>` 私密临时隧道 / 预览域名访问，并在右侧无缝内嵌 `/upstream/*` 反向代理，**在一个页面内同时管理中转站与本地反代 `aistudio-api`**；支持一键切换 **暗夜/白天模式** 与 **自定义背景图/渐变/主题色**；
-   - 包含「概览（含上游账号池聚合监控）/ 密钥与配额 / 调用日志 / 入口与朋友地址 / 响应缓存 / 本地反代」模块，完全独立于 New API（`token_store.py` / `quota_store.py` / `cache_store.py` / `log_store.py`）；支持单密钥模型白名单开关（默认全放开；切为「仅限勾选模型」后自动隐藏未选模型及其 `-缓存` / `抗截断-` / `流式扛截断-` 变体并始终保留 `查询额度`，且与配额 `0` 解耦）、单密钥并发上限与时间窗限流（含全局默认模板及 `-1` 不限，超限快返 `429`）、复制密钥时多选附带 URL/配额/有效期与 `/my` 用法、密钥有效期与到期处理策略（删除 / 自动换新密钥 / 自动刷新周期配额）；
+   - `/login` 与 `/admin` 单密码管理入口，支持本地回环、`admin.<域名>`、局域网 / Tailscale / VPS IP 以及 `/portal-<令牌>` 私密临时隧道 / 预览域名访问，并在右侧无缝内嵌 `/upstream/*` 反向代理，**在一个页面内同时管理中转站与本地反代 `aistudio-api`**；支持一键切换 **暗夜/白天模式** 与 **自定义背景图/渐变/主题色**（内嵌反代顶栏自动隐藏重复主题按钮并由外层统一同步）；
+   - **本地直连与状态联动**：在「概览」与「入口与朋友地址」统一聚合 **本机 / 局域网 / Tailscale `/v1` 直连入口**、快捷自用密钥（支持 `+ 一键生成本机自用密钥` 与 `一键复制 URL+密钥`）及可折叠的底层反代直连入口与上游 Key 查询；「密钥与配额」顶部实时联动上游号池剩余/重置倒计时与联网搜索总开关提醒，「调用日志」一键直达「上游请求明细」对照；
+   - 包含「概览（含上游账号池聚合监控）/ 密钥与配额 / 调用日志 / 入口与朋友地址 / 响应缓存 / 本地反代」模块，完全独立于 New API（`token_store.py` / `quota_store.py` / `cache_store.py` / `log_store.py`）；概览页内置 **「版本与仓库更新」**，可一键检测 `sumo-yunran/egg-relay` 最新提交并通过 `git pull` 或 ZIP 快照安全覆盖拉取更新（保留 `.env` / `cache` / `data` / `cloudflared`），随后自动重启网关生效；支持密钥 **用途说明 (`purpose`)**、**单密钥错误过多冷却开关（`error_cooldown`，关闭后表格标注「免错误冷却」且跳过全局模型熔断）**、单密钥模型白名单开关（默认全放开；切为「仅限勾选模型」后自动隐藏未选模型及其 `-缓存` / `抗截断-` / `流式扛截断-` 变体并始终保留 `查询额度`，且与配额 `0` 解耦）、单密钥并发上限与时间窗限流（含全局默认模板及 `-1` 不限，超限快返 `429`）、复制密钥时多选附带 URL（含本机/局域网/Tailscale 与公网入口）/配额/有效期与 `/my` 用法、配额设置悬浮窗化（刷新配置置顶，默认每日 16:00 重置）、密钥有效期与到期处理策略（删除 / 自动换新密钥 / 自动刷新周期配额），以及 **自有固定域名 Tunnel Token 连接口与端到端连通性自检**；
    - Cloudflare 100s 防 524 心跳保活、按 `(API Key, 模型)` 隔离缓存与 `<模型>-缓存` 提取、按模型配额与 `查询额度` 模型 / `/my` 自助查询页（支持暗夜/白天切换）、短时连续报错自动冷却熔断。
 2. **本地反代上游 (`aistudio-api/`)**：
    - 兼容 Gemini 原生（`/v1beta`）与 OpenAI 协议（`/v1/chat/completions`、`/v1/models`），支持 `Pro_Trial` 账号识别与 `gemini-4-helium` (`4he`) 等级配额、自动发现新上游模型与手动新增模型一体化配置弹窗（模板摘要含 `Pro试用` 与未准入 `×` 标记、`Ultra 5X/20X` 合并为单一 `Ultra` 展示并自动双写、自定义配额/准入/归属代际与 `hi` 连通性探测）、**任意代际（`3系～9系+`）自动归类 + 任意命名自建分组**、按出场时间排序与同步 `/v1/models`、任意模型双向可逆标星参考模板，以及设置页各折叠卡片 **「保存」按钮统一置顶**；
    - **调度并发与限流**：单号默认最高 `5` 并发（可在配置改任意值或 `0` 不限）+ 全局总并发与时间窗请求限流；单号满并发自动分流给其他空闲账号，全池满载/超频快速返回 `429`；
-   - 支持 `流式扛截断-` 与 `抗截断-` 防截断、多账号分模型独立轮换、思考深度与联网搜索控制、独立 OpenAI 兼容上游（`/upstreams`，自动剥离 `/v1` 与误贴的 `/portal-<令牌>`，原生透传上游 `流式扛截断-` 并提供可选 `expose_native_wrappers` 展开开关）、控制台 **暗夜/白天一键切换与自定义背景/主题色**。
+   - 支持 `流式扛截断-` 与 `抗截断-` 防截断、多账号分模型独立轮换（「轮询池就绪率」全池概览）、思考深度与联网搜索控制、独立 OpenAI 兼容上游（`/upstreams`，自动剥离 `/v1` 与误贴的 `/portal-<令牌>`，原生放行 Clash/Mihomo TUN `fake-ip` 段 `198.18.0.0/15`，透传上游 `流式扛截断-` 并提供可选 `expose_native_wrappers` 展开开关）、控制台 **暗夜/白天一键切换与自定义背景/主题色**。
 3. **Edge Cookie 全自动同步扩展 (`extension/edge-cookie-sync/`)**：
    - 读取 `HttpOnly` 关键 Cookie，支持多账号探测导入、静默刷新与 90 分钟无冷却预保活。
+   - 手动导入同样强制校验核心 `HttpOnly` 凭据（会话 + 签名 Cookie），缺凭据直接拒绝并给出中文原因；点击账号等级胶囊重探失败会返回明确中文错误提示（如 Cookie 失效/缺少 `HttpOnly` 核心凭据/代理不可达），不再误报为 `Free`。
 4. **混合组网与 InstaBox 定时重启 (`keeper/` & `scripts/`)**：
    - `keeper/ts_forward.py`：用户态异步端口转发（默认 `TS_FORWARD_HOST=auto` 自动识别 Tailscale IPv4，无需管理员权限）；
    - `keeper/instabox_scheduler.py`：**InstaBox 自动重启保活（默认关闭：`INSTABOX_SCHEDULER_ENABLED=0`）**：可在 `.env` 或 `/admin → 入口与朋友地址` 按需开启，开启后默认 **每 6 小时、每日固定时间重启四次（`00:00,06:00,12:00,18:00`）**（也可自定义时刻表或间隔；免费版单次连续最多存活 8 小时/480 分钟），其余时段零轮询、零 Ping，允许免费沙盒自然空闲休眠以符合 InstaBox 服务条款。
@@ -104,6 +127,7 @@ docker compose up -d --build
 
 ## 相关文档
 
+- **AI 一键部署与域名配置提示词**（复制发给 Antigravity / Claude Code / Codex 自动部署与配域名）：[docs/AI_AGENT_PROMPT.md](docs/AI_AGENT_PROMPT.md)
 - **管理员搭建与运维手册**（混合架构 / Tailscale / Cloudflare Tunnel / InstaBox）：[docs/DEPLOY_AND_ADMIN_GUIDE.md](docs/DEPLOY_AND_ADMIN_GUIDE.md)
 - **Cloudflare Worker + KV / 免费域名 0 元固定入口教程**（解决重启换临时隧道 URL）：[docs/CF_WORKER_FIXED_URL_GUIDE.md](docs/CF_WORKER_FIXED_URL_GUIDE.md)
 - **朋友 API 使用手册模板**：[docs/USER_GUIDE.md](docs/USER_GUIDE.md)

@@ -47,6 +47,7 @@ from .config_init import (
     save_desktop_settings,
 )
 from .constants import APP_NAME, APP_SLUG, APP_VERSION
+from .error_messages import format_error, humanize_error
 from .updater import (
     UpdateManager,
     is_allowed_page_url,
@@ -790,7 +791,9 @@ class HubServer:
         try:
             status = self._runtime_status() or {}
         except Exception as exc:  # noqa: BLE001
-            errors["runtime"] = str(exc)
+            errors["runtime"] = humanize_error(
+                exc, category="supervisor", context="读取运行状态失败"
+            )
             status = {}
 
         settings = self._current_settings()
@@ -800,7 +803,9 @@ class HubServer:
             try:
                 effective_proxy = str(resolver() or "")
             except Exception as exc:  # noqa: BLE001
-                errors["proxy"] = str(exc)
+                errors["proxy"] = humanize_error(
+                    exc, category="proxy", context="解析生效代理失败"
+                )
         if effective_proxy is None:
             if settings.proxy_mode == "custom":
                 effective_proxy = settings.proxy_url
@@ -1112,7 +1117,10 @@ class HubServer:
     def _begin_login(self, mode: str) -> dict[str, Any] | None:
         """Try to acquire the login gate; return error payload when busy."""
         if not self._login_gate.acquire(blocking=False):
-            msg = "已有登录采集任务正在进行，请稍候"
+            msg = format_error(
+                "已有登录采集任务正在进行",
+                "请在已打开的登录窗口完成操作，或等待当前任务结束后再试",
+            )
             return {
                 "ok": False,
                 "busy": True,
@@ -1126,7 +1134,10 @@ class HubServer:
             }
         if not self._ai_worker_ready():
             self._login_gate.release()
-            msg = "本地 AI 服务尚未就绪，请稍后再试"
+            msg = format_error(
+                "本地 AI 服务尚未就绪",
+                "请稍候数秒等待服务启动完成，或查看 aistudio-api.log / supervisor.log 排查",
+            )
             return {
                 "ok": False,
                 "error": "worker_not_ready",
@@ -1160,12 +1171,17 @@ class HubServer:
         accounts = result.get("accounts")
         if not isinstance(accounts, list):
             accounts = []
-        message_text = str(result.get("message") or "")
+        raw_message = str(result.get("message") or "")
+        message_text = raw_message
         log_path = ""
         if not result.get("ok") and status not in ("success", "idle", "running"):
             log_path = resolve_error_log_path(
-                message_text, self.paths, category="login"
+                raw_message, self.paths, category="login"
             )
+            if status in ("error", "timeout"):
+                message_text = humanize_error(
+                    raw_message, category="login", context="登录采集失败"
+                )
         with self._state_lock:
             self._login_state.update(
                 {
@@ -1221,7 +1237,9 @@ class HubServer:
                 result = {
                     "ok": False,
                     "status": "error",
-                    "message": f"启动内嵌登录窗口失败: {exc}",
+                    "message": humanize_error(
+                        exc, category="login", context="启动内嵌登录窗口失败"
+                    ),
                     "accounts": [],
                     "imported_count": 0,
                     "cookie_count": 0,
@@ -1290,7 +1308,9 @@ class HubServer:
                 result = {
                     "ok": False,
                     "status": "error",
-                    "message": f"Edge 自动采集失败: {exc}",
+                    "message": humanize_error(
+                        exc, category="login", context="Edge 自动采集失败"
+                    ),
                     "accounts": [],
                     "imported_count": 0,
                     "cookie_count": 0,
@@ -1892,21 +1912,57 @@ class HubServer:
 
     # ------------------------------------------------------------------ FastAPI app
 
+    _ERROR_CODE_CATEGORIES: dict[str, str] = {
+        "proxy_error": "proxy",
+        "import_error": "aistudio",
+        "tunnel_error": "tunnel",
+        "key_error": "gateway",
+        "key_not_found": "gateway",
+        "open_admin_error": "gateway",
+        "login_busy": "login",
+        "worker_not_ready": "supervisor",
+        "state_error": "supervisor",
+        "update_check_error": "update",
+        "update_apply_error": "update",
+        "update_skip_error": "update",
+        "update_open_error": "update",
+        "clipboard_error": "clipboard",
+        "open_folder_error": "folder",
+        "diagnostic_export_error": "desktop",
+        "wizard_error": "desktop",
+        "activate_error": "desktop",
+        "appearance_error": "desktop",
+    }
+
     def _json_error(
         self,
-        message: str,
+        message: str | BaseException,
         *,
         status_code: int = 400,
         error: str = "bad_request",
+        category: str = "",
+        context: str = "",
         **extra: Any,
     ) -> JSONResponse:
+        raw_message = str(message or "").strip()
+        resolved_category = category or self._ERROR_CODE_CATEGORIES.get(error, "")
+        formatted_message = humanize_error(
+            message,
+            category=resolved_category,
+            context=context,
+            status_code=status_code if status_code >= 400 else None,
+        )
+        log_path = resolve_error_log_path(
+            raw_message,
+            self.paths,
+            error_code=error,
+            category=resolved_category,
+        )
         payload: dict[str, Any] = {
             "ok": False,
             "error": error,
-            "message": message,
-            "log_path": resolve_error_log_path(
-                message, self.paths, error_code=error
-            ),
+            "message": formatted_message,
+            "log_path": log_path,
             "logs_dir": str(self.paths.logs_dir),
         }
         payload.update(extra)
@@ -2023,9 +2079,10 @@ class HubServer:
                 return await run_in_threadpool(self.build_state)
             except Exception as exc:  # noqa: BLE001
                 return self._json_error(
-                    f"读取状态失败: {exc}",
+                    exc,
                     status_code=500,
                     error="state_error",
+                    context="读取状态失败",
                 )
 
         @app.post("/api/desktop/proxy")
@@ -2033,16 +2090,17 @@ class HubServer:
             try:
                 body = await self._read_json(request)
             except ValueError as exc:
-                return self._json_error(str(exc))
+                return self._json_error(exc, category="proxy")
             try:
                 return await run_in_threadpool(self.save_proxy_config, body)
             except ValueError as exc:
-                return self._json_error(str(exc))
+                return self._json_error(exc, category="proxy")
             except Exception as exc:  # noqa: BLE001
                 return self._json_error(
-                    f"保存代理失败: {exc}",
+                    exc,
                     status_code=500,
                     error="proxy_error",
+                    context="保存代理失败",
                 )
 
         @app.post("/api/desktop/login/webview")
@@ -2050,7 +2108,7 @@ class HubServer:
             try:
                 body = await self._read_json(request)
             except ValueError as exc:
-                return self._json_error(str(exc))
+                return self._json_error(exc, category="login")
             try:
                 result = self.trigger_webview_login(
                     name_prefix=str(
@@ -2061,7 +2119,7 @@ class HubServer:
                     ),
                 )
             except (TypeError, ValueError) as exc:
-                return self._json_error(str(exc))
+                return self._json_error(exc, category="login")
             if not result.get("ok"):
                 status_code = 409 if result.get("busy") else 400
                 return JSONResponse(result, status_code=status_code)
@@ -2072,7 +2130,7 @@ class HubServer:
             try:
                 body = await self._read_json(request)
             except ValueError as exc:
-                return self._json_error(str(exc))
+                return self._json_error(exc, category="login")
             try:
                 timeout = float(body.get("timeout") or 240.0)
             except (TypeError, ValueError):
@@ -2085,7 +2143,7 @@ class HubServer:
                     timeout=timeout,
                 )
             except ValueError as exc:
-                return self._json_error(str(exc))
+                return self._json_error(exc, category="login")
             if not result.get("ok"):
                 status_code = 409 if result.get("busy") else 400
                 return JSONResponse(result, status_code=status_code)
@@ -2100,16 +2158,17 @@ class HubServer:
             try:
                 body = await self._read_json(request)
             except ValueError as exc:
-                return self._json_error(str(exc))
+                return self._json_error(exc, category="aistudio")
             try:
                 return await run_in_threadpool(self.import_json_cookies, body)
             except ValueError as exc:
-                return self._json_error(str(exc))
+                return self._json_error(exc, category="aistudio")
             except Exception as exc:  # noqa: BLE001
                 return self._json_error(
-                    str(exc),
+                    exc,
                     status_code=502,
                     error="import_error",
+                    context="导入 Google 账号失败",
                 )
 
         @app.post("/api/desktop/tunnel/start")
@@ -2120,28 +2179,35 @@ class HubServer:
                 try:
                     body = await self._read_json(request)
                 except ValueError as exc:
-                    return self._json_error(str(exc))
+                    return self._json_error(exc, category="tunnel")
             protocol = body.get("protocol")
             if protocol is not None:
                 protocol = str(protocol).strip().lower()
                 if protocol and protocol not in CLOUDFLARED_PROTOCOLS:
-                    return self._json_error("隧道协议必须是 auto / quic / http2")
+                    return self._json_error(
+                        "隧道协议必须是 auto / quic / http2", category="tunnel"
+                    )
                 protocol = protocol or None
             proxy_mode = body.get("proxy_mode")
             if proxy_mode is not None:
                 proxy_mode = str(proxy_mode).strip().lower()
                 if proxy_mode and proxy_mode not in CLOUDFLARED_PROXY_MODES:
-                    return self._json_error("隧道代理模式必须是 direct 或 follow")
+                    return self._json_error(
+                        "隧道代理模式必须是 direct 或 follow", category="tunnel"
+                    )
                 proxy_mode = proxy_mode or None
             try:
                 return await run_in_threadpool(
                     self.start_tunnel, protocol, proxy_mode=proxy_mode
                 )
             except ValueError as exc:
-                return self._json_error(str(exc))
+                return self._json_error(exc, category="tunnel")
             except Exception as exc:  # noqa: BLE001
                 return self._json_error(
-                    str(exc), status_code=500, error="tunnel_error"
+                    exc,
+                    status_code=500,
+                    error="tunnel_error",
+                    context="开启临时公网隧道失败",
                 )
 
         @app.post("/api/desktop/tunnel/stop")
@@ -2150,7 +2216,10 @@ class HubServer:
                 return await run_in_threadpool(self.stop_tunnel)
             except Exception as exc:  # noqa: BLE001
                 return self._json_error(
-                    str(exc), status_code=500, error="tunnel_error"
+                    exc,
+                    status_code=500,
+                    error="tunnel_error",
+                    context="停止临时公网隧道失败",
                 )
 
         @app.get("/api/desktop/keys/known-models")
@@ -2161,7 +2230,10 @@ class HubServer:
                 )
             except Exception as exc:  # noqa: BLE001
                 return self._json_error(
-                    str(exc), status_code=500, error="key_error"
+                    exc,
+                    status_code=500,
+                    error="key_error",
+                    context="获取可用模型列表失败",
                 )
 
         @app.get("/api/desktop/keys/copy-info")
@@ -2169,10 +2241,13 @@ class HubServer:
             try:
                 return await run_in_threadpool(self.get_key_copy_info, key)
             except ValueError as exc:
-                return self._json_error(str(exc))
+                return self._json_error(exc, category="gateway")
             except Exception as exc:  # noqa: BLE001
                 return self._json_error(
-                    str(exc), status_code=500, error="key_error"
+                    exc,
+                    status_code=500,
+                    error="key_error",
+                    context="读取密钥复制信息失败",
                 )
 
         @app.post("/api/desktop/keys/rotate")
@@ -2180,14 +2255,17 @@ class HubServer:
             try:
                 body = await self._read_json(request)
             except ValueError as exc:
-                return self._json_error(str(exc))
+                return self._json_error(exc, category="gateway")
             try:
                 return await run_in_threadpool(self.rotate_key, body)
             except ValueError as exc:
-                return self._json_error(str(exc))
+                return self._json_error(exc, category="gateway")
             except Exception as exc:  # noqa: BLE001
                 return self._json_error(
-                    str(exc), status_code=500, error="key_error"
+                    exc,
+                    status_code=500,
+                    error="key_error",
+                    context="换新密钥失败",
                 )
 
         @app.post("/api/desktop/keys/create")
@@ -2195,14 +2273,17 @@ class HubServer:
             try:
                 body = await self._read_json(request)
             except ValueError as exc:
-                return self._json_error(str(exc))
+                return self._json_error(exc, category="gateway")
             try:
                 return await run_in_threadpool(self.create_key, body)
             except ValueError as exc:
-                return self._json_error(str(exc))
+                return self._json_error(exc, category="gateway")
             except Exception as exc:  # noqa: BLE001
                 return self._json_error(
-                    str(exc), status_code=500, error="key_error"
+                    exc,
+                    status_code=500,
+                    error="key_error",
+                    context="创建密钥失败",
                 )
 
         @app.post("/api/desktop/keys/toggle")
@@ -2210,14 +2291,17 @@ class HubServer:
             try:
                 body = await self._read_json(request)
             except ValueError as exc:
-                return self._json_error(str(exc))
+                return self._json_error(exc, category="gateway")
             try:
                 return await run_in_threadpool(self.toggle_key, body)
             except ValueError as exc:
-                return self._json_error(str(exc))
+                return self._json_error(exc, category="gateway")
             except Exception as exc:  # noqa: BLE001
                 return self._json_error(
-                    str(exc), status_code=500, error="key_error"
+                    exc,
+                    status_code=500,
+                    error="key_error",
+                    context="切换密钥状态失败",
                 )
 
         @app.post("/api/desktop/keys/update")
@@ -2225,14 +2309,17 @@ class HubServer:
             try:
                 body = await self._read_json(request)
             except ValueError as exc:
-                return self._json_error(str(exc))
+                return self._json_error(exc, category="gateway")
             try:
                 return await run_in_threadpool(self.update_key, body)
             except ValueError as exc:
-                return self._json_error(str(exc))
+                return self._json_error(exc, category="gateway")
             except Exception as exc:  # noqa: BLE001
                 return self._json_error(
-                    str(exc), status_code=500, error="key_error"
+                    exc,
+                    status_code=500,
+                    error="key_error",
+                    context="更新密钥失败",
                 )
 
         @app.post("/api/desktop/keys/delete")
@@ -2240,18 +2327,21 @@ class HubServer:
             try:
                 body = await self._read_json(request)
             except ValueError as exc:
-                return self._json_error(str(exc))
+                return self._json_error(exc, category="gateway")
             try:
                 return await run_in_threadpool(self.delete_key, body)
             except ValueError as exc:
-                return self._json_error(str(exc))
+                return self._json_error(exc, category="gateway")
             except LookupError as exc:
                 return self._json_error(
-                    str(exc), status_code=404, error="key_not_found"
+                    exc, status_code=404, error="key_not_found", category="gateway"
                 )
             except Exception as exc:  # noqa: BLE001
                 return self._json_error(
-                    str(exc), status_code=500, error="key_error"
+                    exc,
+                    status_code=500,
+                    error="key_error",
+                    context="删除密钥失败",
                 )
 
         @app.post("/api/desktop/actions/open-folder")
@@ -2259,18 +2349,19 @@ class HubServer:
             try:
                 body = await self._read_json(request)
             except ValueError as exc:
-                return self._json_error(str(exc))
+                return self._json_error(exc, category="folder")
             try:
                 return await run_in_threadpool(
                     self.open_folder, str(body.get("target") or "")
                 )
             except (ValueError, FileNotFoundError) as exc:
-                return self._json_error(str(exc))
+                return self._json_error(exc, category="folder")
             except Exception as exc:  # noqa: BLE001
                 return self._json_error(
-                    f"打开目录失败: {exc}",
+                    exc,
                     status_code=500,
                     error="open_folder_error",
+                    context="打开目录失败",
                 )
 
         @app.post("/api/desktop/actions/wizard-done")
@@ -2278,14 +2369,15 @@ class HubServer:
             try:
                 body = await self._read_json(request)
             except ValueError as exc:
-                return self._json_error(str(exc))
+                return self._json_error(exc, category="desktop")
             try:
                 return await run_in_threadpool(self.mark_wizard_done, body)
             except Exception as exc:  # noqa: BLE001
                 return self._json_error(
-                    f"保存向导状态失败: {exc}",
+                    exc,
                     status_code=500,
                     error="wizard_error",
+                    context="保存向导状态失败",
                 )
 
         @app.post("/api/desktop/actions/open-admin")
@@ -2294,7 +2386,10 @@ class HubServer:
                 return await run_in_threadpool(self.open_admin)
             except Exception as exc:  # noqa: BLE001
                 return self._json_error(
-                    str(exc), status_code=400, error="open_admin_error"
+                    exc,
+                    status_code=400,
+                    error="open_admin_error",
+                    context="打开 Web 控制台失败",
                 )
 
         @app.post("/api/desktop/actions/copy-text")
@@ -2302,16 +2397,17 @@ class HubServer:
             try:
                 body = await self._read_json(request)
             except ValueError as exc:
-                return self._json_error(str(exc))
+                return self._json_error(exc, category="clipboard")
             try:
                 return await run_in_threadpool(self.copy_text, body)
             except ValueError as exc:
-                return self._json_error(str(exc))
+                return self._json_error(exc, category="clipboard")
             except Exception as exc:  # noqa: BLE001
                 return self._json_error(
-                    f"复制失败: {exc}",
+                    exc,
                     status_code=500,
                     error="clipboard_error",
+                    context="复制失败",
                 )
 
         @app.post("/api/desktop/diagnostics/export")
@@ -2322,16 +2418,17 @@ class HubServer:
                 try:
                     body = await self._read_json(request)
                 except ValueError as exc:
-                    return self._json_error(str(exc))
+                    return self._json_error(exc, category="desktop")
             try:
                 return await run_in_threadpool(self.export_diagnostics, body)
             except ValueError as exc:
-                return self._json_error(str(exc))
+                return self._json_error(exc, category="desktop")
             except Exception as exc:  # noqa: BLE001
                 return self._json_error(
-                    f"导出诊断日志失败: {exc}",
+                    exc,
                     status_code=500,
                     error="diagnostic_export_error",
+                    context="导出诊断日志失败",
                 )
 
         @app.post("/api/desktop/activate")
@@ -2340,7 +2437,10 @@ class HubServer:
                 return await run_in_threadpool(self.activate_window)
             except Exception as exc:  # noqa: BLE001
                 return self._json_error(
-                    str(exc), status_code=500, error="activate_error"
+                    exc,
+                    status_code=500,
+                    error="activate_error",
+                    context="唤醒主窗口失败",
                 )
 
         @app.post("/api/desktop/update/check")
@@ -2349,7 +2449,10 @@ class HubServer:
                 return await run_in_threadpool(self.check_update)
             except Exception as exc:  # noqa: BLE001
                 return self._json_error(
-                    str(exc), status_code=500, error="update_check_error"
+                    exc,
+                    status_code=500,
+                    error="update_check_error",
+                    context="检查更新失败",
                 )
 
         @app.post("/api/desktop/update/apply")
@@ -2357,10 +2460,18 @@ class HubServer:
             try:
                 return await run_in_threadpool(self.apply_update)
             except RuntimeError as exc:
-                return self._json_error(str(exc), status_code=400, error="update_apply_error")
+                return self._json_error(
+                    exc,
+                    status_code=400,
+                    error="update_apply_error",
+                    context="应用更新失败",
+                )
             except Exception as exc:  # noqa: BLE001
                 return self._json_error(
-                    str(exc), status_code=500, error="update_apply_error"
+                    exc,
+                    status_code=500,
+                    error="update_apply_error",
+                    context="应用更新失败",
                 )
 
         @app.post("/api/desktop/update/skip")
@@ -2368,14 +2479,17 @@ class HubServer:
             try:
                 body = await self._read_json(request)
             except ValueError as exc:
-                return self._json_error(str(exc))
+                return self._json_error(exc, category="update")
             try:
                 return await run_in_threadpool(self.skip_update, body)
             except ValueError as exc:
-                return self._json_error(str(exc))
+                return self._json_error(exc, category="update")
             except Exception as exc:  # noqa: BLE001
                 return self._json_error(
-                    str(exc), status_code=500, error="update_skip_error"
+                    exc,
+                    status_code=500,
+                    error="update_skip_error",
+                    context="跳过更新失败",
                 )
 
         @app.post("/api/desktop/update/open-release")
@@ -2386,14 +2500,17 @@ class HubServer:
                 try:
                     body = await self._read_json(request)
                 except ValueError as exc:
-                    return self._json_error(str(exc))
+                    return self._json_error(exc, category="update")
             try:
                 return await run_in_threadpool(self.open_release_page, body)
             except ValueError as exc:
-                return self._json_error(str(exc))
+                return self._json_error(exc, category="update")
             except Exception as exc:  # noqa: BLE001
                 return self._json_error(
-                    str(exc), status_code=500, error="update_open_error"
+                    exc,
+                    status_code=500,
+                    error="update_open_error",
+                    context="打开下载页面失败",
                 )
 
         @app.post("/api/desktop/appearance")
@@ -2401,14 +2518,17 @@ class HubServer:
             try:
                 body = await self._read_json(request)
             except ValueError as exc:
-                return self._json_error(str(exc))
+                return self._json_error(exc, category="desktop")
             try:
                 return await run_in_threadpool(self.save_appearance, body)
             except ValueError as exc:
-                return self._json_error(str(exc))
+                return self._json_error(exc, category="desktop")
             except Exception as exc:  # noqa: BLE001
                 return self._json_error(
-                    str(exc), status_code=500, error="appearance_error"
+                    exc,
+                    status_code=500,
+                    error="appearance_error",
+                    context="保存外观设置失败",
                 )
 
         return app
@@ -3125,6 +3245,77 @@ function scheduleToastHide(delayMs) {
   el._timer = setTimeout(hideToast, delayMs);
 }
 
+function humanizeClientError(errOrMsg, status) {
+  const raw = typeof errOrMsg === "string"
+    ? errOrMsg
+    : String((errOrMsg && (errOrMsg.message || (errOrMsg.payload && errOrMsg.payload.message))) || errOrMsg || "");
+  const trimmed = raw.trim();
+  const code = Number(status || (errOrMsg && errOrMsg.status) || 0);
+  const low = trimmed.toLowerCase();
+  if (trimmed.indexOf("；解决方案：") !== -1 || trimmed.indexOf("解决方案：") !== -1) {
+    return trimmed;
+  }
+  const isAbort = (errOrMsg && errOrMsg.name === "AbortError") ||
+    low.indexOf("aborterror") !== -1 ||
+    low.indexOf("the user aborted a request") !== -1 ||
+    low.indexOf("signal is aborted") !== -1;
+  if (isAbort) {
+    return "请求已取消或等待超时；解决方案：请检查本地服务与网络连接后重试（原始信息：" + (trimmed || "AbortError") + "）";
+  }
+  if (
+    low.indexOf("failed to fetch") !== -1 ||
+    low.indexOf("networkerror") !== -1 ||
+    low.indexOf("network request failed") !== -1 ||
+    low.indexOf("load failed") !== -1 ||
+    low.indexOf("err_connection") !== -1
+  ) {
+    return "无法连接本地快捷助手服务（桌面服务可能未启动、正在重启或连接中断）；解决方案：请稍候数秒刷新页面，或从系统托盘重新打开快捷助手（原始信息：" + trimmed + "）";
+  }
+  if (code === 401 || low.indexOf("missing_token") !== -1) {
+    return "桌面助手访问令牌缺失或已失效（HTTP 401）；解决方案：请刷新当前页面，或从系统托盘重新打开快捷助手（原始信息：" + (trimmed || "HTTP 401") + "）";
+  }
+  if (code === 403 || low.indexOf("invalid_token") !== -1 || low.indexOf("forbidden_host") !== -1 || low.indexOf("forbidden_origin") !== -1) {
+    return "请求被本地安全策略拒绝（HTTP 403）；解决方案：请仅在本机快捷助手窗口内操作，并刷新页面重试（原始信息：" + (trimmed || "HTTP 403") + "）";
+  }
+  if (code === 502 || low === "http 502" || low.indexOf("502 bad gateway") !== -1) {
+    return "本地反代或上游返回异常（HTTP 502）；解决方案：请检查本地 AI 服务与网关进程是否运行正常，或检查代理连通性后重试（原始信息：" + (trimmed || "HTTP 502") + "）";
+  }
+  if (code === 503 || low === "http 503" || low.indexOf("503 service unavailable") !== -1) {
+    return "服务暂时不可用（HTTP 503）；解决方案：请稍候数秒等待服务启动完成后重试（原始信息：" + (trimmed || "HTTP 503") + "）";
+  }
+  if (code === 504 || code === 524 || low === "http 504" || low === "http 524" || low.indexOf("504 gateway") !== -1 || low.indexOf("gateway time-out") !== -1) {
+    const sc = code || (low.indexOf("524") !== -1 ? 524 : 504);
+    return "代理或隧道等待响应超时（HTTP " + sc + "）；解决方案：请检查本机网络代理、隧道协议设置或服务负载后重试（原始信息：" + (trimmed || ("HTTP " + sc)) + "）";
+  }
+  if (/<!doctype\\s+html|<html\\b|<title[\\s>]/i.test(trimmed)) {
+    const m = trimmed.match(/<title[^>]*>([\\s\\S]*?)<\\/title>/i);
+    const title = m ? m[1].replace(/\\s+/g, " ").trim() : ("HTTP " + (code || "错误"));
+    return "服务端返回异常错误页（" + title + "）；解决方案：请检查本地服务、网络代理或隧道状态后刷新重试（原始信息：" + title + "）";
+  }
+  if (low.indexOf("quic") !== -1 || low.indexOf("no recent network activity") !== -1) {
+    return "公网隧道 QUIC (UDP) 连接超时；解决方案：请在隧道协议下拉框切换为 HTTP/2 重试，或开启代理软件 TUN 模式（原始信息：" + trimmed + "）";
+  }
+  if (low.indexOf("tls") !== -1 || low.indexOf("ssl") !== -1 || low.indexOf("handshake") !== -1 || low.indexOf("certificate") !== -1) {
+    return "TLS/SSL 安全连接握手失败或超时；解决方案：请检查系统时间、代理节点稳定性，或尝试切换隧道协议重试（原始信息：" + trimmed + "）";
+  }
+  if (low.indexOf("timed out") !== -1 || low.indexOf("timeout") !== -1) {
+    return "网络连接或等待响应超时；解决方案：请检查本机网络与代理设置后重试（原始信息：" + trimmed + "）";
+  }
+  if (low.indexOf("connection refused") !== -1 || low.indexOf("econnrefused") !== -1 || low.indexOf("10061") !== -1) {
+    return "目标服务连接被拒绝；解决方案：请确认本地服务或代理软件已启动且端口配置正确后重试（原始信息：" + trimmed + "）";
+  }
+  if (low.indexOf("proxyerror") !== -1 || low.indexOf("tunnel connection failed") !== -1) {
+    return "网络代理连接异常；解决方案：请检查代理软件运行状态、端口与节点可用性后重试（原始信息：" + trimmed + "）";
+  }
+  if (!trimmed) {
+    return "操作失败；解决方案：请刷新页面或导出诊断日志排查";
+  }
+  if (!/[\\u4e00-\\u9fff]/.test(trimmed)) {
+    return "操作失败；解决方案：请稍后重试，或导出诊断日志排查（原始信息：" + trimmed + "）";
+  }
+  return trimmed + "；解决方案：请检查相关配置后重试，或导出诊断日志排查";
+}
+
 function toast(message, kind, options) {
   const el = $("toast");
   const opts = options || {};
@@ -3136,7 +3327,11 @@ function toast(message, kind, options) {
   el.title = "";
 
   const isErr = kind === "err";
-  const logPath = isErr ? resolveErrorLogPath(message, opts.logPath, opts.category) : "";
+  const rawMessage = String(message || "");
+  const displayMessage = isErr ? humanizeClientError(rawMessage) : rawMessage;
+  const logPath = isErr
+    ? (resolveErrorLogPath(rawMessage, opts.logPath, opts.category) || resolveErrorLogPath(displayMessage, opts.logPath, opts.category))
+    : "";
 
   const row = document.createElement("div");
   row.className = "toast-row";
@@ -3144,7 +3339,7 @@ function toast(message, kind, options) {
   main.className = "toast-main";
   const msgEl = document.createElement("div");
   msgEl.className = "toast-msg";
-  msgEl.textContent = String(message || "");
+  msgEl.textContent = displayMessage;
   main.appendChild(msgEl);
 
   if (isErr && logPath) {
@@ -3167,7 +3362,7 @@ function toast(message, kind, options) {
     btnTxt.textContent = "导出 .txt 发群";
     btnTxt.onclick = function (event) {
       event.stopPropagation();
-      exportDiagnostics("file", message, logPath);
+      exportDiagnostics("file", displayMessage, logPath);
     };
     const btnCopy = document.createElement("button");
     btnCopy.type = "button";
@@ -3175,7 +3370,7 @@ function toast(message, kind, options) {
     btnCopy.textContent = "复制脱敏日志";
     btnCopy.onclick = function (event) {
       event.stopPropagation();
-      exportDiagnostics("clipboard", message, logPath);
+      exportDiagnostics("clipboard", displayMessage, logPath);
     };
     actions.appendChild(btnTxt);
     actions.appendChild(btnCopy);
@@ -3220,13 +3415,14 @@ function toast(message, kind, options) {
 function showErrorToast(errOrMsg, category) {
   if (errOrMsg && typeof errOrMsg === "object") {
     const payload = errOrMsg.payload || {};
-    toast(errOrMsg.message || payload.message || "操作失败", "err", {
+    const msg = humanizeClientError(errOrMsg.message || payload.message || "操作失败", errOrMsg.status);
+    toast(msg, "err", {
       logPath: payload.log_path || "",
       category: category || ""
     });
     return;
   }
-  toast(String(errOrMsg || "操作失败"), "err", { category: category || "" });
+  toast(humanizeClientError(String(errOrMsg || "操作失败")), "err", { category: category || "" });
 }
 
 function appendDiagnosticMiniButtons(container, message, logPath) {
@@ -3299,11 +3495,28 @@ async function api(path, body) {
     headers["Content-Type"] = "application/json";
     options.body = JSON.stringify(body);
   }
-  const response = await fetch(path, options);
+  let response;
+  try {
+    response = await fetch(path, options);
+  } catch (fetchErr) {
+    const netErr = new Error(humanizeClientError(fetchErr, 0));
+    netErr.cause = fetchErr;
+    netErr.status = 0;
+    netErr.payload = {};
+    throw netErr;
+  }
   let data = {};
-  try { data = await response.json(); } catch (err) { data = {}; }
+  let rawText = "";
+  try {
+    rawText = await response.text();
+    data = rawText ? JSON.parse(rawText) : {};
+    if (!data || typeof data !== "object") { data = {}; }
+  } catch (err) {
+    data = {};
+  }
   if (!response.ok) {
-    const error = new Error(data.message || data.error || ("请求失败 (HTTP " + response.status + ")"));
+    const rawMsg = data.message || data.error || (rawText && rawText.trim().slice(0, 300)) || ("HTTP " + response.status);
+    const error = new Error(humanizeClientError(rawMsg, response.status));
     error.status = response.status;
     error.payload = data;
     throw error;
@@ -3375,24 +3588,26 @@ function renderState(data) {
       (qtUrl ? " · 连接数 " + esc(qtConnections) + " · 协议 " + esc(String(qtProtocol).toUpperCase()) : "") +
       '</b></div>' +
     (qtLastError ? '<div id="qt-last-error-row" class="kv-row err-copyable"><span>隧道最近错误</span><b class="small">' +
-      esc(qtLastError) + '<span class="err-copy-hint">点击复制日志路径</span></b></div>' : "") +
+      esc(humanizeClientError(qtLastError)) + '<span class="err-copy-hint">点击复制日志路径</span></b></div>' : "") +
     '<div class="kv-row"><span>扩展目录</span><b class="mono small">' +
       esc(data.extension_dir || "未找到") + '</b></div>' +
     (data.wizard_completed ? '<div class="kv-row"><span>向导状态</span><b>已完成</b></div>' : "") +
     (errorKeys.length ? '<div id="state-errors-row" class="kv-row err-copyable"><span>提示</span><b class="small">' +
-      esc(errorKeys.map(function (k) { return errors[k]; }).join("；")) +
+      esc(errorKeys.map(function (k) { return humanizeClientError(errors[k]); }).join("；")) +
       '<span class="err-copy-hint">点击复制日志路径</span></b></div>' : "");
 
   if (qtLastError) {
+    const qtDisplayErr = humanizeClientError(qtLastError);
     const qtRow = $("qt-last-error-row");
     const qtLogPath = bindCopyableError(qtRow, qtLastError, "", "tunnel");
-    appendDiagnosticMiniButtons(qtRow ? qtRow.querySelector("b") : null, qtLastError, qtLogPath);
+    appendDiagnosticMiniButtons(qtRow ? qtRow.querySelector("b") : null, qtDisplayErr, qtLogPath);
   }
   if (errorKeys.length) {
-    const joinedErrors = errorKeys.map(function (k) { return errors[k]; }).join("；");
+    const rawJoinedErrors = errorKeys.map(function (k) { return errors[k]; }).join("；");
+    const displayJoinedErrors = errorKeys.map(function (k) { return humanizeClientError(errors[k]); }).join("；");
     const errRow = $("state-errors-row");
-    const errLogPath = bindCopyableError(errRow, joinedErrors, "", "");
-    appendDiagnosticMiniButtons(errRow ? errRow.querySelector("b") : null, joinedErrors, errLogPath);
+    const errLogPath = bindCopyableError(errRow, rawJoinedErrors, "", "");
+    appendDiagnosticMiniButtons(errRow ? errRow.querySelector("b") : null, displayJoinedErrors, errLogPath);
   }
 
   $("tunnel-btn").textContent = data.tunnel_active ? "停止临时公网隧道" : "开启临时公网隧道";
@@ -3482,13 +3697,14 @@ function renderProxyResult(result) {
     el.textContent = "连接 Google AI Studio 成功" + (test.latency_ms ? "（" + test.latency_ms + " ms）" : "");
     return;
   }
-  const errText = "测通失败：" + (test.error || "未知错误");
+  const rawProxyErr = String(test.error || "未知错误");
+  const errText = humanizeClientError(rawProxyErr);
   el.className = "result err";
   el.innerHTML = "";
   const msgNode = document.createElement("div");
   msgNode.textContent = errText;
   el.appendChild(msgNode);
-  const logPath = bindCopyableError(el, errText, result && result.log_path, "proxy");
+  const logPath = bindCopyableError(el, rawProxyErr, result && result.log_path, "proxy");
   if (logPath) {
     const hint = document.createElement("span");
     hint.className = "err-copy-hint";
@@ -3531,10 +3747,11 @@ function renderLogin(status) {
   parts.push("<b>" + esc(label) + "</b>");
   if (status.mode) { parts.push(status.mode === "edge" ? "Edge 自动导入" : "内嵌登录窗口"); }
   if (status.phase && status.phase !== status.status) { parts.push(esc(status.phase)); }
-  if (status.message) { parts.push(esc(status.message)); }
+  const isErr = !status.running && (status.status === "error" || status.status === "timeout");
+  const loginDisplayMsg = isErr ? humanizeClientError(status.message || "登录采集失败") : String(status.message || "");
+  if (loginDisplayMsg) { parts.push(esc(loginDisplayMsg)); }
   if (status.cookie_count) { parts.push("已读取 Cookie：" + esc(status.cookie_count)); }
   if (status.imported_count) { parts.push("已导入账号：" + esc(status.imported_count)); }
-  const isErr = !status.running && (status.status === "error" || status.status === "timeout");
   el.innerHTML = parts.join(" · ");
   el.className = "progress " + (status.running ? "running" : (isErr ? "err" : ""));
   if (isErr) {
@@ -3545,7 +3762,7 @@ function renderLogin(status) {
       hint.textContent = "点击直接复制日志路径：" + logPath;
       el.appendChild(hint);
     }
-    appendDiagnosticMiniButtons(el, status.message || "", logPath);
+    appendDiagnosticMiniButtons(el, loginDisplayMsg, logPath);
   } else {
     el.classList.remove("err-copyable");
     el.onclick = null;
@@ -4388,9 +4605,10 @@ function renderUpdateBanner(upd) {
   stopUpdatePolling();
 
   if (status === "error" && pageState.forceShowUpdate) {
+    const updErrText = humanizeClientError(upd.error || upd.message || "更新失败");
     box.className = "update-banner err";
     box.innerHTML =
-      '<div class="update-head"><b>更新失败：' + esc(upd.error || upd.message || "未知错误") + '</b>' +
+      '<div class="update-head"><b>' + esc(updErrText) + '</b>' +
       '<div class="key-actions">' +
       '<button class="btn sm" onclick="openReleasePage()">打开下载页</button>' +
       '<button class="btn sm ghost" onclick="hideUpdateBanner()">关闭</button>' +

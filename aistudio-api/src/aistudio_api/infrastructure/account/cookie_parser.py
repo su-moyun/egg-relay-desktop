@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import re
@@ -71,12 +72,52 @@ def normalize_benefit_tier(tier: str | None) -> str:
     return _CANONICAL_TIERS.get(tier.strip().lower(), "Free")
 
 
+def _repair_jspb_sparse_arrays(text: str) -> str:
+    """将 JSPB 响应中非字符串字面量内的稀疏数组空槽位（如 [2,,1]、[,null,0]、[2,]）补齐为 null。"""
+    out: list[str] = []
+    in_string = False
+    escaped = False
+    last_significant = ""
+
+    for ch in text:
+        if in_string:
+            out.append(ch)
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_string = False
+                last_significant = '"'
+            continue
+
+        if ch == '"':
+            in_string = True
+            out.append(ch)
+            last_significant = '"'
+        elif ch == ",":
+            if last_significant in ("[", ","):
+                out.append("null")
+            out.append(",")
+            last_significant = ","
+        elif ch == "]":
+            if last_significant == ",":
+                out.append("null")
+            out.append("]")
+            last_significant = "]"
+        else:
+            out.append(ch)
+            if not ch.isspace():
+                last_significant = ch
+
+    return "".join(out)
+
+
 def parse_benefit_tier_response(raw_data: object) -> str:
     """解析 GetAiStudioBenefitTier 响应数组为标准权益名称 (Free / Pro_Trial / Pro / Ultra_Trial / Ultra / Plus)。"""
     if isinstance(raw_data, str):
         text = raw_data.strip().removeprefix(")]}'").strip()
-        if text.startswith("[,"):
-            text = "[null," + text[2:]
+        text = _repair_jspb_sparse_arrays(text)
         try:
             raw_data = json.loads(text)
         except Exception:
@@ -177,6 +218,40 @@ ROTATING_SESSION_COOKIE_NAMES: tuple[str, ...] = (
     "__Secure-1PSIDCC",
     "__Secure-3PSIDCC",
 )
+
+
+_SESSION_COOKIE_NAMES: tuple[str, ...] = (
+    "__Secure-1PSID",
+    "SID",
+    "__Secure-3PSID",
+)
+
+_SIGNING_COOKIE_NAMES: tuple[str, ...] = (
+    "SAPISID",
+    "__Secure-3PAPISID",
+    "__Secure-1PAPISID",
+    "APISID",
+)
+
+
+def _ensure_cookie_dict(raw_or_dict: object) -> dict[str, str]:
+    """将任意原始 Cookie 文本、存储结构或键值字典归一化为非空字符串字典。"""
+    if isinstance(raw_or_dict, dict) and all(
+        isinstance(k, str) and isinstance(v, str) for k, v in raw_or_dict.items()
+    ):
+        return {k.strip(): v.strip() for k, v in raw_or_dict.items() if k.strip() and v.strip()}
+    return parse_raw_cookies(raw_or_dict)
+
+
+def has_minimal_login_cookies(raw_or_dict: object) -> tuple[bool, list[str]]:
+    """校验解析后是否同时包含会话 Cookie 与签名 Cookie，返回 (ok, missing_groups)。"""
+    cookie_dict = _ensure_cookie_dict(raw_or_dict)
+    missing_groups: list[str] = []
+    if not any(cookie_dict.get(name) for name in _SESSION_COOKIE_NAMES):
+        missing_groups.append("session")
+    if not any(cookie_dict.get(name) for name in _SIGNING_COOKIE_NAMES):
+        missing_groups.append("signing")
+    return (len(missing_groups) == 0, missing_groups)
 
 
 def filter_minimal_cookies(
@@ -582,6 +657,92 @@ async def probe_account_email(
     return None
 
 
+async def probe_account_benefit_tier_detail(
+    raw_or_dict: object,
+    auth_user: str = "0",
+    *,
+    client: httpx.AsyncClient | None = None,
+) -> tuple[str | None, str, int | None]:
+    """通过 GetAiStudioBenefitTier RPC 探测订阅权益等级并返回 (tier_or_None, error_reason, http_status)。"""
+    u_index = str(auth_user or "0")
+    cookie_dict = _ensure_cookie_dict(raw_or_dict)
+    if not cookie_dict:
+        reason = "未解析到有效的 Google Cookie，无法探测订阅等级"
+        logger.warning("探测子账号 u/%s 权益等级失败: %s", u_index, reason)
+        return None, reason, None
+
+    import httpx
+
+    from aistudio_api.config import settings
+
+    headers = build_makersuite_headers(
+        filter_minimal_cookies(cookie_dict),
+        auth_user=u_index,
+        include_visit_id=True,
+    )
+    tier_url = "https://alkalimakersuite-pa.clients6.google.com/$rpc/google.internal.alkali.applications.makersuite.v1.MakerSuiteService/GetAiStudioBenefitTier"
+
+    def _parse_tier_http_response(
+        resp: httpx.Response,
+    ) -> tuple[str | None, str, int | None]:
+        if resp.status_code == 200:
+            text = resp.text.strip().removeprefix(")]}'").strip()
+            repaired = _repair_jspb_sparse_arrays(text)
+            try:
+                parsed_json = json.loads(repaired)
+            except Exception as parse_err:
+                reason = f"订阅等级响应解析异常（可能未登录或上游返回非 JSON 数据）: {parse_err}"
+                logger.warning(
+                    "探测子账号 u/%s 权益等级解析失败 (HTTP 200): %s",
+                    u_index,
+                    parse_err,
+                )
+                return None, reason, 200
+            if not isinstance(parsed_json, list):
+                reason = "订阅等级响应格式异常（上游未返回预期数组结构）"
+                logger.warning(
+                    "探测子账号 u/%s 权益等级响应格式异常 (HTTP 200): type=%s",
+                    u_index,
+                    type(parsed_json).__name__,
+                )
+                return None, reason, 200
+            return parse_benefit_tier_response(parsed_json), "", 200
+        if resp.status_code in (401, 403):
+            reason = (
+                f"Google 鉴权失败 (HTTP {resp.status_code})，"
+                "Cookie 可能已失效或缺少 HttpOnly 核心凭据（如 __Secure-1PSID / SAPISID）"
+            )
+            logger.warning("探测子账号 u/%s 权益等级失败: %s", u_index, reason)
+            return None, reason, resp.status_code
+        reason = f"上游订阅等级接口返回异常状态码 HTTP {resp.status_code}"
+        logger.warning("探测子账号 u/%s 权益等级失败: %s", u_index, reason)
+        return None, reason, resp.status_code
+
+    try:
+        if client is not None:
+            resp = await client.post(tier_url, headers=headers, content="[]")
+            return _parse_tier_http_response(resp)
+        async with httpx.AsyncClient(
+            timeout=8.0,
+            proxy=settings.proxy_url,
+            trust_env=not bool(settings.proxy_url),
+        ) as new_cli:
+            resp = await new_cli.post(tier_url, headers=headers, content="[]")
+            return _parse_tier_http_response(resp)
+    except httpx.TimeoutException as e:
+        reason = f"请求 Google 订阅等级接口超时（请检查代理或网络连接）: {e}"
+        logger.warning("探测子账号 u/%s 权益等级超时: %s", u_index, e)
+        return None, reason, None
+    except httpx.RequestError as e:
+        reason = f"连接 Google 订阅等级接口失败（请检查代理设置与网络连通性）: {e}"
+        logger.warning("探测子账号 u/%s 权益等级网络异常: %s", u_index, e)
+        return None, reason, None
+    except Exception as e:
+        reason = f"探测订阅等级发生异常: {e}"
+        logger.warning("探测子账号 u/%s 权益等级失败: %s", u_index, e)
+        return None, reason, None
+
+
 async def probe_account_benefit_tier(
     raw_or_dict: object,
     auth_user: str = "0",
@@ -590,49 +751,12 @@ async def probe_account_benefit_tier(
     default: str | None = "Free",
 ) -> str | None:
     """通过 GetAiStudioBenefitTier RPC 探测指定子账号的订阅权益等级。"""
-    cookie_dict = (
-        raw_or_dict
-        if isinstance(raw_or_dict, dict)
-        and all(isinstance(v, str) for v in raw_or_dict.values())
-        else parse_raw_cookies(raw_or_dict)
+    tier, _error_reason, _status = await probe_account_benefit_tier_detail(
+        raw_or_dict,
+        auth_user=auth_user,
+        client=client,
     )
-    if not cookie_dict:
-        return default
-
-    import httpx
-
-    from aistudio_api.config import settings
-
-    u_index = str(auth_user or "0")
-    headers = build_makersuite_headers(
-        filter_minimal_cookies(cookie_dict),
-        auth_user=u_index,
-        include_visit_id=True,
-    )
-    tier_url = "https://alkalimakersuite-pa.clients6.google.com/$rpc/google.internal.alkali.applications.makersuite.v1.MakerSuiteService/GetAiStudioBenefitTier"
-    try:
-        if client is not None:
-            resp = await client.post(tier_url, headers=headers, content="[]")
-            if resp.status_code == 200:
-                return parse_benefit_tier_response(resp.text)
-            logger.debug(
-                "探测子账号 u/%s 权益等级返回 HTTP %d", u_index, resp.status_code
-            )
-            return default
-        async with httpx.AsyncClient(
-            timeout=8.0,
-            proxy=settings.proxy_url,
-            trust_env=not bool(settings.proxy_url),
-        ) as new_cli:
-            resp = await new_cli.post(tier_url, headers=headers, content="[]")
-            if resp.status_code == 200:
-                return parse_benefit_tier_response(resp.text)
-            logger.debug(
-                "探测子账号 u/%s 权益等级返回 HTTP %d", u_index, resp.status_code
-            )
-    except Exception as e:
-        logger.debug("探测子账号 u/%s 权益等级失败: %s", u_index, e)
-    return default
+    return tier if tier is not None else default
 
 
 async def probe_aistudio_session(
@@ -819,14 +943,34 @@ async def probe_google_accounts_infinite(
                     consecutive_failures = 0
                     detected_tier = "Free"
                     tier_url = "https://alkalimakersuite-pa.clients6.google.com/$rpc/google.internal.alkali.applications.makersuite.v1.MakerSuiteService/GetAiStudioBenefitTier"
-                    try:
-                        tier_resp = await client.post(
-                            tier_url, headers=headers, content="[]"
-                        )
-                        if tier_resp.status_code == 200:
-                            detected_tier = parse_benefit_tier_response(tier_resp.text)
-                    except Exception:
-                        pass
+                    for tier_attempt in range(2):
+                        try:
+                            tier_resp = await client.post(
+                                tier_url, headers=headers, content="[]"
+                            )
+                            if tier_resp.status_code == 200:
+                                detected_tier = parse_benefit_tier_response(
+                                    tier_resp.text
+                                )
+                                break
+                            logger.warning(
+                                "批量探活子账号 u/%s 获取订阅等级返回 HTTP %d (第 %d/2 次)",
+                                u_index,
+                                tier_resp.status_code,
+                                tier_attempt + 1,
+                            )
+                            if tier_resp.status_code == 401 or tier_attempt >= 1:
+                                break
+                        except Exception as tier_err:
+                            logger.warning(
+                                "批量探活子账号 u/%s 获取订阅等级异常 (第 %d/2 次): %s",
+                                u_index,
+                                tier_attempt + 1,
+                                tier_err,
+                            )
+                            if tier_attempt >= 1:
+                                break
+                        await asyncio.sleep(0.2)
                     detected_email = emails_map.get(u_index)
                     if not detected_email:
                         try:

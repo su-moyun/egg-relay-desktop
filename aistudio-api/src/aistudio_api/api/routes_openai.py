@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import re
 import time
 from contextlib import aclosing
 from typing import Any
@@ -142,12 +143,132 @@ def _is_blocked(payload: dict[str, Any]) -> bool:
     return False
 
 
+_CJK_RE = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff]")
+
+
+def _has_cjk(text: str) -> bool:
+    return bool(_CJK_RE.search(text or ""))
+
+
+def _localize_openai_error_message(exc: Exception, msg: str) -> str:
+    """把 OpenAI 兼容层常见英文报错包装成「中文原因 + 解决方案（原始信息）」。
+
+    注意：只处理返回给客户端的文案，不改变 classify_gemini_error_payload 的返回值。
+    """
+    from aistudio_api.domain.errors import (
+        AccountRestrictedError,
+        AccountVerificationRequiredError,
+        AuthError,
+        RequestError,
+        SessionExpiredError,
+        TransportError,
+        UsageLimitExceeded,
+    )
+
+    text = (msg or "").strip()
+    low = text.lower()
+    if not text:
+        return text
+    if "解决方案：" in text:
+        return text
+
+    if isinstance(exc, SessionExpiredError) or (
+        "all accounts have expired sessions" in low
+    ):
+        reason = "所有账号的登录会话均已过期（Cookie 失效或缺少有效登录态）。"
+        solution = (
+            "请重新导入有效的账号 Cookie（更新登录态）后重试；"
+            "若仍提示过期，请确认账号在浏览器中仍处于登录状态且未被风控登出。"
+        )
+    elif isinstance(exc, AccountVerificationRequiredError):
+        reason = "账号需要先在 AI Studio 完成身份验证。"
+        solution = (
+            "请在浏览器登录该 Google 账号并访问 aistudio.google.com/verify-account "
+            "完成验证，然后重新导入 Cookie 后重试。"
+        )
+    elif isinstance(exc, AccountRestrictedError):
+        reason = "账号或所在地区被上游服务限制。"
+        solution = (
+            "请更换网络节点/代理地区或更换其他可用账号；"
+            "并确认账号未被 Google 服务级限制。"
+        )
+    elif isinstance(exc, AuthError):
+        reason = "账号认证或权限校验失败。"
+        solution = (
+            "请检查或重新导入有效的账号 Cookie，确认账号有权限访问该模型且未受地区/服务限制，"
+            "必要时切换或新增其他账号。"
+        )
+    elif isinstance(exc, UsageLimitExceeded):
+        reason = (
+            "账号触发日配额耗尽。" if ("daily" in low or "per day" in low) else "账号触发用量限制或配额耗尽。"
+        )
+        solution = (
+            "请稍后重试、降低请求频率或并发；若为日配额耗尽，请等待配额重置，"
+            "或切换/添加其他可用账号。"
+        )
+    elif isinstance(exc, TransportError):
+        reason = "与上游 Google 服务的传输连接失败或中断。"
+        solution = (
+            "请稍后重试；若持续失败，请检查本机网络/代理能否稳定访问 Google，"
+            "并确认网关服务与签名组件（如 waa-signer）运行正常。"
+        )
+    elif isinstance(exc, RequestError):
+        if exc.status == 429 or "quota" in low or "rate limit" in low:
+            reason = "上游配额耗尽或请求过于频繁。"
+            solution = (
+                "请稍后重试、降低请求频率或并发；必要时切换/添加其他可用账号。"
+            )
+        elif exc.status in (401, 403):
+            reason = "账号认证失败或没有访问权限。"
+            solution = (
+                "请检查或重新导入有效的账号 Cookie，并确认账号可访问该模型。"
+            )
+        elif exc.status in (502, 503, 504):
+            reason = "上游服务繁忙或暂时不可用。"
+            solution = "请稍后重试、降低请求频率，或切换模型/账号。"
+        else:
+            reason = "上游拒绝了本次请求。"
+            solution = (
+                "请检查请求参数与模型名是否正确；若为账号或地区问题，请更换账号/代理节点。"
+            )
+    elif isinstance(exc, ValueError):
+        reason = "请求参数无效或不受支持。"
+        solution = (
+            "请检查模型名、messages 内容格式（图片需为 base64 data URL）、"
+            "工具与函数调用参数是否符合 OpenAI 兼容规范后重试。"
+        )
+    elif text and not _has_cjk(text):
+        reason = "上游请求失败。"
+        solution = (
+            "请稍后重试；若持续失败，请查看原始信息并检查请求参数、账号状态与网络/代理设置。"
+        )
+    else:
+        return text
+
+    return f"{reason}解决方案：{solution}（原始信息：{text}）"
+
+
+def _localize_request_value_error(message: str) -> str:
+    """openai_to_gemini_request 的 ValueError 若为纯英文，补充中文原因与解决方案。"""
+    text = (message or "").strip()
+    if not text:
+        return "请求参数无效。解决方案：请检查请求体是否为合法 OpenAI 格式后重试。"
+    if _has_cjk(text) or "解决方案：" in text:
+        return text
+    return (
+        f"请求参数无效：{text}。"
+        "解决方案：请检查 messages 是否为空、content 类型是否合法、图片是否为 base64 data URL，"
+        "以及 tools/工具调用参数是否符合 OpenAI 兼容格式后重试。"
+    )
+
+
 def _as_message(exc: Exception) -> tuple[int, str, str]:
     from aistudio_api.application.api_service_gemini import (
         classify_gemini_error_payload,
     )
 
     code, msg, status_str = classify_gemini_error_payload(exc)
+    msg = _localize_openai_error_message(exc, msg)
     err_type = {
         "UNAUTHENTICATED": "authentication_error",
         "PERMISSION_DENIED": "permission_error",
@@ -340,7 +461,7 @@ async def chat_completions(
     try:
         model, gemini_payload, _meta = openai_to_gemini_request(body, api_key=req_api_key)
     except ValueError as exc:
-        return _openai_error(400, str(exc))
+        return _openai_error(400, _localize_request_value_error(str(exc)))
 
     # 先剥别名：轮换与上游调用都用真实模型名
     real_model, mode = split_model_alias(model)
