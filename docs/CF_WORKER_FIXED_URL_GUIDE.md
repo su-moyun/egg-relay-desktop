@@ -1,6 +1,6 @@
 # Cloudflare Worker / 免费域名 + CF 0 元固定入口教程（解决重启换临时 URL）
 
-> 适用场景：把 Egg Relay 部署在 **InstaBox 免费版** 或 **动态临时隧道主机**，每次重启或触发 **InstaBox 自动重启保活** 都会重新生成 `https://xxx.trycloudflare.com`，导致旧链接作废。
+> 适用场景：把 Egg Relay 部署在 **InstaBox 免费版** 或 **动态临时隧道主机**，每次重启或触发 **InstaBox 保活/定时重启**（`keepalive` / `times` / `interval`）都会重新生成 `https://xxx.trycloudflare.com`，导致旧链接作废。
 > 本文提供两种 **0 元固定入口方案**：
 > - **方案 A（零域名）**：使用 Cloudflare 免费自带的 **`*.workers.dev` + Workers KV**，Egg Relay 重启/轮换时自动把新临时隧道写入 KV，朋友写死 Worker 地址即可。
 > - **方案 B（免费域名绑定 Cloudflare）**：申请一个支持自定义 NS 的**免费域名**接入 Cloudflare（Free 0 元套餐），可 **直接配置 Named Tunnel 固定隧道（重启永不变、无需 KV）** 或 **为上面的 Worker 绑定自定义子域名（避开 `workers.dev` 国内直连慢的问题）**。
@@ -201,4 +201,5 @@ CF_WORKER_PUBLIC_URL=https://egg-relay.你的子域.workers.dev
    - Cloudflare 默认赠送的 `*.workers.dev` 域名在部分国内宽带/手机网络下可能出现较慢或偶发阻断；如果用户大多需要国内直连，优先用 **方案 B（免费域名或 1 个几块钱的域名托管 Cloudflare）**，走 Worker Custom Domain 或 Named Tunnel，稳定性提升非常明显。
 3. **配合 InstaBox 免费版的预期管理**：
    - Worker / 固定域名解决的是「重启更换 `*.trycloudflare.com` 导致朋友要重新改地址」的问题；
-   - InstaBox 免费版依然存在 **30 分钟无活动自动休眠**（下次访问按需冷唤醒）和 **单次连续运行上限 8 小时（480 分钟）强制暂停 + 5~135 分钟冷却**，Worker 本身不能让免费容器在冷却期保持在线。
+   - `INSTABOX_SCHEDULER_ENABLED=0` 默认关闭；开启后可用 `INSTABOX_KEEPALIVE_MODE` 选择三种模式：**持续保活 `keepalive`**（`keeper/instabox_keepalive.py`，每 10 分钟 `KEEPALIVE_PING_INTERVAL=600` 探活 + 公网心跳，专门解决免费版 30 分钟无活动自动休眠，并在接近 480 分钟 / 8 小时运行上限前自动 `pause -> resume -> start.sh` 续期）、**每日固定时刻 `times`**（默认每 6 小时四次 `00:00,06:00,12:00,18:00`）、**固定间隔 `interval`**（如 `6h`）；
+   - InstaBox 免费版依然存在 **30 分钟无活动自动休眠** 和 **单次连续运行上限 8 小时（480 分钟）强制暂停 + 5~135 分钟渐进冷却**；`keepalive` 模式只能延缓 30 分钟空闲休眠并在 8h 上限前续期，若要 8h 冷却到期后自动拉起，需由 Windows（`start-relay.ps1`）或外部主机运行 `keeper/instabox_keepalive.py`（容器自身无法唤醒暂停中的自己），Worker 本身不能让免费容器在冷却期保持在线；同时请留意免费版服务条款第 `2(e)(ii)` 条注意事项，如需 7×24 稳定在线建议自有 VPS 或付费套餐。

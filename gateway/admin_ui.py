@@ -3476,47 +3476,63 @@ function renderInstaboxCard(ib) {
   const box = $('instabox-box');
   if (!box) return;
   if (!ib) {
-    box.innerHTML = '<div style="font-size:13px;color:var(--muted)">暂无法读取 InstaBox 自动重启保活状态</div>';
+    box.innerHTML = '<div style="font-size:13px;color:var(--muted)">暂无法读取 InstaBox 自动保活配置</div>';
     return;
   }
   const en = Boolean(ib.enabled);
   _instaboxEnabled = en;
-  const mode = ib.mode === 'interval' ? 'interval' : 'times';
+  const mode = (ib.mode === 'keepalive' || ib.mode === 'interval') ? ib.mode : 'times';
+  const pingInterval = Number(ib.ping_interval || 600);
   const badge = en
     ? (ib.running ? '<span class="tag ok" style="margin-left:8px">已开启 · 运行中</span>' : '<span class="tag warn" style="margin-left:8px">已开启 · 未激活守护</span>')
     : '<span class="tag badge-muted" style="margin-left:8px">默认关闭</span>';
   box.innerHTML = `
     <div class="row" style="justify-content:space-between;margin-bottom:8px">
-      <div><strong>InstaBox 自动重启保活（默认关闭）</strong>${badge}</div>
+      <div><strong>InstaBox 自动保活 / 定时重启（默认关闭）</strong>${badge}</div>
       <label style="display:flex;align-items:center;gap:6px;font-size:13px;font-weight:600;cursor:pointer">
         <input type="checkbox" id="ib-enabled" ${en ? 'checked' : ''} />
-        <span>启用自动重启保活</span>
+        <span>启用自动保活</span>
       </label>
     </div>
-    <div style="font-size:12px;color:var(--muted);margin-bottom:10px;line-height:1.55">
-      开启后默认 <b>每 6 小时</b>、每日固定时间重启四次（<span class="mono">00:00,06:00,12:00,18:00</span>）；非刚需建议保持默认关闭。<br>
-      <a href="/__gateway/guide/cf-worker" target="_blank" rel="noopener noreferrer" style="color:var(--brand);font-weight:600;text-decoration:none">📘 0 元固定入口教程（Cloudflare Worker + KV / 免费域名绑 CF，重启换临时隧道也不改客户端 URL）↗</a>
-      <span style="margin-left:6px">（文档：<span class="mono">docs/CF_WORKER_FIXED_URL_GUIDE.md</span>）</span>
+    <div style="font-size:12px;color:var(--muted);margin-bottom:8px;line-height:1.55">
+      开启后可选 <b>持续保活 (keepalive)</b> 防 30 分钟休眠，或按 <b>固定时刻 / 间隔</b> 自动拉起；非刚需建议保持默认关闭。
+      <a href="/__gateway/guide/cf-worker" target="_blank" rel="noopener noreferrer" style="margin-left:6px;color:var(--brand);font-weight:600;text-decoration:none">📘 0 元固定入口教程（Cloudflare Worker + KV / 免费域名绑 CF）↗</a>
+      <span style="margin-left:4px">（文档：<span class="mono">docs/CF_WORKER_FIXED_URL_GUIDE.md</span>）</span>
     </div>
-    <div class="row" style="margin-bottom:8px">
-      <select id="ib-mode" style="min-width:190px">
+    <details id="ib-keepalive-note" style="border:1px solid var(--border);border-radius:10px;padding:8px 12px;margin-bottom:10px;background:var(--surface-subtle)">
+      <summary style="cursor:pointer;font-size:12.5px;font-weight:600;color:var(--muted)">💡 免费版 30 分钟休眠、8 小时冷却与外部挂机提醒（点击展开/收起）</summary>
+      <div style="font-size:12px;color:var(--muted);margin-top:8px;line-height:1.6">
+        <ul style="margin:0 0 0 18px;padding:0">
+          <li><b>30 分钟休眠 vs 持续保活</b>：InstaBox 免费版默认 <b>30 分钟无活动自动休眠</b>（无冷却）；选择 <b>持续保活 (keepalive)</b> 可按设定间隔（默认 600s，须 &lt;1800s）执行探活与心跳，防止半小时无流量休眠，并在满运行时限前自动续期。</li>
+          <li><b>8 小时冷却与外部挂机说明</b>：免费版单次连续最多存活 <b>8 小时（480 分钟）</b>（到点会进入平台 5~135 分钟渐进冷却）；<b>如果只在沙盒自己里面跑保活，到 8 小时暂停时它自己也会停</b>。需要 8 小时冷却到期后也自动唤醒，建议在本地 Windows（<span class="mono">start-relay.ps1</span> 配 <span class="mono">INSTABOX_SCHEDULER_ENABLED=1</span> + <span class="mono">INSTABOX_KEEPALIVE_MODE=keepalive</span>）或另一台常驻机器上挂着 <span class="mono">keeper/instabox_keepalive.py</span>。</li>
+          <li><b>固定入口建议</b>：重开或重启可能更换 <span class="mono">*.trycloudflare.com</span> 临时地址，建议配置上方 <b>固定域名</b> 或 <b>CF Worker + KV 固定入口</b>，避免重启换临时地址导致客户端断连。</li>
+        </ul>
+      </div>
+    </details>
+    <div class="row" style="margin-bottom:8px;flex-wrap:wrap">
+      <select id="ib-mode" style="min-width:230px">
+        <option value="keepalive" ${mode === 'keepalive' ? 'selected' : ''}>持续保活（防 30 分钟休眠 + 满 8h 前自动续期）</option>
         <option value="times" ${mode === 'times' ? 'selected' : ''}>每日固定时刻四次 (00:00,06:00,12:00,18:00)</option>
         <option value="interval" ${mode === 'interval' ? 'selected' : ''}>固定间隔周期重启 (默认 6h)</option>
       </select>
+      <input id="ib-ping-interval" class="${mode === 'keepalive' ? '' : 'hidden'}" type="number" min="60" max="1500" step="30" value="${esc(pingInterval)}" placeholder="心跳间隔秒数 (600)" title="保活心跳间隔秒数（建议 300~900 秒，须 <1800 秒以防 30 分钟空闲休眠）" style="width:140px" />
+      <input id="ib-ping-url" class="${mode === 'keepalive' ? '' : 'hidden'}" value="${esc(ib.ping_url || '')}" placeholder="可选探活 URL（留空自动用当前入口 /__gateway/health）" style="min-width:240px;flex:1" />
       <input id="ib-times" class="${mode === 'times' ? '' : 'hidden'}" value="${esc(ib.restart_times || '00:00,06:00,12:00,18:00')}" placeholder="00:00,06:00,12:00,18:00" style="width:210px" />
       <input id="ib-interval" class="${mode === 'interval' ? '' : 'hidden'}" value="${esc(ib.restart_interval || '6h')}" placeholder="例如 6h" style="width:120px" />
-      <span style="font-size:11.5px;color:var(--muted)">注：免费版单次最多存活 8 小时（480 分钟），可按需自由修改时间</span>
+      <span style="font-size:11.5px;color:var(--muted)">注：心跳须小于 1800s 防 30 分休眠；免费版单次最多存活 8h</span>
     </div>
     <div class="row" style="margin-bottom:8px">
       <input id="ib-mid" value="${esc(ib.machine_id || '')}" placeholder="实例 ID (m_...)" style="width:190px" />
       <input id="ib-key" type="password" placeholder="${ib.has_api_key ? 'API Key (' + esc(ib.api_key_masked || '已配置') + '，留空保留)' : 'API Key (ibk_...，可选)'}" style="width:210px" />
       <button class="btn primary" id="btn-ib-save">保存保活设置</button>
-      <button class="btn" id="btn-ib-once" title="立即执行一次唤醒/重启探测">手动触发一次</button>
+      <button class="btn" id="btn-ib-once" title="持续保活模式立即执行一次心跳/唤醒探测，其它模式立即重启并拉起">手动触发一次</button>
     </div>
     <div id="ib-status-msg" style="font-size:12px;color:var(--muted)">${esc(ib.status_note || '')}</div>`;
 
   $('ib-mode')?.addEventListener('change', () => {
     const m = $('ib-mode').value;
+    $('ib-ping-interval')?.classList.toggle('hidden', m !== 'keepalive');
+    $('ib-ping-url')?.classList.toggle('hidden', m !== 'keepalive');
     $('ib-times')?.classList.toggle('hidden', m !== 'times');
     $('ib-interval')?.classList.toggle('hidden', m !== 'interval');
   });
@@ -3524,14 +3540,14 @@ function renderInstaboxCard(ib) {
     const nextEnabled = Boolean($('ib-enabled')?.checked);
     if (nextEnabled && !en) {
       const ok = await askTradeoffConfirm({
-        title: '⚠️ 开启 InstaBox 自动重启保活 — 利害提示',
+        title: '⚠️ 开启 InstaBox 自动保活 — 利害提示',
         bodyHtml:
-          `<p style="margin:0 0 8px">开启定时自动重启后，若仍未绑定固定域名 / Cloudflare Worker 固定入口，存在以下明确影响：</p>` +
+          `<p style="margin:0 0 8px">开启持续保活或定时重启后，若仍未绑定固定域名 / Cloudflare Worker 固定入口，请注意以下两点：</p>` +
           `<ul style="margin:0 0 8px 18px;padding:0">` +
-          `<li><b>临时隧道每次重启必换 URL</b>：每次定时重启后都会重开一个新的 <code>*.trycloudflare.com</code>，<b>旧地址和 <code>/portal-</code> 会立刻 404 作废</b>，所有朋友客户端都会掉线并需手动更换地址；</li>` +
-          `<li><b>8 小时上限与渐进冷却风险</b>：InstaBox 免费版单次连续运行上限 8 小时（480 分钟），触发 <code>max-run</code> 后将进入 <b>5~135 分钟冷却</b>（<code>409</code> 不可唤醒）；而保持默认关闭时仅在无流量 30 分钟自然休眠，<b>没有任何冷却惩罚</b>。</li>` +
+          `<li><b>临时隧道重启会更换 URL</b>：每当触发续期或到达定时重启时刻，都会重新生成一个 <code>*.trycloudflare.com</code>，<b>旧地址和 <code>/portal-</code> 会失效 404</b>，客户端会断连；</li>` +
+          `<li><b>8 小时上限、渐进冷却与条款风险</b>：InstaBox 免费版单次连续运行上限 8 小时（480 分钟），触发 <code>max-run</code> 后将进入 <b>5~135 分钟冷却</b>（<code>409</code>）；且持续心跳属于主动保活行为，仅在沙盒内跑网关时冷却期间内部进程也会暂停，需外部 <span class="mono">keeper/instabox_keepalive.py</span> 才能冷却后自动唤醒。</li>` +
           `</ul>` +
-          `<p style="margin:0">建议先按下方教程配置 <b>0 元 Worker + KV</b> 或 <b>免费域名绑 Cloudflare</b>，如确需开启也可执意继续。</p>`,
+          `<p style="margin:0">建议先按上方教程配置 <b>0 元 Worker + KV</b> 或 <b>免费域名绑 Cloudflare</b>，如确需开启也可执意继续。</p>`,
         confirmText: '我已知晓利害，执意开启自动重启保活',
         cancelText: '取消（保持默认关闭）',
       });
@@ -3540,9 +3556,13 @@ function renderInstaboxCard(ib) {
         return;
       }
     }
+    const selMode = $('ib-mode')?.value || 'times';
+    const rawPi = Number($('ib-ping-interval')?.value || 600);
     const payload = {
       enabled: nextEnabled,
-      mode: $('ib-mode')?.value || 'times',
+      mode: selMode,
+      ping_interval: Number.isFinite(rawPi) ? rawPi : 600,
+      ping_url: $('ib-ping-url')?.value?.trim() || '',
       restart_times: $('ib-times')?.value?.trim() || '00:00,06:00,12:00,18:00',
       restart_interval: $('ib-interval')?.value?.trim() || '6h',
       machine_id: $('ib-mid')?.value?.trim() || '',
@@ -3555,13 +3575,16 @@ function renderInstaboxCard(ib) {
       body: JSON.stringify(payload),
     });
     renderInstaboxCard(saved);
-    toast(saved.enabled ? '已开启并保存 InstaBox 自动重启保活（每 6 小时四次默认）' : '已关闭并保存 InstaBox 自动重启保活', 'ok');
+    const modeLabel = saved.mode === 'keepalive'
+      ? `持续保活（每 ${saved.ping_interval || 600}s 心跳防休眠）`
+      : (saved.mode === 'interval' ? `固定间隔 (${saved.restart_interval || '6h'})` : '每日固定四次');
+    toast(saved.enabled ? `已开启并保存 InstaBox ${modeLabel}` : '已关闭并保存 InstaBox 自动保活', 'ok');
   };
   $('btn-ib-save')?.addEventListener('click', run(saveHandler, 'gateway'));
   $('ib-enabled')?.addEventListener('change', run(saveHandler, 'gateway'));
   $('btn-ib-once')?.addEventListener('click', run(async () => {
     const r = await api('/__gateway/instabox-scheduler/run-once', {method: 'POST'});
-    toast('已触发 InstaBox 唤醒/重启，当前状态: ' + (r.state || 'ok'), 'ok');
+    toast('已触发 InstaBox 保活探测' + (r.action ? ` (${r.action})` : '') + '，当前状态: ' + (r.state || 'ok'), 'ok');
   }, 'gateway'));
 }
 

@@ -137,14 +137,28 @@ def _default_instabox_scheduler() -> dict[str, Any]:
     }
     env_times = (os.getenv("INSTABOX_RESTART_TIMES") or "").strip() or "00:00,06:00,12:00,18:00"
     env_interval = (os.getenv("INSTABOX_RESTART_INTERVAL") or "").strip()
+    env_keepalive_mode = (os.getenv("INSTABOX_KEEPALIVE_MODE") or "").strip().lower()
+    if env_keepalive_mode == "keepalive":
+        default_mode = "keepalive"
+    elif env_interval:
+        default_mode = "interval"
+    else:
+        default_mode = "times"
+    try:
+        raw_ping = int((os.getenv("KEEPALIVE_PING_INTERVAL") or "600").strip() or "600")
+    except (ValueError, TypeError):
+        raw_ping = 600
+    ping_interval = max(60, min(1500, raw_ping))
     return {
         "enabled": env_enabled,
-        "mode": "interval" if env_interval else "times",
+        "mode": default_mode,
         "restart_times": env_times,
         "restart_interval": env_interval or "6h",
         "schedule_tz": (os.getenv("INSTABOX_SCHEDULE_TZ") or "").strip(),
         "machine_id": (os.getenv("INSTABOX_MACHINE_ID") or "").strip(),
         "api_key": "",
+        "ping_interval": ping_interval,
+        "ping_url": (os.getenv("RELAY_PING_URL") or "").strip(),
     }
 
 
@@ -155,7 +169,7 @@ def _normalize_instabox_scheduler(raw: object) -> dict[str, Any]:
     if "enabled" in raw and isinstance(raw.get("enabled"), bool):
         base["enabled"] = bool(raw["enabled"])
     mode = str(raw.get("mode") or "").strip().lower()
-    if mode in ("times", "interval"):
+    if mode in ("keepalive", "times", "interval"):
         base["mode"] = mode
     for key in ("restart_times", "restart_interval", "schedule_tz", "machine_id"):
         if key in raw and raw.get(key) is not None:
@@ -164,6 +178,17 @@ def _normalize_instabox_scheduler(raw: object) -> dict[str, Any]:
                 base[key] = val
     if isinstance(raw.get("api_key"), str):
         base["api_key"] = raw["api_key"].strip()
+    if (
+        "ping_interval" in raw
+        and raw.get("ping_interval") is not None
+        and not isinstance(raw.get("ping_interval"), bool)
+    ):
+        try:
+            base["ping_interval"] = max(60, min(1500, int(raw["ping_interval"])))
+        except (ValueError, TypeError):
+            pass
+    if "ping_url" in raw and raw.get("ping_url") is not None:
+        base["ping_url"] = str(raw.get("ping_url")).strip()
     return base
 
 
@@ -552,11 +577,22 @@ def set_instabox_scheduler(patch: dict[str, Any]) -> dict[str, Any]:
         cur = dict(cfg["instabox_scheduler"])
         if "enabled" in patch and patch["enabled"] is not None:
             cur["enabled"] = bool(patch["enabled"])
-        if "mode" in patch and patch["mode"] in ("times", "interval"):
-            cur["mode"] = str(patch["mode"])
-        for k in ("restart_times", "restart_interval", "schedule_tz", "machine_id"):
+        if "mode" in patch and patch["mode"] is not None:
+            m = str(patch["mode"]).strip().lower()
+            if m in ("keepalive", "times", "interval"):
+                cur["mode"] = m
+        for k in ("restart_times", "restart_interval", "schedule_tz", "machine_id", "ping_url"):
             if k in patch and patch[k] is not None:
                 cur[k] = str(patch[k]).strip()
+        if (
+            "ping_interval" in patch
+            and patch["ping_interval"] is not None
+            and not isinstance(patch["ping_interval"], bool)
+        ):
+            try:
+                cur["ping_interval"] = max(60, min(1500, int(patch["ping_interval"])))
+            except (ValueError, TypeError):
+                pass
         if "api_key" in patch and patch["api_key"] is not None:
             raw_k = str(patch["api_key"]).strip()
             if "*" not in raw_k:

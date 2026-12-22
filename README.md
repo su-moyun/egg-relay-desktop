@@ -119,9 +119,9 @@ git pull && docker compose up -d --build
 3. **Edge Cookie 全自动同步扩展 (`extension/edge-cookie-sync/`)**：
    - 读取 `HttpOnly` 关键 Cookie，支持多账号探测导入、静默刷新与 90 分钟无冷却预保活。
    - 手动导入同样强制校验核心 `HttpOnly` 凭据（会话 + 签名 Cookie），缺凭据直接拒绝并给出中文原因；点击账号等级胶囊重探失败会返回明确中文错误提示（如 Cookie 失效/缺少 `HttpOnly` 核心凭据/代理不可达），不再误报为 `Free`。
-4. **混合组网与 InstaBox 定时重启 (`keeper/` & `scripts/`)**：
+4. **混合组网与 InstaBox 持续保活 / 定时重启 (`keeper/` & `scripts/`)**：
    - `keeper/ts_forward.py`：用户态异步端口转发（默认 `TS_FORWARD_HOST=auto` 自动识别 Tailscale IPv4，无需管理员权限）；
-   - `keeper/instabox_scheduler.py`：**InstaBox 自动重启保活（默认关闭：`INSTABOX_SCHEDULER_ENABLED=0`）**：可在 `.env` 或 `/admin → 入口与朋友地址` 按需开启，开启后默认 **每 6 小时、每日固定时间重启四次（`00:00,06:00,12:00,18:00`）**（也可自定义时刻表或间隔；免费版单次连续最多存活 8 小时/480 分钟），其余时段零轮询、零 Ping，允许免费沙盒自然空闲休眠以符合 InstaBox 服务条款。
+   - `keeper/instabox_scheduler.py` / `keeper/instabox_keepalive.py`：**InstaBox 自动保活（默认关闭：`INSTABOX_SCHEDULER_ENABLED=0`）**：可在 `.env` 或 `/admin → 入口与朋友地址` 按需开启，开启后通过 `INSTABOX_KEEPALIVE_MODE` 选择三种模式：1) **持续保活 `keepalive`**（`keeper/instabox_keepalive.py`）：每 10 分钟（`KEEPALIVE_PING_INTERVAL=600`）探活 + 公网心跳，专门解决 InstaBox 免费版 **30 分钟无活动自动休眠**，并在接近 480 分钟（8 小时）运行上限前自动 `pause -> resume -> start.sh` 续期；2) **每日固定时刻重启 `times`**（默认）：每 6 小时四次（`00:00,06:00,12:00,18:00`）；3) **固定间隔重启 `interval`**：如 `6h`。**注意**：容器自身无法唤醒暂停中的自己，若要在 8h 运行上限/冷却到期后自动拉起，需由 Windows（`scripts/windows/start-relay.ps1`）或外部主机运行 `keeper/instabox_keepalive.py`；同时请留意免费套餐 8 小时运行上限、5~135 分钟渐进冷却及官方服务条款第 `2(e)(ii)` 条注意事项，如需 7×24 稳定在线建议使用自有 VPS 或付费套餐。
 
 ---
 

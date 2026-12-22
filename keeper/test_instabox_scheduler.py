@@ -257,5 +257,335 @@ class TestRestartLifecycle(unittest.TestCase):
             instabox_scheduler.time.sleep = orig_sleep
 
 
+class TestContinuousKeepalive(unittest.TestCase):
+    def test_keepalive_reexports_scheduler_helpers(self):
+        self.assertIs(instabox_keepalive.restart_and_boot_relay, instabox_scheduler.restart_and_boot_relay)
+        self.assertIs(instabox_keepalive.get_machine, instabox_scheduler.get_machine)
+        self.assertIs(instabox_keepalive.exec_cmd, instabox_scheduler.exec_cmd)
+        self.assertIs(instabox_keepalive.post_lifecycle, instabox_scheduler.post_lifecycle)
+        self.assertIs(instabox_keepalive.wait_for_state, instabox_scheduler.wait_for_state)
+        self.assertIs(instabox_keepalive.build_remote_start_command, instabox_scheduler.build_remote_start_command)
+        self.assertIs(instabox_keepalive._parse_iso, instabox_scheduler._parse_iso)
+        self.assertEqual(instabox_keepalive.API_BASE, instabox_scheduler.API_BASE)
+        self.assertEqual(
+            instabox_keepalive.DEFAULT_MAX_COOLDOWN_WAIT,
+            instabox_scheduler.DEFAULT_MAX_COOLDOWN_WAIT,
+        )
+
+    def test_run_keepalive_step_pings_on_interval_and_idles_between(self):
+        import os
+        from datetime import timedelta
+        from unittest import mock
+
+        now_utc = datetime(2026, 12, 22, 10, 0, tzinfo=timezone.utc)
+        machine = {
+            "id": "m_test",
+            "state": "running",
+            "runtime": {"ready": True},
+            "runStartedAt": (now_utc - timedelta(minutes=10)).isoformat(),
+            "maxRunMinutes": 480,
+        }
+        tracker: dict = {}
+
+        with (
+            mock.patch.dict(
+                os.environ,
+                {"RELAY_PROXY_URL": "", "INSTABOX_REMOTE_START_CMD": "", "KEEPALIVE_REMOTE_START_CMD": ""},
+                clear=False,
+            ),
+            mock.patch.object(instabox_keepalive, "PROXY_URL", None),
+            mock.patch.object(
+                instabox_keepalive,
+                "exec_cmd",
+                return_value={"exitCode": 0, "stdout": "ALIVE\n"},
+            ) as mock_exec,
+            mock.patch.object(
+                instabox_keepalive, "ping_public", return_value=True
+            ) as mock_ping,
+            httpx.Client(transport=httpx.MockTransport(lambda _r: httpx.Response(200, json={}))) as client,
+        ):
+            r1 = instabox_keepalive.run_keepalive_step(
+                client,
+                machine,
+                tracker,
+                api_base="https://api.instabox.sh",
+                api_key="ibk_real_key",
+                machine_id="m_test",
+                ping_url="https://relay.example.com/health",
+                ping_interval=600,
+                renew_before=360,
+                now_mono=1000.0,
+                now_utc=now_utc,
+            )
+            self.assertEqual(r1["action"], "pinged")
+            self.assertEqual(r1["state"], "running")
+            self.assertEqual(mock_exec.call_count, 1)
+            self.assertIn("start.sh", mock_exec.call_args.args[4])
+            mock_ping.assert_called_once_with(
+                "https://relay.example.com/health", proxy_url=None
+            )
+
+            # Within ping_interval -> idle, no exec/ping
+            r2 = instabox_keepalive.run_keepalive_step(
+                client,
+                machine,
+                tracker,
+                api_base="https://api.instabox.sh",
+                api_key="ibk_real_key",
+                machine_id="m_test",
+                ping_url="https://relay.example.com/health",
+                ping_interval=600,
+                renew_before=360,
+                now_mono=1300.0,
+                now_utc=now_utc + timedelta(seconds=300),
+            )
+            self.assertEqual(r2["action"], "idle")
+            self.assertEqual(mock_exec.call_count, 1)
+            self.assertEqual(mock_ping.call_count, 1)
+
+            # Reaching ping_interval -> ping again
+            r3 = instabox_keepalive.run_keepalive_step(
+                client,
+                machine,
+                tracker,
+                api_base="https://api.instabox.sh",
+                api_key="ibk_real_key",
+                machine_id="m_test",
+                ping_url="https://relay.example.com/health",
+                ping_interval=600,
+                renew_before=360,
+                now_mono=1600.0,
+                now_utc=now_utc + timedelta(seconds=600),
+            )
+            self.assertEqual(r3["action"], "pinged")
+            self.assertEqual(mock_exec.call_count, 2)
+            self.assertEqual(mock_ping.call_count, 2)
+
+    def test_run_keepalive_step_renews_when_remaining_within_renew_before(self):
+        import json
+        from datetime import timedelta
+        from unittest import mock
+
+        now_utc = datetime(2026, 12, 22, 10, 0, tzinfo=timezone.utc)
+        machine = {
+            "id": "m_test",
+            "state": "running",
+            "runtime": {"ready": True},
+            "runStartedAt": (now_utc - timedelta(minutes=475)).isoformat(),
+            "maxRunMinutes": 480,
+        }
+        calls: list[tuple[str, str]] = []
+        exec_cmds: list[str] = []
+        states = [("paused", False), ("running", True)]
+        idx = {"i": 0}
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            calls.append((request.method, request.url.path))
+            if request.method == "GET":
+                pos = min(idx["i"], len(states) - 1)
+                idx["i"] += 1
+                st, rdy = states[pos]
+                return httpx.Response(
+                    200,
+                    json={
+                        "machine": {
+                            "id": "m_test",
+                            "state": st,
+                            "runtime": {"ready": rdy},
+                            "runStartedAt": now_utc.isoformat(),
+                            "maxRunMinutes": 480,
+                        }
+                    },
+                )
+            if request.url.path.endswith("/exec"):
+                payload = json.loads(request.content.decode("utf-8"))
+                exec_cmds.append(payload.get("cmd", ""))
+                return httpx.Response(200, json={"exitCode": 0, "stdout": "STARTED\n"})
+            return httpx.Response(200, json={"ok": True})
+
+        with (
+            mock.patch("time.sleep", return_value=None),
+            httpx.Client(transport=httpx.MockTransport(handler)) as client,
+        ):
+            res = instabox_keepalive.run_keepalive_step(
+                client,
+                machine,
+                {},
+                api_base="https://api.instabox.sh",
+                api_key="ibk_real_key",
+                machine_id="m_test",
+                renew_before=360,
+                remote_dir="/data/relay",
+                now_mono=2000.0,
+                now_utc=now_utc,
+            )
+
+        self.assertEqual(res["action"], "renewed")
+        self.assertEqual(res["state"], "running")
+        self.assertEqual(
+            calls,
+            [
+                ("POST", "/v1/machines/m_test/pause"),
+                ("GET", "/v1/machines/m_test"),
+                ("POST", "/v1/machines/m_test/resume"),
+                ("GET", "/v1/machines/m_test"),
+                ("POST", "/v1/machines/m_test/exec"),
+            ],
+        )
+        self.assertEqual(len(exec_cmds), 1)
+        self.assertIn("start.sh", exec_cmds[0])
+
+    def test_run_keepalive_step_resumes_when_suspended_or_not_ready(self):
+        import json
+        from unittest import mock
+
+        # 1) suspended -> resume -> exec start.sh
+        calls_susp: list[tuple[str, str]] = []
+        exec_cmds_susp: list[str] = []
+
+        def handler_susp(request: httpx.Request) -> httpx.Response:
+            calls_susp.append((request.method, request.url.path))
+            if request.method == "GET":
+                return httpx.Response(
+                    200,
+                    json={"machine": {"id": "m_test", "state": "running", "runtime": {"ready": True}}},
+                )
+            if request.url.path.endswith("/exec"):
+                payload = json.loads(request.content.decode("utf-8"))
+                exec_cmds_susp.append(payload.get("cmd", ""))
+                return httpx.Response(200, json={"exitCode": 0, "stdout": "STARTED\n"})
+            return httpx.Response(200, json={"ok": True})
+
+        with (
+            mock.patch("time.sleep", return_value=None),
+            httpx.Client(transport=httpx.MockTransport(handler_susp)) as client,
+        ):
+            res_susp = instabox_keepalive.run_keepalive_step(
+                client,
+                {"id": "m_test", "state": "suspended", "runtime": {"ready": False}},
+                {},
+                api_base="https://api.instabox.sh",
+                api_key="ibk_real_key",
+                machine_id="m_test",
+                remote_dir="/data/relay",
+                now_mono=3000.0,
+            )
+
+        self.assertEqual(res_susp["action"], "renewed")
+        self.assertEqual(
+            calls_susp,
+            [
+                ("POST", "/v1/machines/m_test/resume"),
+                ("GET", "/v1/machines/m_test"),
+                ("POST", "/v1/machines/m_test/exec"),
+            ],
+        )
+        self.assertTrue(exec_cmds_susp and "start.sh" in exec_cmds_susp[0])
+
+        # 2) running but not ready -> pause -> resume -> exec start.sh
+        calls_nr: list[tuple[str, str]] = []
+        exec_cmds_nr: list[str] = []
+        nr_states = [("paused", False), ("running", True)]
+        nr_idx = {"i": 0}
+
+        def handler_nr(request: httpx.Request) -> httpx.Response:
+            calls_nr.append((request.method, request.url.path))
+            if request.method == "GET":
+                pos = min(nr_idx["i"], len(nr_states) - 1)
+                nr_idx["i"] += 1
+                st, rdy = nr_states[pos]
+                return httpx.Response(
+                    200,
+                    json={"machine": {"id": "m_test", "state": st, "runtime": {"ready": rdy}}},
+                )
+            if request.url.path.endswith("/exec"):
+                payload = json.loads(request.content.decode("utf-8"))
+                exec_cmds_nr.append(payload.get("cmd", ""))
+                return httpx.Response(200, json={"exitCode": 0, "stdout": "STARTED\n"})
+            return httpx.Response(200, json={"ok": True})
+
+        with (
+            mock.patch("time.sleep", return_value=None),
+            httpx.Client(transport=httpx.MockTransport(handler_nr)) as client,
+        ):
+            res_nr = instabox_keepalive.run_keepalive_step(
+                client,
+                {"id": "m_test", "state": "running", "runtime": {"ready": False}},
+                {},
+                api_base="https://api.instabox.sh",
+                api_key="ibk_real_key",
+                machine_id="m_test",
+                remote_dir="/data/relay",
+                now_mono=3100.0,
+            )
+
+        self.assertEqual(res_nr["action"], "renewed")
+        self.assertIn(("POST", "/v1/machines/m_test/resume"), calls_nr)
+        self.assertIn(("POST", "/v1/machines/m_test/exec"), calls_nr)
+        self.assertTrue(exec_cmds_nr and "start.sh" in exec_cmds_nr[0])
+
+    def test_keepalive_main_disabled_exits_without_requests(self):
+        import os
+        from unittest import mock
+
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("INSTABOX_SCHEDULER_ENABLED", None)
+            with mock.patch.object(instabox_keepalive.httpx, "Client") as mock_cli:
+                instabox_keepalive.main([])
+                mock_cli.assert_not_called()
+
+    def test_keepalive_main_once_calls_run_keepalive_once(self):
+        import os
+        import tempfile
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            env = {
+                "INSTABOX_API_KEY": "ibk_real_key",
+                "INSTABOX_MACHINE_ID": "m_test",
+                "INSTABOX_SCHEDULER_ENABLED": "0",
+                "RELAY_PROXY_URL": "",
+                "KEEPALIVE_LOG_PATH": str(Path(tmpdir) / "keepalive.log"),
+            }
+            with (
+                mock.patch.dict(os.environ, env, clear=False),
+                mock.patch.object(instabox_keepalive, "PROXY_URL", None),
+                mock.patch.object(
+                    instabox_keepalive,
+                    "run_keepalive_once",
+                    return_value={"action": "pinged", "state": "running"},
+                ) as mock_once,
+            ):
+                instabox_keepalive.main(
+                    ["--once", "--ping-url", "https://relay.example.com/health", "--renew-before", "420"]
+                )
+            for h in list(instabox_keepalive.log.handlers):
+                if hasattr(h, "baseFilename"):
+                    instabox_keepalive.log.removeHandler(h)
+                    h.close()
+
+        mock_once.assert_called_once()
+        _, kwargs = mock_once.call_args
+        self.assertEqual(kwargs["api_key"], "ibk_real_key")
+        self.assertEqual(kwargs["machine_id"], "m_test")
+        self.assertEqual(kwargs["ping_url"], "https://relay.example.com/health")
+        self.assertEqual(kwargs["renew_before"], 420)
+
+    def test_scheduler_mode_keepalive_delegates_to_keepalive_main(self):
+        import os
+        from unittest import mock
+
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("INSTABOX_SCHEDULER_ENABLED", None)
+            with mock.patch.object(instabox_keepalive, "main") as mock_ka_main:
+                # Disabled without --once/--force -> exits without delegating
+                instabox_scheduler.main(["--mode", "keepalive"])
+                mock_ka_main.assert_not_called()
+
+                # With --once -> delegates to instabox_keepalive.main(["--once"])
+                instabox_scheduler.main(["--mode", "keepalive", "--once"])
+                mock_ka_main.assert_called_once_with(["--once"])
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

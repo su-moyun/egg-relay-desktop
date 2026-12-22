@@ -170,7 +170,7 @@ docker compose up -d --build gateway
 | `GATEWAY_MODEL_ERR_WINDOW` | 连续报错统计窗口（秒） | `120` |
 | `GATEWAY_MODEL_COOLDOWN_SEC` | 触发熔断后的冷却禁用时长（秒） | `300` |
 
-### 5. InstaBox 云端部署与固定时间重启（免买 VPS 方案）
+### 5. InstaBox 云端部署与持续保活 / 定时重启（免买 VPS 方案）
 
 InstaBox 支持两种部署方式：
 - **方式 A（混合模式，推荐抗风控）**：`aistudio-api` 跑在本地电脑（住宅 IP），InstaBox 只跑 `gateway` + `cloudflared`，通过 Tailscale 互通。
@@ -178,35 +178,50 @@ InstaBox 支持两种部署方式：
 
 > **关于 InstaBox 免费套餐规则与默认开关说明（重要）**：
 > InstaBox 免费沙盒实测机制为：`30 分钟无活动休眠`（无冷却），`单次起步 120 分钟、在用可自动续期至最高 480 分钟（8 小时）` 强制暂停；若连续跑满 `max-run`，平台会触发渐进冷却（第 1 次 5~20 分钟、第 2 次 60~75 分钟、第 3 次起 120~135 分钟，`409 machine_cooldown`），且服务条款第 `2(e)(ii)` 条**禁止运行持续保活脚本/定时 Ping 人为阻止沙盒进入空闲**。
-> 因此本仓库已全面移除定时 Ping 探活与连续轮询续命，改提供**默认关闭**的 **`keeper/instabox_scheduler.py` 自动重启保活项目**（可在 `.env` 或 `/admin → 入口与朋友地址` 开启，开启后默认**每 6 小时、每日固定时间重启四次** `00:00,06:00,12:00,18:00`，可按需自行修改时刻或间隔）。如需 7×24 小时不间断在线，建议使用自有 VPS 或 InstaBox 付费套餐。
+> 本仓库提供**默认关闭**的 InstaBox 守护（`INSTABOX_SCHEDULER_ENABLED=0`），可在 `.env` 或 `/admin → 入口与朋友地址` 开启；开启后通过 `INSTABOX_KEEPALIVE_MODE` 选择三种模式：
+> - **持续保活 `keepalive`（`keeper/instabox_keepalive.py`）**：每 10 分钟（`KEEPALIVE_PING_INTERVAL=600`）探活 + 公网心跳，专门解决免费版 **30 分钟无活动自动休眠**，并在接近 480 分钟（8 小时）运行上限前自动 `pause -> resume -> start.sh` 续期；若要 8h 冷却到期后自动拉起，需由 Windows（`start-relay.ps1`）或外部主机运行 `keeper/instabox_keepalive.py`（容器自身无法唤醒暂停中的自己）；
+> - **每日固定时刻重启 `times`（默认）**：每 6 小时四次（`00:00,06:00,12:00,18:00`）；
+> - **固定间隔重启 `interval`**：如 `6h`。
+> 同时请留意免费套餐 8 小时运行上限、5~135 分钟渐进冷却及官方服务条款第 `2(e)(ii)` 条注意事项（`keepalive` 模式可能不符合免费版条款，请自行评估风险）；如需 7×24 小时不间断在线，建议使用自有 VPS 或 InstaBox 付费套餐。
 
 按下面配置即可在需要时启用：
 
 1. **InstaBox 持久化目录（`/data/relay/`）**：
    - 将仓库中的 `gateway/`（`gateway.py`、`admin_ui.py`、`token_store.py`、`cache_store.py`、`quota_store.py`、`log_store.py`）、`requirements.txt` 与 `scripts/linux/start.sh`（放置为 `/data/relay/start.sh`），连同 `cloudflared/` 与 `tailscale-state/` 放在 `/data/relay/` 下（InstaBox 重启/休眠恢复后 `/data` 数据不丢失）。
-   - 确保沙盒内**未运行**任何定时 `keep-alive` / `curl` 循环保活脚本；执行 `bash /data/relay/start.sh` 只会按顺序幂等拉起业务进程：`tailscaled` → `aistudio-api`（如存在）→ `gateway/gateway.py`（无 `config.yml` 时自动监听 `0.0.0.0:3001`）→ 有 `config.yml` 则启动命名隧道，无 `config.yml` 则自动拉起 Cloudflare Quick Tunnel，并在终端末尾直接打印 **Tailscale 管理入口**、**私密 `/portal-<令牌>` 公网入口**、**朋友 `/v1` 地址** 以及 **`.admin_password` 文件路径**。
-2. **本地定时重启配置（`.env`，默认关闭）**：
-   如确需开启定时拉起，在仓库根目录 `.env` 中填入：
+   - 沙盒内无需也不应再手工放置定时 `keep-alive` / `curl` 循环保活脚本（持续保活统一由外部 Windows `start-relay.ps1` 或外部主机运行的 `keeper/instabox_keepalive.py` 驱动）；执行 `bash /data/relay/start.sh` 只会按顺序幂等拉起业务进程：`tailscaled` → `aistudio-api`（如存在）→ `gateway/gateway.py`（无 `config.yml` 时自动监听 `0.0.0.0:3001`）→ 有 `config.yml` 则启动命名隧道，无 `config.yml` 则自动拉起 Cloudflare Quick Tunnel，并在终端末尾直接打印 **Tailscale 管理入口**、**私密 `/portal-<令牌>` 公网入口**、**朋友 `/v1` 地址** 以及 **`.admin_password` 文件路径**。
+2. **本地保活/定时重启配置（`.env`，默认关闭）**：
+   如确需开启，在仓库根目录 `.env` 中填入：
    ```env
-   # 默认 0 关闭；设为 1 开启自动重启保活
+   # 默认 0 关闭；设为 1 开启 InstaBox 自动保活/定时重启
    INSTABOX_SCHEDULER_ENABLED=0
    INSTABOX_API_KEY=<你的 InstaBox API Key (ibk_...)>
    INSTABOX_MACHINE_ID=<你的实例 ID (m_...)>
-   # 模式 1（开启后默认推荐）：每 6 小时、每日固定重启四次（注：免费版单次最多存活 8 小时，可自由改时间）
+   # 模式选择：keepalive（持续保活，防 30 分钟无活动休眠） / times（默认，每日固定时刻） / interval（固定间隔）
+   INSTABOX_KEEPALIVE_MODE=times
+   # 模式 times（默认）：每 6 小时、每日固定重启四次（注：免费版单次最多存活 8 小时，可自由改时间）
    INSTABOX_RESTART_TIMES=00:00,06:00,12:00,18:00
-   # 模式 2（可选）：按固定间隔重启（例如 6h、4h、120m、7200s；填写后覆盖上面的时刻表）
+   # 模式 interval / 覆盖 times：按固定间隔重启（例如 6h、4h、120m、7200s）
    INSTABOX_RESTART_INTERVAL=
+   # keepalive 模式参数：10 分钟心跳防 30 分钟休眠；满 8h 前 6 分钟自动续期；每 60 秒检查状态
+   KEEPALIVE_PING_INTERVAL=600
+   KEEPALIVE_RENEW_BEFORE=360
+   KEEPALIVE_CHECK_INTERVAL=60
+   # 可选：公网心跳探活地址、沙盒持久目录与自定义远端启动命令
+   RELAY_PING_URL=
+   KEEPALIVE_REMOTE_DIR=/data/relay
+   INSTABOX_REMOTE_START_CMD=
    RELAY_PROXY_URL=http://127.0.0.1:7897   # 可选，访问 InstaBox API 用本地代理
    ```
    > 提示：如果不希望常驻后台守护进程，也可以用系统的 `cron` / Windows 任务计划程序在固定时间执行单次命令：
    > `python keeper/instabox_scheduler.py --once`
 3. **Windows 一键后台启动**（[scripts/windows/start-relay.ps1](../scripts/windows/start-relay.ps1)）：
-   - 运行后会无窗口后台拉起（并自动清理可能残留的旧版 `instabox_keepalive.py` 进程）：
+   - 运行后会无窗口后台拉起：
      1. **Tailscale**；
      2. **`keeper/ts_forward.py`**：把 Tailscale IP 的 `8080` 端口转发到本机 `127.0.0.1:8080`（让云端能连上本机 `aistudio-api`）；
-     3. **`keeper/instabox_scheduler.py`**（仅当 `INSTABOX_SCHEDULER_ENABLED=1` 时启动，默认关闭）：
-        - 仅在到达 `INSTABOX_RESTART_TIMES`（或每隔 `INSTABOX_RESTART_INTERVAL`）时调用一次 InstaBox API：`running` 执行重启（`pause -> resume` 或 `restart`），`paused`/`stopped` 执行恢复启动（遇到 `cooldownUntil` 自动完整等待至多 `INSTABOX_MAX_COOLDOWN_WAIT=8400` 秒覆盖 135m 冷却），就绪后执行一次 `/data/relay/start.sh`；
-        - 两次固定时间之间完全休眠等待，**不发任何公网 Ping、不轮询机器状态、不在沙盒内执行周期性探测命令**。
+     3. **InstaBox 守护**（仅当 `INSTABOX_SCHEDULER_ENABLED=1` 且凭据有效时启动，默认关闭），按 `INSTABOX_KEEPALIVE_MODE` 分支：
+        - `INSTABOX_KEEPALIVE_MODE=keepalive`：停止残留的 `instabox_scheduler.py`，后台无窗口启动 **`keeper/instabox_keepalive.py`**（每 10 分钟探活 + 公网心跳防 30 分钟休眠，接近 480 分钟 / 8 小时上限前自动 `pause -> resume -> start.sh` 续期，并负责 8h 冷却到期后的外部拉起）；
+        - 其他（默认 `times` / `interval`）：停止残留的 `instabox_keepalive.py`，启动 **`keeper/instabox_scheduler.py`**：仅在到达 `INSTABOX_RESTART_TIMES`（或每隔 `INSTABOX_RESTART_INTERVAL`）时调用一次 InstaBox API（`running` 执行重启 `pause -> resume` 或 `restart`，`paused`/`stopped` 执行恢复启动，遇到 `cooldownUntil` 自动完整等待至多 `INSTABOX_MAX_COOLDOWN_WAIT=8400` 秒覆盖 135m 冷却），就绪后执行一次 `/data/relay/start.sh`；两次触发之间不轮询、不发 Ping；
+   - 当 `INSTABOX_SCHEDULER_ENABLED=0` 时，脚本会同时清理仍在运行的 `instabox_keepalive.py` 与 `instabox_scheduler.py`。
 
 ### 6. 管理面板访问方式与 Cloudflare Tunnel（可选公网入口）
 
@@ -252,7 +267,7 @@ InstaBox 支持两种部署方式：
    - **单密钥模型白名单开关（「全放开 / 仅限勾选模型」）**：创建密钥、密钥表格行「模型开关」及「设置」弹窗均支持单独配置该密钥允许的模型（新建密钥默认**全放开**；手动切到**「仅限以下勾选模型」**后，未勾选的基础模型会连带它的 `-缓存` / `抗截断-` / `流式扛截断-` 变体一并从 `/v1/models`、`查询额度` 与 `/my` 列表中隐藏，并在对话/原生请求时直接返回 `403` 拦截，始终保留虚拟模型 `查询额度`，且与配额是否为 `0` 无关；弹窗顶部带白名单来源说明与直达上游白名单按钮）。
    - **配额悬浮窗与每日刷新设置**：点击任意密钥行的「配额」按钮或「全局默认配额与刷新」会打开悬浮窗（周期自动重置配置置顶，**默认每天 16:00 重置配额**，也可按间隔或关闭），支持单独设置该密钥「默认每模型上限」（`-1` 表示「不限」）及每个模型的调用次数上限、清零已用次数。
 3. **调用日志**：按密钥、模型、周期（北京时间 16:00 分界，保留最近 7 天）和失败状态筛选查看 Token 消耗与错误详情；筛选条右侧提供 **`对照上游请求明细 →`** 一键跳转，方便核对上游 Google 账号或独立上游的原始请求状态。
-4. **入口与朋友地址**：置顶展示与概览同步的 **「本机与内网直连 (`/v1`)」聚合卡片** 与 **「自有固定域名连接口」**；下方一键复制无域名直连后台地址与私密公网入口（附可点击切换显示/隐藏的防误发提醒）；查看当前固定域名入口、Cloudflare Worker 固定入口与临时隧道地址，支持切换临时隧道协议（`auto`/`quic`/`http2`）、查看 `Registered tunnel connection` 注册状态与 `last_error`（触发 Cloudflare 429/1015 限流时自动跳过盲目重试并给出冷却提示）、一键停止临时隧道、切换随机前缀或生成 `*.trycloudflare.com` 临时地址；可在 `.env` 配置 `CF_KV_ACCOUNT_ID` / `CF_KV_NAMESPACE_ID` / `CF_KV_API_TOKEN` 让重启/轮换自动同步 KV（详见 [Cloudflare Worker / 免费域名 0 元固定入口教程](CF_WORKER_FIXED_URL_GUIDE.md)）。下方另提供 **「InstaBox 自动重启保活（默认关闭）」** 开关卡片（内置上述固定入口教程链接，且开启保活或带保活建立临时隧道前会弹出利害确认提示；开启后默认每 6 小时四次，免费版最多存活 8 小时，可自由修改时间）。
+4. **入口与朋友地址**：置顶展示与概览同步的 **「本机与内网直连 (`/v1`)」聚合卡片** 与 **「自有固定域名连接口」**；下方一键复制无域名直连后台地址与私密公网入口（附可点击切换显示/隐藏的防误发提醒）；查看当前固定域名入口、Cloudflare Worker 固定入口与临时隧道地址，支持切换临时隧道协议（`auto`/`quic`/`http2`）、查看 `Registered tunnel connection` 注册状态与 `last_error`（触发 Cloudflare 429/1015 限流时自动跳过盲目重试并给出冷却提示）、一键停止临时隧道、切换随机前缀或生成 `*.trycloudflare.com` 临时地址；可在 `.env` 配置 `CF_KV_ACCOUNT_ID` / `CF_KV_NAMESPACE_ID` / `CF_KV_API_TOKEN` 让重启/轮换自动同步 KV（详见 [Cloudflare Worker / 免费域名 0 元固定入口教程](CF_WORKER_FIXED_URL_GUIDE.md)）。下方另提供 **「InstaBox 自动重启保活（默认关闭）」** 开关卡片（内置上述固定入口教程链接，且开启保活或带保活建立临时隧道前会弹出利害确认提示；开启后可按 `INSTABOX_KEEPALIVE_MODE` 选择持续保活 `keepalive` / 每日固定时刻 `times`（默认每 6 小时四次）/ 固定间隔 `interval`，免费版最多存活 8 小时，可自由修改）。
 5. **响应缓存**：查看每个 `(密钥, 模型)` 自动保存的最新一次成功回复，支持单条删除或清空全部缓存。
 6. **本地反代 (`aistudio-api`)**：直接在左侧菜单切换 **上游控制面板 / 账号池与 Cookie / 上游额度总量 / 模型与系统配置 / 独立上游 / 上游请求明细**，由网关 `/upstream/*` 安全反代并自动注入上游凭据，无需开放或记忆两套管理端口；内嵌模式下上游顶栏自动隐藏重复的「白天/外观」按钮并显示 **「轮询池就绪率」** 与清晰的网关 vs 直连端口示例，「账号池与 Cookie」内直接附带 Edge 扩展自动同步指引；独立打开 `:8080` 时侧栏底部也提供一键跳转回 `:3001/admin` 的链接。手动导入 Cookie 会**强制校验核心 `HttpOnly` 凭据**（会话 + 签名 Cookie，缺失直接中文报错拒绝），点击账号**等级胶囊**重探失败会返回明确中文错误（鉴权失效/缺核心凭据/代理不可达），不再误报为 `Free`。
 7. **版本与仓库更新（`/admin → 系统概览 → 版本与仓库更新`）**：

@@ -3231,6 +3231,136 @@ class TestKeyConcurrencyAndRateLimit(unittest.TestCase):
         self.assertEqual(r_ib_off.status_code, 200)
         self.assertFalse(r_ib_off.json()["enabled"])
 
+    def test_instabox_keepalive_mode_and_run_once(self):
+        """覆盖 InstaBox 保活模式默认值、参数校验、持久化、手动触发与前端控件。"""
+        from unittest import mock
+
+        env_clean = {
+            "INSTABOX_SCHEDULER_ENABLED": "0",
+            "INSTABOX_KEEPALIVE_MODE": "",
+            "KEEPALIVE_PING_INTERVAL": "",
+            "RELAY_PING_URL": "",
+            "RELAY_PROXY_URL": "",
+            "INSTABOX_API_KEY": "",
+            "INSTABOX_MACHINE_ID": "",
+            "INSTABOX_RESTART_TIMES": "",
+            "INSTABOX_RESTART_INTERVAL": "",
+        }
+        orig_cfg = gateway.quota_store.get_instabox_scheduler_raw()
+        try:
+            with mock.patch.dict(os.environ, env_clean, clear=False):
+                adm = self._admin_client()
+
+                # 1. 默认 GET：ping_interval=600、ping_url 为空
+                r_ib0 = adm.get("/__gateway/instabox-scheduler")
+                self.assertEqual(r_ib0.status_code, 200)
+                self.assertEqual(r_ib0.json()["ping_interval"], 600)
+                self.assertEqual(r_ib0.json()["ping_url"], "")
+
+                # 2. 参数校验（400）：非法 ping_interval / ping_url
+                for bad_interval in (10, 2000, True, "abc"):
+                    r_bad_i = adm.post(
+                        "/__gateway/instabox-scheduler",
+                        json={"ping_interval": bad_interval},
+                    )
+                    self.assertEqual(
+                        r_bad_i.status_code,
+                        400,
+                        f"ping_interval={bad_interval!r} 应返回 400",
+                    )
+                r_bad_url = adm.post(
+                    "/__gateway/instabox-scheduler",
+                    json={"ping_url": "ftp://bad.example.com"},
+                )
+                self.assertEqual(r_bad_url.status_code, 400)
+
+                # 3. 切到 keepalive 并保存心跳间隔与地址（无 api_key/machine_id，不会启动子进程）
+                r_set = adm.post(
+                    "/__gateway/instabox-scheduler",
+                    json={
+                        "mode": "keepalive",
+                        "ping_interval": 300,
+                        "ping_url": "https://example.com/__gateway/health",
+                    },
+                )
+                self.assertEqual(r_set.status_code, 200)
+                self.assertEqual(r_set.json()["mode"], "keepalive")
+                self.assertEqual(r_set.json()["ping_interval"], 300)
+                self.assertEqual(
+                    r_set.json()["ping_url"],
+                    "https://example.com/__gateway/health",
+                )
+                r_get = adm.get("/__gateway/instabox-scheduler")
+                self.assertEqual(r_get.status_code, 200)
+                self.assertEqual(r_get.json()["mode"], "keepalive")
+                self.assertEqual(r_get.json()["ping_interval"], 300)
+                self.assertEqual(
+                    r_get.json()["ping_url"],
+                    "https://example.com/__gateway/health",
+                )
+
+                # 4. keepalive 模式下用临时 mock api_key/machine_id 调 run-once
+                r_cfg = adm.post(
+                    "/__gateway/instabox-scheduler",
+                    json={
+                        "enabled": False,
+                        "mode": "keepalive",
+                        "api_key": "ibk_test_key_123",
+                        "machine_id": "m_test_machine_456",
+                        "ping_interval": 300,
+                        "ping_url": "https://example.com/__gateway/health",
+                    },
+                )
+                self.assertEqual(r_cfg.status_code, 200)
+                self.assertTrue(r_cfg.json()["has_api_key"])
+
+                root_dir = str(HERE.parent)
+                if root_dir not in sys.path:
+                    sys.path.insert(0, root_dir)
+                from keeper import instabox_keepalive as ib_ka
+
+                calls: list[tuple[object, dict]] = []
+
+                def _fake_run_keepalive_once(client, **kwargs):
+                    calls.append((client, kwargs))
+                    return {"state": "running", "action": "ping"}
+
+                with mock.patch.object(
+                    ib_ka, "run_keepalive_once", side_effect=_fake_run_keepalive_once
+                ):
+                    r_once = adm.post(
+                        "/__gateway/instabox-scheduler/run-once", json={}
+                    )
+                self.assertEqual(r_once.status_code, 200)
+                body = r_once.json()
+                self.assertIn("action", body)
+                self.assertIn("state", body)
+                self.assertEqual(body["action"], "ping")
+                self.assertEqual(body["state"], "running")
+                self.assertEqual(body["machine_id"], "m_test_machine_456")
+                self.assertEqual(len(calls), 1)
+                _client, kwargs = calls[0]
+                self.assertEqual(kwargs.get("api_key"), "ibk_test_key_123")
+                self.assertEqual(kwargs.get("machine_id"), "m_test_machine_456")
+                self.assertEqual(
+                    kwargs.get("ping_url"),
+                    "https://example.com/__gateway/health",
+                )
+                self.assertIsNone(kwargs.get("proxy_url"))
+
+                # 5. /admin HTML 中包含保活模式选项与控件
+                for marker in (
+                    'value="keepalive"',
+                    'id="ib-ping-interval"',
+                    'id="ib-ping-url"',
+                    '<details id="ib-keepalive-note"',
+                ):
+                    self.assertIn(marker, gateway.admin_ui.ADMIN_HTML)
+                self.assertNotIn('<details id="ib-keepalive-note" open', gateway.admin_ui.ADMIN_HTML)
+        finally:
+            # 清理并还原 quota_store 中的 InstaBox 调度配置
+            gateway.quota_store.set_instabox_scheduler(orig_cfg)
+
     def test_token_model_whitelist_switch_hides_variants_and_ignores_zero_quota(self):
         orig_client = gateway._client
         orig_suffix = gateway.DOMAIN_SUFFIX

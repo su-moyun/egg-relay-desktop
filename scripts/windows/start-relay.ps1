@@ -71,29 +71,46 @@ $ibEnabled = @('1', 'true', 'yes', 'on') -contains (($ibEnabledRaw + '').Trim().
 $ibKey = [Environment]::GetEnvironmentVariable('INSTABOX_API_KEY', 'Process')
 $ibMid = [Environment]::GetEnvironmentVariable('INSTABOX_MACHINE_ID', 'Process')
 
-# 自动停止可能仍在后台运行的旧版持续保活进程（防止触发 InstaBox 免费套餐条款限制）
-$legacyKeepalive = Get-CimInstance Win32_Process -Filter "Name='python.exe' OR Name='pythonw.exe'" | Where-Object { $_.CommandLine -like '*instabox_keepalive.py*' }
-if ($legacyKeepalive) {
-    $legacyKeepalive | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
-    Write-Host '[3/3] 已停止旧版 instabox_keepalive 进程' -ForegroundColor Yellow
-}
-
 if (-not $ibEnabled) {
-    $oldSched = Get-CimInstance Win32_Process -Filter "Name='python.exe' OR Name='pythonw.exe'" | Where-Object { $_.CommandLine -like '*instabox_scheduler.py*' }
-    if ($oldSched) {
-        $oldSched | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+    $oldIb = Get-CimInstance Win32_Process -Filter "Name='python.exe' OR Name='pythonw.exe'" | Where-Object {
+        $_.CommandLine -like '*instabox_keepalive.py*' -or $_.CommandLine -like '*instabox_scheduler.py*'
+    }
+    if ($oldIb) {
+        $oldIb | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
     }
     Write-Host '[3/3] InstaBox 自动重启保活默认关闭（INSTABOX_SCHEDULER_ENABLED=0），跳过启动' -ForegroundColor Yellow
 } elseif ([string]::IsNullOrWhiteSpace($ibKey) -or [string]::IsNullOrWhiteSpace($ibMid) -or $ibKey -like 'ibk_your_*' -or $ibMid -like 'm_your_*') {
-    Write-Host '[3/3] 已启用自动重启保活但未配置 InstaBox 凭据，跳过 InstaBox 定时重启守护' -ForegroundColor Yellow
+    Write-Host '[3/3] 已启用自动重启保活但未配置 InstaBox 凭据，跳过 InstaBox 守护进程启动' -ForegroundColor Yellow
 } else {
-    $sched = Get-CimInstance Win32_Process -Filter "Name='python.exe' OR Name='pythonw.exe'" | Where-Object { $_.CommandLine -like '*instabox_scheduler.py*' }
-    if (-not $sched) {
-        Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{
-            CommandLine = "`"$pyw`" `"$root\keeper\instabox_scheduler.py`""
-            CurrentDirectory = $root
-            ProcessStartupInformation = $si
-        } | Out-Null
+    $ibModeRaw = [Environment]::GetEnvironmentVariable('INSTABOX_KEEPALIVE_MODE', 'Process')
+    $ibMode = if ([string]::IsNullOrWhiteSpace($ibModeRaw)) { 'times' } else { $ibModeRaw.Trim().ToLowerInvariant() }
+    if ($ibMode -eq 'keepalive') {
+        $oldSched = Get-CimInstance Win32_Process -Filter "Name='python.exe' OR Name='pythonw.exe'" | Where-Object { $_.CommandLine -like '*instabox_scheduler.py*' }
+        if ($oldSched) {
+            $oldSched | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+        }
+        $keepalive = Get-CimInstance Win32_Process -Filter "Name='python.exe' OR Name='pythonw.exe'" | Where-Object { $_.CommandLine -like '*instabox_keepalive.py*' }
+        if (-not $keepalive) {
+            Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{
+                CommandLine = "`"$pyw`" `"$root\keeper\instabox_keepalive.py`""
+                CurrentDirectory = $root
+                ProcessStartupInformation = $si
+            } | Out-Null
+        }
+        Write-Host '[3/3] InstaBox 持续保活守护已就绪（防 30 分钟休眠）' -ForegroundColor Green
+    } else {
+        $oldKeepalive = Get-CimInstance Win32_Process -Filter "Name='python.exe' OR Name='pythonw.exe'" | Where-Object { $_.CommandLine -like '*instabox_keepalive.py*' }
+        if ($oldKeepalive) {
+            $oldKeepalive | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+        }
+        $sched = Get-CimInstance Win32_Process -Filter "Name='python.exe' OR Name='pythonw.exe'" | Where-Object { $_.CommandLine -like '*instabox_scheduler.py*' }
+        if (-not $sched) {
+            Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{
+                CommandLine = "`"$pyw`" `"$root\keeper\instabox_scheduler.py`""
+                CurrentDirectory = $root
+                ProcessStartupInformation = $si
+            } | Out-Null
+        }
+        Write-Host '[3/3] InstaBox 固定时间重启守护已就绪' -ForegroundColor Green
     }
-    Write-Host '[3/3] InstaBox 固定时间重启守护已就绪' -ForegroundColor Green
 }

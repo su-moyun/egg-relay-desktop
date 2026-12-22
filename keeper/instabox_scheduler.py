@@ -357,6 +357,12 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="忽略 INSTABOX_SCHEDULER_ENABLED=0 默认关闭限制，强制启动常驻调度",
     )
+    p.add_argument(
+        "--mode",
+        choices=("keepalive", "times", "interval"),
+        default=None,
+        help="运行模式：keepalive（持续保活）/ times（每日固定时刻）/ interval（固定间隔），默认读取 INSTABOX_KEEPALIVE_MODE",
+    )
     return p
 
 
@@ -371,11 +377,46 @@ def main(argv: Sequence[str] | None = None) -> None:
         )
         return
 
+    mode_raw = (
+        args.mode
+        if args.mode is not None
+        else os.getenv("INSTABOX_KEEPALIVE_MODE", "")
+    ).strip().lower()
+
+    if mode_raw == "keepalive":
+        if args.dry_run:
+            ping_iv = os.getenv("KEEPALIVE_PING_INTERVAL", "600").strip() or "600"
+            renew_bf = os.getenv("KEEPALIVE_RENEW_BEFORE", "360").strip() or "360"
+            check_iv = os.getenv("KEEPALIVE_CHECK_INTERVAL", "60").strip() or "60"
+            print(
+                f"mode=持续保活 (keepalive: ping={ping_iv}s, renew_before={renew_bf}s, check={check_iv}s)"
+            )
+            return
+        try:
+            from keeper import instabox_keepalive as _keepalive
+        except ImportError:
+            import instabox_keepalive as _keepalive
+
+        keepalive_argv: list[str] = []
+        if args.once:
+            keepalive_argv.append("--once")
+        if args.force:
+            keepalive_argv.append("--force")
+        _keepalive.main(keepalive_argv)
+        return
+
     interval_raw = os.getenv("INSTABOX_RESTART_INTERVAL", "").strip()
     times_raw = os.getenv("INSTABOX_RESTART_TIMES", DEFAULT_RESTART_TIMES).strip()
 
-    interval_sec = parse_interval_seconds(interval_raw) if interval_raw else None
-    times = parse_restart_times(times_raw) if not interval_sec else []
+    if mode_raw == "times":
+        interval_sec = None
+        times = parse_restart_times(times_raw)
+    elif mode_raw == "interval":
+        interval_sec = parse_interval_seconds(interval_raw) if interval_raw else None
+        times = []
+    else:
+        interval_sec = parse_interval_seconds(interval_raw) if interval_raw else None
+        times = parse_restart_times(times_raw) if not interval_sec else []
 
     if not args.once and interval_sec is None and not times:
         raise SystemExit(

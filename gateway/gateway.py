@@ -328,6 +328,13 @@ async def _startup() -> None:
             )
     except Exception:
         pass
+    try:
+        if quota_store.get_instabox_scheduler_raw().get("enabled") and not os.getenv("PYTEST_CURRENT_TEST"):
+            asyncio.create_task(
+                asyncio.to_thread(_sync_instabox_scheduler_proc, restart_if_running=False)
+            )
+    except Exception:
+        pass
 
 
 @app.on_event("shutdown")
@@ -5765,12 +5772,14 @@ async def gateway_token_rate_defaults_set(request: Request) -> Response:
 
 
 _INSTABOX_PROC: subprocess.Popen[bytes] | None = None
+_INSTABOX_PROC_MODE = ""
 _INSTABOX_LOCK = threading.Lock()
 _INSTABOX_LAST_ERR = ""
 
 
-def _instabox_script_path() -> Path | None:
-    cand = Path(__file__).resolve().parent.parent / "keeper" / "instabox_scheduler.py"
+def _instabox_script_path(mode: str = "times") -> Path | None:
+    name = "instabox_keepalive.py" if mode == "keepalive" else "instabox_scheduler.py"
+    cand = Path(__file__).resolve().parent.parent / "keeper" / name
     return cand if cand.is_file() else None
 
 
@@ -5784,10 +5793,11 @@ def _mask_secret(raw: str) -> str:
 
 
 def _stop_instabox_scheduler() -> None:
-    global _INSTABOX_PROC
+    global _INSTABOX_PROC, _INSTABOX_PROC_MODE
     with _INSTABOX_LOCK:
         proc = _INSTABOX_PROC
         _INSTABOX_PROC = None
+        _INSTABOX_PROC_MODE = ""
     if proc is not None:
         _terminate_proc(proc)
 
@@ -5818,14 +5828,60 @@ def _validate_instabox_interval(raw: str) -> str:
     return f"{int(m.group(1))}{(m.group(2) or 's').lower()}"
 
 
+def _validate_instabox_ping_interval(raw: Any) -> int:
+    if isinstance(raw, bool):
+        raise ValueError("心跳间隔必须为 60~1500 秒的正整数（须小于 1800 秒以防止 30 分钟空闲休眠）")
+    try:
+        text = str(raw).strip() if not isinstance(raw, int) else str(raw)
+        if not text or not re.fullmatch(r"[+-]?\d+", text):
+            raise ValueError("not int")
+        val = int(text)
+    except (ValueError, TypeError):
+        raise ValueError(
+            f"无效心跳间隔「{raw}」，请输入 60~1500 秒的正整数（须小于 1800 秒以防止 30 分钟空闲休眠）"
+        )
+    if val < 60 or val > 1500:
+        raise ValueError(
+            f"心跳间隔超出范围（{val} 秒），须在 60~1500 秒之间（须小于 1800 秒以防止 30 分钟空闲休眠）"
+        )
+    return val
+
+
+def _resolve_instabox_ping_url(cfg: dict[str, Any] | None = None) -> str:
+    explicit = str((cfg or {}).get("ping_url") or "").strip()
+    if explicit:
+        return explicit
+    base = ""
+    try:
+        fd = quota_store.get_fixed_domain(include_secret=False)
+        if isinstance(fd, dict):
+            base = str(fd.get("url") or "").strip()
+    except Exception:
+        base = ""
+    if not base:
+        try:
+            base = (_read_quick_url() or "").strip()
+        except Exception:
+            base = ""
+    if not base:
+        return ""
+    return f"{base.rstrip('/')}/__gateway/health"
+
+
 def _sync_instabox_scheduler_proc(*, restart_if_running: bool = False) -> dict[str, Any]:
-    global _INSTABOX_PROC, _INSTABOX_LAST_ERR
+    global _INSTABOX_PROC, _INSTABOX_PROC_MODE, _INSTABOX_LAST_ERR
     cfg = quota_store.get_instabox_scheduler_raw()
+    mode = str(cfg.get("mode") or "times").strip().lower()
+    if mode not in ("keepalive", "times", "interval"):
+        mode = "times"
+    ping_interval = int(cfg.get("ping_interval") or 600)
+    ping_url_saved = str(cfg.get("ping_url") or "").strip()
+    eff_ping_url = _resolve_instabox_ping_url(cfg)
     env_key = (os.getenv("INSTABOX_API_KEY") or "").strip()
     env_mid = (os.getenv("INSTABOX_MACHINE_ID") or "").strip()
     eff_key = cfg.get("api_key") or ("" if env_key.startswith(("ibk_your_", "your_")) else env_key)
     eff_mid = cfg.get("machine_id") or ("" if env_mid.startswith(("m_your_", "your_")) else env_mid)
-    script = _instabox_script_path()
+    script = _instabox_script_path(mode)
     enabled = bool(cfg.get("enabled"))
 
     with _INSTABOX_LOCK:
@@ -5834,29 +5890,47 @@ def _sync_instabox_scheduler_proc(*, restart_if_running: bool = False) -> dict[s
         if not enabled:
             if proc is not None:
                 _INSTABOX_PROC = None
+                _INSTABOX_PROC_MODE = ""
                 _terminate_proc(proc)
             _INSTABOX_LAST_ERR = ""
             alive = False
-        elif restart_if_running and proc is not None:
+        elif (restart_if_running or _INSTABOX_PROC_MODE != mode) and proc is not None:
             _INSTABOX_PROC = None
+            _INSTABOX_PROC_MODE = ""
             _terminate_proc(proc)
             alive = False
+        elif not alive and proc is not None:
+            _INSTABOX_PROC = None
+            _INSTABOX_PROC_MODE = ""
+            proc = None
 
         if enabled and not alive and script is not None and eff_key and eff_mid:
             child_env = os.environ.copy()
             child_env["INSTABOX_SCHEDULER_ENABLED"] = "1"
             child_env["INSTABOX_API_KEY"] = eff_key
             child_env["INSTABOX_MACHINE_ID"] = eff_mid
-            if cfg.get("schedule_tz"):
-                child_env["INSTABOX_SCHEDULE_TZ"] = str(cfg["schedule_tz"])
-            if cfg.get("mode") == "interval":
-                child_env["INSTABOX_RESTART_INTERVAL"] = str(cfg.get("restart_interval") or "6h")
-                child_env["INSTABOX_RESTART_TIMES"] = ""
+            if mode == "keepalive":
+                child_env["INSTABOX_KEEPALIVE_MODE"] = "keepalive"
+                child_env["KEEPALIVE_PING_INTERVAL"] = str(ping_interval)
+                if eff_ping_url:
+                    child_env["RELAY_PING_URL"] = eff_ping_url
+                else:
+                    child_env.pop("RELAY_PING_URL", None)
+                proxy_url = (os.getenv("RELAY_PROXY_URL") or "").strip()
+                if proxy_url:
+                    child_env["RELAY_PROXY_URL"] = proxy_url
             else:
-                child_env["INSTABOX_RESTART_INTERVAL"] = ""
-                child_env["INSTABOX_RESTART_TIMES"] = str(
-                    cfg.get("restart_times") or "00:00,06:00,12:00,18:00"
-                )
+                child_env["INSTABOX_KEEPALIVE_MODE"] = mode
+                if cfg.get("schedule_tz"):
+                    child_env["INSTABOX_SCHEDULE_TZ"] = str(cfg["schedule_tz"])
+                if mode == "interval":
+                    child_env["INSTABOX_RESTART_INTERVAL"] = str(cfg.get("restart_interval") or "6h")
+                    child_env["INSTABOX_RESTART_TIMES"] = ""
+                else:
+                    child_env["INSTABOX_RESTART_INTERVAL"] = ""
+                    child_env["INSTABOX_RESTART_TIMES"] = str(
+                        cfg.get("restart_times") or "00:00,06:00,12:00,18:00"
+                    )
             try:
                 _INSTABOX_PROC = subprocess.Popen(
                     [sys.executable, str(script)],
@@ -5866,18 +5940,23 @@ def _sync_instabox_scheduler_proc(*, restart_if_running: bool = False) -> dict[s
                     stderr=subprocess.DEVNULL,
                     **_win_hidden_kwargs(),
                 )
+                _INSTABOX_PROC_MODE = mode
                 _INSTABOX_LAST_ERR = ""
                 proc = _INSTABOX_PROC
                 alive = True
             except Exception as exc:  # noqa: BLE001
                 _INSTABOX_LAST_ERR = f"启动调度进程失败: {exc}"
+                _INSTABOX_PROC_MODE = ""
                 proc = None
                 alive = False
 
     if not enabled:
         status_note = "默认关闭（按需手动开启；常规空闲 30 分钟休眠无冷却，免费单次上限 480 分钟 / 8 小时）"
     elif alive:
-        status_note = f"后台定时重启守护运行中（PID {proc.pid}）"
+        if mode == "keepalive":
+            status_note = f"持续保活守护运行中（PID {proc.pid}，每 {ping_interval}s 心跳防 30 分钟休眠 + 满 8h 前自动续期）"
+        else:
+            status_note = f"后台定时重启守护运行中（PID {proc.pid}）"
     elif not eff_key or not eff_mid:
         status_note = "已开启偏好，请配置 InstaBox API Key 与实例 ID 后即可激活后台定时拉起"
     elif script is None:
@@ -5887,10 +5966,12 @@ def _sync_instabox_scheduler_proc(*, restart_if_running: bool = False) -> dict[s
 
     return {
         "enabled": enabled,
-        "mode": cfg.get("mode") or "times",
+        "mode": mode,
         "restart_times": cfg.get("restart_times") or "00:00,06:00,12:00,18:00",
         "restart_interval": cfg.get("restart_interval") or "6h",
         "schedule_tz": cfg.get("schedule_tz") or "",
+        "ping_interval": ping_interval,
+        "ping_url": ping_url_saved,
         "machine_id": eff_mid,
         "has_api_key": bool(eff_key),
         "api_key_masked": _mask_secret(eff_key),
@@ -5926,8 +6007,11 @@ async def gateway_instabox_scheduler_set(request: Request) -> Response:
         patch["enabled"] = bool(body["enabled"])
     if "mode" in body:
         m = str(body["mode"] or "times").strip().lower()
-        if m not in ("times", "interval"):
-            return JSONResponse({"success": False, "message": "mode 仅支持 times 或 interval"}, status_code=400)
+        if m not in ("keepalive", "times", "interval"):
+            return JSONResponse(
+                {"success": False, "message": "mode 仅支持 keepalive、times 或 interval"},
+                status_code=400,
+            )
         patch["mode"] = m
     try:
         if "restart_times" in body and body["restart_times"] is not None:
@@ -5938,6 +6022,15 @@ async def gateway_instabox_scheduler_set(request: Request) -> Response:
             ri = str(body["restart_interval"]).strip()
             if ri:
                 patch["restart_interval"] = _validate_instabox_interval(ri)
+        if "ping_interval" in body and body["ping_interval"] is not None:
+            raw_pi = body["ping_interval"]
+            if not (isinstance(raw_pi, str) and not raw_pi.strip()):
+                patch["ping_interval"] = _validate_instabox_ping_interval(raw_pi)
+        if "ping_url" in body and body["ping_url"] is not None:
+            pu = str(body["ping_url"]).strip()
+            if pu and not pu.lower().startswith(("http://", "https://")):
+                raise ValueError("心跳地址必须以 http:// 或 https:// 开头（或留空自动检测）")
+            patch["ping_url"] = pu
     except ValueError as exc:
         return JSONResponse({"success": False, "message": str(exc)}, status_code=400)
     for k in ("schedule_tz", "machine_id", "api_key"):
@@ -5954,7 +6047,15 @@ async def gateway_instabox_scheduler_run_once(request: Request) -> Response:
     deny = _require_admin_api(request)
     if deny is not None:
         return deny
+    force_restart = False
+    try:
+        body = await request.json()
+        if isinstance(body, dict):
+            force_restart = bool(body.get("force_restart"))
+    except Exception:
+        force_restart = False
     cfg = quota_store.get_instabox_scheduler_raw()
+    mode = str(cfg.get("mode") or "times").strip().lower()
     env_key = (os.getenv("INSTABOX_API_KEY") or "").strip()
     env_mid = (os.getenv("INSTABOX_MACHINE_ID") or "").strip()
     eff_key = cfg.get("api_key") or ("" if env_key.startswith(("ibk_your_", "your_")) else env_key)
@@ -5968,9 +6069,33 @@ async def gateway_instabox_scheduler_run_once(request: Request) -> Response:
     if root_dir not in sys.path:
         sys.path.insert(0, root_dir)
     try:
-        from keeper import instabox_scheduler as _ib_sched  # type: ignore
-
         proxy_url = (os.getenv("RELAY_PROXY_URL") or "").strip() or None
+        if mode == "keepalive" and not force_restart:
+            from keeper import instabox_keepalive as _ib_ka  # type: ignore
+
+            eff_ping_url = _resolve_instabox_ping_url(cfg)
+
+            def _do_keepalive_once():
+                with httpx.Client(proxy=proxy_url, timeout=20.0) as hc:
+                    return _ib_ka.run_keepalive_once(
+                        hc,
+                        api_key=eff_key,
+                        machine_id=eff_mid,
+                        ping_url=eff_ping_url or None,
+                        proxy_url=proxy_url,
+                    )
+
+            res = await asyncio.to_thread(_do_keepalive_once)
+            return JSONResponse(
+                {
+                    "success": True,
+                    "machine_id": eff_mid,
+                    "state": res.get("state"),
+                    "action": res.get("action"),
+                }
+            )
+
+        from keeper import instabox_scheduler as _ib_sched  # type: ignore
 
         def _do_once():
             with httpx.Client(proxy=proxy_url, timeout=20.0) as hc:
