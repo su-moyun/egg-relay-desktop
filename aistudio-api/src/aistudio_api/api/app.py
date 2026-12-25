@@ -354,8 +354,27 @@ async def lifespan(_app: FastAPI):
                 logger.debug("后台 Cookie 轮换巡检异常: %s", e)
             await asyncio.sleep(60.0)
 
+    async def _embedded_browser_keepalive_loop() -> None:
+        """后台巡检内置浏览器持久化 Profile，每 60 秒按需无头重拉并同步 Cookie。"""
+        from aistudio_api.infrastructure.browser import embedded_browser_manager
+
+        await asyncio.sleep(8.0)
+        while True:
+            try:
+                await embedded_browser_manager.run_keepalive_tick(
+                    account_service=account_service,
+                    rotator=rotator,
+                    client=client,
+                )
+            except asyncio.CancelledError:
+                break
+            except Exception as exc:
+                logger.debug("内置浏览器后台保活巡检异常: %s", exc)
+            await asyncio.sleep(60.0)
+
     tier_task = asyncio.create_task(_auto_refresh_tiers())
     rotate_task = asyncio.create_task(_cookie_rotation_loop())
+    embedded_browser_task = asyncio.create_task(_embedded_browser_keepalive_loop())
 
     yield
     logger.info("正在关闭服务")
@@ -373,9 +392,15 @@ async def lifespan(_app: FastAPI):
         openai_compat.save_tool_cache(force=True)
     except Exception as exc:  # noqa: BLE001
         logger.warning("保存工具签名缓存失败: %s", exc)
-    for bg_task in (tier_task, rotate_task):
+    for bg_task in (tier_task, rotate_task, embedded_browser_task):
         if bg_task and not bg_task.done():
             bg_task.cancel()
+    try:
+        from aistudio_api.infrastructure.browser import embedded_browser_manager
+
+        await embedded_browser_manager.shutdown()
+    except Exception as exc:
+        logger.debug("关闭内置浏览器异常: %s", exc)
     if client:
         try:
             await client.close()

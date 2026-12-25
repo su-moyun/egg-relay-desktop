@@ -30,6 +30,7 @@ Egg Relay 独立网关 (gateway/gateway.py)
   ├─ Google AI Studio 账号池轮换 + WAA 签名 + 每日额度/429 冷却
   ├─ 模型白名单、思考深度、联网搜索（全局 & 单密钥）
   ├─ 流式扛截断- / 抗截断- 长正文防截断
+  ├─ 内置隔离浏览器登录与后台保活 (browser_profile/default，本机弹窗 / VPS 网页远程交互画布)
   ├─ 独立 OpenAI 兼容上游 (/upstreams，独立并发控制)
   └─ 直连专属 <模型>-缓存 与「模型额度总量」监控 (/quotas)
 ```
@@ -88,7 +89,7 @@ cd egg-relay
    - **Linux / macOS / Termux**：运行 `bash start.sh`（若使用本仓库根级一体化脚本 `bash scripts/linux/start.sh`，脚本会自动导出 `AISTUDIO_DATA_DIR` / `AISTUDIO_CONFIG_FILE` 并将 `.gateway_api_key` 同步写入 `aistudio-api/data/config.yaml`，避免读写到根目录空配置导致内部鉴权 `401`）
    > 说明：`aistudio-api` 运行 AI Studio 请求需要本地编译的 `waa-signer` 签名器。上述一键脚本会自动安装 Python/`uv`/Go/Zig 并完成编译；如需手工安装，请先执行 `pip install -e .` 后再运行 `waa-signer\build.ps1`（Windows）或 `bash waa-signer/build.sh`（Linux/macOS）。
 3. 打开 `http://127.0.0.1:8080`，使用上面设置的密码登录控制台：
-   - **账号管理（Cookie 获取与导入）**：支持 **Edge 扩展自动同步（推荐）** 与 **手动导入** 两种方式，系统会自动识别 `Free / Plus / Pro_Trial / Pro / Ultra / Ultra_20X` 等级（其中 `Pro_Trial` 与正式 `Pro` 权益一致，仅自动排除 `gemini-4-neon` 等试用禁用模型；`gemini-4-helium` 额度与 `4h` 对齐），详见下方「Cookie 获取与账号导入详解」。
+   - **账号管理（Cookie 获取与导入）**：支持 **内置浏览器登录（推荐：本机弹窗 / VPS 网页远程画布 + 后台自动保活）**、**Edge 扩展自动同步** 与 **手动导入** 三种方式，系统会自动识别 `Free / Plus / Pro_Trial / Pro / Ultra / Ultra_20X` 等级（其中 `Pro_Trial` 与正式 `Pro` 权益一致，仅自动排除 `gemini-4-neon` 等试用禁用模型；`gemini-4-helium` 额度与 `4h` 对齐），详见下方「Cookie 获取与账号导入详解」。
    - **系统与模型配置**：
      - 在 **API 密钥管理** 中新建至少 1 个上游密钥（供云端网关调用），可按密钥单独开关 **允许搜索 / 禁止搜索**。
      - **OpenAI 模型白名单与新模型自助接入**：支持 **任意代际（`3系～9系+` 乃至更高 `N系`）整系通配与自动归类**（自动剥离 `-09-2026` 等日期后缀不再误分入单独数字组）、**任意命名自建分组**（如 `主力`、`生图`、`TTS`、`3D实验`，支持新建/删除、`按版本` 整组勾选及在模型接入弹窗内下拉/当场自建）、**按模型出场时间倒序排列**，并支持勾选 **「同步排序到 `/v1/models`」**；若上游出现新模型或需提前登记灰度模型，可通过顶部的 **「发现新上游模型 → 一键接入」** 或 **「+ 手动新增模型」** 打开一体化配置弹窗：选择已标星参考模板（下拉摘要直接显示 `Free / Pro试用 / Pro / Ultra` 及未准入 `×` 标记；内置与后加入模型的标星均可随时取消而不删既有配额）或直接自定义 **订阅层级每日次数/Token**（界面将权益一致的 `Ultra 5X/20X` 合并为单一 `Ultra`，保存时自动同步写入 `Ultra` 与 `Ultra_20X`）、**订阅准入层级**、**归属代际/自建分组**、**出场日期**、**默认思考深度** 与是否加入白名单，且支持现场 **「试发探测 (`hi`)」** 验证实际可用状态。设置页所有折叠卡片（白名单、账号 × 模型权限、思考强度、日志与调试、YAML 可视化配置）的 **「保存」按钮已统一置顶**。
@@ -105,7 +106,13 @@ Google AI Studio 鉴权依赖 `HttpOnly` 关键 Cookie（如 `__Secure-1PSID`、
 > - **导入时等级探测失败不再静默**：若自动探测订阅等级失败（如 HTTP 401/403 或代理不可达），账号仍会导入但以**黄色警告**提示原因（并标记 `tier_probed=false`），提醒你确认 Cookie 完整或检查代理后重试。
 > - **点击等级胶囊重探失败直接报错**：在「账号池与 Cookie」点击账号的**等级胶囊**重新探测时，鉴权失败（HTTP 401/403）或网络/解析异常会直接返回明确中文错误提示（如提示 Cookie 可能已失效或缺少 `__Secure-1PSID` / `SAPISID` 等 `HttpOnly` 核心凭据、检查代理与网络连通性），**不再静默失败并误报为 `Free`**。顶栏刷新按钮仅刷新账号列表，不会触发对 Google 的重新探测。
 
-1. **方式一：Edge 扩展全自动导入 + 后台自动保活（推荐）**
+1. **方式一：内置浏览器自动登录与后台保活（推荐：本机弹窗 / VPS 网页远程画布）**
+   - **入口**：在 Web 控制台或统一管理台「账号池与 Cookie (`aistudio-api`) → 账号管理 → 内置浏览器登录」（或右侧「内置浏览器自动登录与保活」卡片中的「打开内置浏览器」）一键启动内置隔离浏览器；使用独立持久化 Profile `browser_profile/default`，不污染日常浏览器。
+   - **有桌面环境（Windows / macOS / Linux 桌面）**：自动弹出独立浏览器窗口（本机弹窗模式），在窗口内登录 `https://aistudio.google.com/` 后系统自动探测账号与订阅等级并入库，也可在弹窗内点击「立即抓取同步 Cookie」手动刷新凭据。
+   - **无桌面环境（Linux VPS / Docker）**：自动以 `--headless=new` + **网页交互远程画布**方式运行，直接在管理页面的画布中点击、输入账号密码完成登录并入库，全程无需安装 VNC / 桌面环境；需宿主机已装 Chrome / Edge / Chromium 或 Playwright Chromium，也可通过环境变量 `AISTUDIO_BROWSER_EXECUTABLE` 指定浏览器可执行文件。若使用本仓库的 `aistudio-api/Dockerfile` 构建镜像，可在构建时传 `--build-arg INSTALL_BROWSER=1` 自动安装 Chromium、中文字体（`fonts-noto-cjk`，避免网页中文方框）与常用共享库即可开箱使用；默认 `INSTALL_BROWSER=0` 不安装浏览器，镜像保持轻量快速构建。
+   - **自动检测与定时保活（默认开启）**：内置浏览器模块默认开启**后台保活**，周期 90 分钟（可在页面下拉切换 60 / 90 / 120 分钟）：后台自动检测号池为空或出现 `session_expired` 账号时，复用同服务器 / 同 IP 的持久化 Profile 静默刷新并**重拉最新 Cookie** 入库，解决跨 IP / 长期运行导致的 Cookie 失效问题；若当前存在 429 配额冷却会自动跳过本轮保活，避免误清冷却状态。也可在弹窗内点击「立即抓取同步 Cookie」手动触发一次同步。
+
+2. **方式二：Edge 扩展全自动导入 + 后台自动保活**
    - **安装扩展**：
      1. 打开 Microsoft Edge 浏览器，地址栏输入 `edge://extensions/` 并回车；
      2. 打开右上角/左侧的 **「开发人员模式」** 开关；
@@ -117,7 +124,7 @@ Google AI Studio 鉴权依赖 `HttpOnly` 关键 Cookie（如 `__Secure-1PSID`、
      4. **InstaBox 一体部署模式（`aistudio-api` 跑在 InstaBox 里）**：既可以在扩展面板 **「连接与自动保活设置」** 里把 **「网关地址」** 改为 Tailscale / 暴露出的 `8080` 地址自动同步，也可以不额外暴露 `8080`，直接点击 **「复制 Cookie JSON」** 后在 Egg Relay 统一管理台 **「本地反代 (`aistudio-api`) → 账号池与 Cookie」** 粘贴导入。
    - **后台自愈续期**：当短效 `__Secure-1PSIDTS` 过期或无 429 冷却触发 90 分钟预保活时，扩展会自动静默刷新或后台临时刷新页面并重新同步 Cookie，全程免人工干预。
 
-2. **方式二：手动导出 Cookie 导入（备用）**
+2. **方式三：手动导出 Cookie 导入（备用）**
    - 如果不使用 Edge 扩展，可安装支持导出 `HttpOnly` 的 Cookie 管理扩展（如 Cookie-Editor），在 `https://aistudio.google.com/` 页面导出完整 Cookie JSON（需确保包含 `HttpOnly` 字段及 `accounts.google.com` 域关键 Cookie）；
    - 打开 `http://127.0.0.1:8080` → **「账号管理」** → 点击导入/新增账号，粘贴 Cookie 内容并启用账号即可；
    - 导入弹窗会提示手动 Cookie 必须包含 `HttpOnly` 关键凭据（如 `__Secure-1PSID`、`SID`、`__Secure-1PSIDTS`）与 `.google.com` 域，缺核心凭据会被后端直接拒绝并返回中文错误原因；若导入后等级显示 `Free` 但实际有订阅，请点击账号行的**等级胶囊**重新探测（失败会给出明确错误而非误判为 `Free`）。
@@ -151,6 +158,14 @@ docker compose up -d --build
 # 混合模式（aistudio-api 在本地运行，Docker 内只启动 gateway；需在 .env 配置 GATEWAY_UPSTREAM）
 docker compose up -d --build gateway
 ```
+
+> **在 Docker / VPS 中启用内置浏览器远程登录（可选）**：`aistudio-api/Dockerfile` 默认 `INSTALL_BROWSER=0`（不安装浏览器，镜像轻量、构建更快）。如希望在 Docker 容器内直接使用「内置浏览器登录」的网页远程交互画布，构建 `aistudio-api` 镜像时传入 `--build-arg INSTALL_BROWSER=1` 即可自动安装 `chromium`、中文字体 `fonts-noto-cjk` 与常用共享库：
+> ```bash
+> docker compose build --build-arg INSTALL_BROWSER=1 aistudio-api
+> docker compose up -d
+> ```
+> 模板默认仍保持轻量；原生部署或容器内已有 Chrome / Edge / Chromium 时，也可以不重建镜像，直接通过 `AISTUDIO_BROWSER_EXECUTABLE` 指定浏览器可执行文件路径。
+
 常用环境变量说明：
 | 变量名 | 说明 | 默认值 |
 |---|---|---|
@@ -269,7 +284,7 @@ InstaBox 支持两种部署方式：
 3. **调用日志**：按密钥、模型、周期（北京时间 16:00 分界，保留最近 7 天）和失败状态筛选查看 Token 消耗与错误详情；筛选条右侧提供 **`对照上游请求明细 →`** 一键跳转，方便核对上游 Google 账号或独立上游的原始请求状态。
 4. **入口与朋友地址**：置顶展示与概览同步的 **「本机与内网直连 (`/v1`)」聚合卡片** 与 **「自有固定域名连接口」**；下方一键复制无域名直连后台地址与私密公网入口（附可点击切换显示/隐藏的防误发提醒）；查看当前固定域名入口、Cloudflare Worker 固定入口与临时隧道地址，支持切换临时隧道协议（`auto`/`quic`/`http2`）、查看 `Registered tunnel connection` 注册状态与 `last_error`（触发 Cloudflare 429/1015 限流时自动跳过盲目重试并给出冷却提示）、一键停止临时隧道、切换随机前缀或生成 `*.trycloudflare.com` 临时地址；可在 `.env` 配置 `CF_KV_ACCOUNT_ID` / `CF_KV_NAMESPACE_ID` / `CF_KV_API_TOKEN` 让重启/轮换自动同步 KV（详见 [Cloudflare Worker / 免费域名 0 元固定入口教程](CF_WORKER_FIXED_URL_GUIDE.md)）。下方另提供 **「InstaBox 自动重启保活（默认关闭）」** 开关卡片（内置上述固定入口教程链接，且开启保活或带保活建立临时隧道前会弹出利害确认提示；开启后可按 `INSTABOX_KEEPALIVE_MODE` 选择持续保活 `keepalive` / 每日固定时刻 `times`（默认每 6 小时四次）/ 固定间隔 `interval`，免费版最多存活 8 小时，可自由修改）。
 5. **响应缓存**：查看每个 `(密钥, 模型)` 自动保存的最新一次成功回复，支持单条删除或清空全部缓存。
-6. **本地反代 (`aistudio-api`)**：直接在左侧菜单切换 **上游控制面板 / 账号池与 Cookie / 上游额度总量 / 模型与系统配置 / 独立上游 / 上游请求明细**，由网关 `/upstream/*` 安全反代并自动注入上游凭据，无需开放或记忆两套管理端口；内嵌模式下上游顶栏自动隐藏重复的「白天/外观」按钮并显示 **「轮询池就绪率」** 与清晰的网关 vs 直连端口示例，「账号池与 Cookie」内直接附带 Edge 扩展自动同步指引；独立打开 `:8080` 时侧栏底部也提供一键跳转回 `:3001/admin` 的链接。手动导入 Cookie 会**强制校验核心 `HttpOnly` 凭据**（会话 + 签名 Cookie，缺失直接中文报错拒绝），点击账号**等级胶囊**重探失败会返回明确中文错误（鉴权失效/缺核心凭据/代理不可达），不再误报为 `Free`。
+6. **本地反代 (`aistudio-api`)**：直接在左侧菜单切换 **上游控制面板 / 账号池与 Cookie / 上游额度总量 / 模型与系统配置 / 独立上游 / 上游请求明细**，由网关 `/upstream/*` 安全反代并自动注入上游凭据，无需开放或记忆两套管理端口；内嵌模式下上游顶栏自动隐藏重复的「白天/外观」按钮并显示 **「轮询池就绪率」** 与清晰的网关 vs 直连端口示例，「账号池与 Cookie」内直接附带 **「内置浏览器登录」**（本机弹窗 / VPS 网页远程交互画布 + 后台自动保活）与 Edge 扩展自动同步指引；独立打开 `:8080` 时侧栏底部也提供一键跳转回 `:3001/admin` 的链接。手动导入 Cookie 会**强制校验核心 `HttpOnly` 凭据**（会话 + 签名 Cookie，缺失直接中文报错拒绝），点击账号**等级胶囊**重探失败会返回明确中文错误（鉴权失效/缺核心凭据/代理不可达），不再误报为 `Free`。
 7. **版本与仓库更新（`/admin → 系统概览 → 版本与仓库更新`）**：
    - **一键检查**：检测 `sumo-yunran/egg-relay` 最新提交（默认 `main` 分支，可用 `GATEWAY_UPDATE_BRANCH` 指定），展示当前版本与远端更新信息；
    - **一键拉取**：有 `.git` 且存在 `git` 时执行 `git pull --ff-only` 拉取最新代码；无 `.git`（ZIP 解压 / InstaBox 持久目录等）时下载最新 **ZIP 快照安全覆盖**，自动保留 `.env`、`cache/`、`data/`、`cloudflared/` 等本地配置与持久数据；
@@ -287,4 +302,4 @@ InstaBox 支持两种部署方式：
 2. **公网临时入口 404 隔离**：
    - 通过 `*.trycloudflare.com` 临时隧道访问 `/login`、`/admin`、`/upstream/*` 一律返回 `404`；只有知晓私密 `/portal-<令牌>` 路径的管理员（或通过本机回环 / Tailscale 内网直连）才能验证登录后台。
 3. **本机与扩展安全建议**：
-   - Edge 同步扩展 `extension/edge-cookie-sync` 仅在本地读取 Cookie 后推送到本机 `127.0.0.1:8080`（或你在扩展设置中手动指定的 Tailscale 上游），桌面端内置 WebView2 / 独立 Edge 登录也使用隔离 profile 且凭据不落命令行或日志；切勿在未配置强密码或反向代理隔离的情况下直接将 `:8080` 端口暴露在公网。
+   - Edge 同步扩展 `extension/edge-cookie-sync` 仅在本地读取 Cookie 后推送到本机 `127.0.0.1:8080`（或你在扩展设置中手动指定的 Tailscale 上游）；内置浏览器同样使用独立持久化 Profile（`browser_profile/default`）与日常浏览器隔离，无桌面 VPS / Docker 下依赖宿主机已装 Chrome / Edge / Chromium（或 Playwright Chromium，亦可用 `AISTUDIO_BROWSER_EXECUTABLE` 指定），远程交互画布仅在已登录的管理控制台内展示；桌面端内置 WebView2 / 独立 Edge 登录也使用隔离 profile 且凭据不落命令行或日志；切勿在未配置强密码或反向代理隔离的情况下直接将 `:8080` 端口暴露在公网。

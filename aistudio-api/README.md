@@ -22,6 +22,7 @@
 | 请求监控页 | Vue 页面，5 个可折叠分区，历史落盘 |
 | 响应缓存 | 每模型保留最新正文，可武装成"下次直接返回" |
 | HTTP/2 心跳 | 解决上游 125 秒空闲断连 |
+| 内置浏览器登录与保活 | 本机弹窗 / VPS 网页远程交互画布登录，自动检测与定时静默重拉 Cookie |
 
 ---
 
@@ -127,6 +128,26 @@ POST /api/accounts/cdp-import       # 一键抓取并导入
 **方式 B：手动**
 
 浏览器登录后，用 Cookie-Editor 扩展导出 JSON，粘贴到管理后台 `/accounts` 的导入框。
+
+**方式 C：内置浏览器自动登录与后台保活（本机弹窗 / VPS 网页远程画布）**
+
+管理员可在 Web 控制台「账号管理 → 内置浏览器登录」一键启动**内置隔离浏览器**（使用独立持久化
+Profile `browser_profile/default`，不污染日常浏览器），登录完成后自动探测并入库：
+
+- **本机有桌面环境（Windows / macOS / Linux 桌面）**：自动弹出独立浏览器窗口，在该窗口中完成
+  Google AI Studio 登录即可自动探测账号与订阅等级并导入号池。
+- **无桌面环境（Linux VPS / Docker）**：自动以 `--headless=new` + **网页交互远程画布**方式运行，
+  直接在网页里点击、输入账号密码完成登录并入库，**无需安装 VNC 或桌面环境**。
+  需要宿主机已安装 Chrome / Edge / Chromium 或 Playwright 自带的 Chromium（也可通过环境变量
+  `AISTUDIO_BROWSER_EXECUTABLE` 指定可执行文件路径）；若使用本仓库的 Docker 镜像，可在构建时加
+  `--build-arg INSTALL_BROWSER=1` 自动装入 Chromium 与中文字体（`fonts-noto-cjk`），开箱即可使用
+  远程登录画面（默认 `INSTALL_BROWSER=0`，镜像保持轻量快速构建）。
+- **后台自动保活（默认开启）**：按 90 分钟周期在后台检测号池是否为空或存在 `session_expired` 账号，
+  复用同服务器 / 同 IP 下的持久化 Profile 静默刷新页面并**重拉最新 Cookie** 入库，解决跨 IP 或
+  长期运行导致的 Cookie 失效问题；若当前存在 429 冷却会自动跳过保活，避免误清冷却状态。
+
+> 原有的 Edge 扩展自动同步（`extension/edge-cookie-sync`）与手动导入 Cookie 方式仍可继续使用，
+> 三种方式可同时存在，互不冲突。
 
 ### 7. 接客户端
 

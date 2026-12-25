@@ -106,3 +106,85 @@ export interface ImportBundleResponse {
   imported_count: number
   accounts: Account[]
 }
+
+/** 内置浏览器自动登录/保活模块的账号导入结果条目 */
+export interface EmbeddedBrowserImportedAccount {
+  id?: string
+  name?: string
+  email?: string | null
+  tier?: string
+  auth_user?: string
+}
+
+/** GET /api/accounts/embedded-browser/status 返回的状态快照 */
+export interface EmbeddedBrowserStatus {
+  available: boolean
+  browser_name: string
+  browser_path: string
+  has_gui: boolean
+  install_hint: string
+  profile_dir: string
+  profile_exists: boolean
+  running: boolean
+  mode: 'auto' | 'gui' | 'remote' | string
+  phase: string // 'idle' | 'starting' | 'waiting_login' | 'syncing' | 'logged_in' | 'needs_manual_login' | 'error'
+  current_url: string
+  cookie_count: number
+  has_login_creds: boolean
+  needs_manual_login: boolean
+  last_error: string
+  keepalive_enabled: boolean
+  keepalive_interval_minutes: number
+  last_sync_at: number // unix seconds or 0
+  last_sync_ok: boolean | null
+  last_sync_message: string
+  imported_accounts: EmbeddedBrowserImportedAccount[]
+}
+
+export type EmbeddedBrowserMode = 'auto' | 'gui' | 'remote'
+
+export interface EmbeddedBrowserStartRequest {
+  mode?: EmbeddedBrowserMode
+  url?: string
+  auto_close_on_login?: boolean
+}
+
+export interface EmbeddedBrowserKeepaliveRequest {
+  enabled?: boolean
+  interval_minutes?: number
+  trigger_now?: boolean
+}
+
+export interface EmbeddedBrowserPointerInput {
+  type: 'click' | 'move' | 'wheel'
+  x: number
+  y: number
+  delta_y?: number
+  button?: 'left' | 'right'
+}
+
+export interface EmbeddedBrowserKeyInput {
+  type: 'key'
+  key: string
+}
+
+export interface EmbeddedBrowserTextInput {
+  type: 'insert_text'
+  text: string
+}
+
+export interface EmbeddedBrowserNavigateInput {
+  type: 'goto'
+  url: string
+}
+
+export interface EmbeddedBrowserHistoryInput {
+  type: 'back' | 'reload'
+}
+
+export type EmbeddedBrowserInput =
+  | EmbeddedBrowserPointerInput
+  | EmbeddedBrowserKeyInput
+  | EmbeddedBrowserTextInput
+  | EmbeddedBrowserNavigateInput
+  | EmbeddedBrowserHistoryInput

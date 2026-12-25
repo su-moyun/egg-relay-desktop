@@ -4,9 +4,9 @@ from __future__ import annotations
 
 import contextlib
 import json
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
-from fastapi import APIRouter, Body, Depends, HTTPException, Path as FastApiPath
+from fastapi import APIRouter, Body, Depends, HTTPException, Path as FastApiPath, Response
 from pydantic import BaseModel, Field
 
 from aistudio_api.api.dependencies import (
@@ -1094,3 +1094,132 @@ async def import_bundle(
         imported_count=len(imported_accounts),
         accounts=imported_accounts,
     )
+
+
+# ------------------------------------------------------------------ 内置浏览器登录与保活
+
+
+class EmbeddedBrowserStartRequest(BaseModel):
+    mode: str = "auto"
+    url: str | None = None
+    auto_close_on_login: bool = False
+
+
+class EmbeddedBrowserKeepaliveRequest(BaseModel):
+    enabled: bool | None = None
+    interval_minutes: int | None = None
+    trigger_now: bool = False
+
+
+@router.get("/embedded-browser/status")
+async def embedded_browser_status() -> dict[str, Any]:
+    """查询内置隔离浏览器的可用性、运行状态及后台保活配置。"""
+    from aistudio_api.infrastructure.browser import embedded_browser_manager
+
+    return embedded_browser_manager.get_status()
+
+
+@router.post("/embedded-browser/start")
+async def embedded_browser_start(
+    req: EmbeddedBrowserStartRequest | None = Body(default=None),
+) -> dict[str, Any]:
+    """启动内置隔离浏览器（自动区分本机桌面弹窗或无头 VPS 远程交互画面）。"""
+    from aistudio_api.infrastructure.browser import embedded_browser_manager
+
+    payload = req or EmbeddedBrowserStartRequest()
+    try:
+        return await embedded_browser_manager.start(
+            mode=payload.mode,
+            url=payload.url,
+            auto_close_on_login=payload.auto_close_on_login,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+
+@router.post("/embedded-browser/stop")
+async def embedded_browser_stop() -> dict[str, Any]:
+    """停止内置隔离浏览器进程（保留持久化登录 Profile）。"""
+    from aistudio_api.infrastructure.browser import embedded_browser_manager
+
+    return await embedded_browser_manager.stop()
+
+
+@router.get("/embedded-browser/screenshot")
+async def embedded_browser_screenshot() -> Response:
+    """获取远程无头模式内置浏览器的实时 JPEG 画面帧。"""
+    from aistudio_api.infrastructure.browser import embedded_browser_manager
+
+    try:
+        jpg = await embedded_browser_manager.capture_screenshot()
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    return Response(
+        content=jpg,
+        media_type="image/jpeg",
+        headers={"Cache-Control": "no-store"},
+    )
+
+
+@router.post("/embedded-browser/input")
+async def embedded_browser_input(
+    action: dict[str, Any] = Body(...),
+) -> dict[str, Any]:
+    """向远程无头模式内置浏览器派发鼠标、滚轮、键盘或文本/导航操作。"""
+    from aistudio_api.infrastructure.browser import embedded_browser_manager
+
+    try:
+        return await embedded_browser_manager.dispatch_input(action)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+
+@router.post("/embedded-browser/sync")
+async def embedded_browser_sync(
+    account_service: AccountService = Depends(get_account_service),
+    runtime_state: RuntimeState = Depends(get_runtime_state),
+) -> dict[str, Any]:
+    """立即从内置浏览器（或持久化 Profile 无头会话）采集并同步最新 Cookie。"""
+    from aistudio_api.infrastructure.browser import embedded_browser_manager
+
+    try:
+        await embedded_browser_manager.sync_now(
+            account_service=account_service,
+            rotator=getattr(runtime_state, "rotator", None),
+            client=getattr(runtime_state, "client", None),
+        )
+        return embedded_browser_manager.get_status()
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.post("/embedded-browser/keepalive")
+async def embedded_browser_keepalive(
+    req: EmbeddedBrowserKeepaliveRequest | None = Body(default=None),
+    account_service: AccountService = Depends(get_account_service),
+    runtime_state: RuntimeState = Depends(get_runtime_state),
+) -> dict[str, Any]:
+    """更新内置浏览器后台自动保活配置，并支持立即执行一次重拉。"""
+    from aistudio_api.infrastructure.browser import embedded_browser_manager
+
+    payload = req or EmbeddedBrowserKeepaliveRequest()
+    if payload.enabled is not None or payload.interval_minutes is not None:
+        embedded_browser_manager.set_keepalive_config(
+            enabled=payload.enabled,
+            interval_minutes=payload.interval_minutes,
+        )
+    if payload.trigger_now:
+        try:
+            await embedded_browser_manager.sync_now(
+                account_service=account_service,
+                rotator=getattr(runtime_state, "rotator", None),
+                client=getattr(runtime_state, "client", None),
+                trigger="立即保活同步",
+            )
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return embedded_browser_manager.get_status()

@@ -32,10 +32,47 @@ ENV PYTHONUNBUFFERED=1 \
     AISTUDIO_DATA_DIR=/app/data \
     AISTUDIO_CONFIG_FILE=/app/data/config.yaml
 
-# Install minimal system dependencies for HTTPS and healthchecks
+# Optional build arg: set INSTALL_BROWSER=1 to bake Chromium + CJK fonts into the
+# runtime image, so the built-in isolated browser (local popup / VPS web remote
+# canvas login) works out of the box. Default 0 keeps the image small and fast.
+ARG INSTALL_BROWSER=0
+
+# Install minimal system dependencies for HTTPS and healthchecks.
+# When INSTALL_BROWSER=1, also install Chromium, CJK fonts (avoid tofu boxes on
+# Chinese web pages) and the common shared libraries Chromium needs at runtime.
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
     curl \
+    && if [ "$INSTALL_BROWSER" = "1" ]; then \
+        apt-get install -y --no-install-recommends \
+            chromium \
+            fonts-noto-cjk \
+            fonts-dejavu-core \
+            libnss3 \
+            libnspr4 \
+            libatk1.0-0 \
+            libatk-bridge2.0-0 \
+            libcups2 \
+            libdrm2 \
+            libgbm1 \
+            libxkbcommon0 \
+            libxcomposite1 \
+            libxdamage1 \
+            libxfixes3 \
+            libxrandr2 \
+            libxss1 \
+            libxtst6 \
+            libxi6 \
+            libx11-6 \
+            libxcb1 \
+            libxext6 \
+            libpango-1.0-0 \
+            libcairo2 \
+            libasound2 \
+            libdbus-1-3 \
+            libexpat1 \
+            libglib2.0-0; \
+    fi \
     && rm -rf /var/lib/apt/lists/*
 WORKDIR /app
 

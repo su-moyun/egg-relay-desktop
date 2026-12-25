@@ -1,4 +1,5 @@
-import { request } from './client.ts'
+import { ApiError, getToken, request } from './client.ts'
+import { withBase } from '@/utils/basePath.ts'
 import type {
   Account,
   ImportCookiesRequest,
@@ -11,7 +12,58 @@ import type {
   CreatePresetRequest,
   SnapshotPresetRequest,
   ApplyPresetResponse,
+  EmbeddedBrowserStatus,
+  EmbeddedBrowserStartRequest,
+  EmbeddedBrowserKeepaliveRequest,
+  EmbeddedBrowserInput,
 } from '@/types'
+
+/** 内置浏览器的逻辑画布尺寸（后端 input 坐标基准） */
+export const EMBEDDED_BROWSER_CANVAS_WIDTH = 1280
+export const EMBEDDED_BROWSER_CANVAS_HEIGHT = 820
+
+const EMBEDDED_BROWSER_BASE = '/api/accounts/embedded-browser'
+
+/**
+ * 拉取内置浏览器当前画面（JPEG）。
+ * 走 withBase + Bearer 鉴权，因此直连与 `/upstream` 反向代理两种部署都能加载；
+ * 返回 blob object URL，调用方切换/卸载时必须 URL.revokeObjectURL 释放。
+ */
+export async function fetchEmbeddedBrowserScreenshot(): Promise<string> {
+  const headers = new Headers()
+  const token = getToken()
+  if (token) {
+    headers.set('Authorization', `Bearer ${token}`)
+  }
+  headers.set('Accept', 'image/jpeg')
+
+  const response = await fetch(
+    withBase(`${EMBEDDED_BROWSER_BASE}/screenshot?t=${Date.now()}`),
+    {
+      method: 'GET',
+      headers,
+      cache: 'no-store',
+    },
+  )
+
+  if (!response.ok) {
+    let detail = `截图获取失败 (${response.status})`
+    try {
+      const errJson = await response.json()
+      if (errJson && typeof errJson.detail === 'string') {
+        detail = errJson.detail
+      } else if (errJson && typeof errJson.error?.message === 'string') {
+        detail = errJson.error.message
+      }
+    } catch {
+      // ignore json parse error
+    }
+    throw new ApiError(response.status, detail)
+  }
+
+  const blob = await response.blob()
+  return URL.createObjectURL(blob)
+}
 
 export const accountsApi = {
   list(): Promise<Account[]> {
@@ -135,6 +187,45 @@ export const accountsApi = {
   applyPreset(id: string): Promise<ApplyPresetResponse> {
     return request<ApplyPresetResponse>(`/api/accounts/presets/${encodeURIComponent(id)}/apply`, {
       method: 'POST',
+    })
+  },
+
+  // ===== 内置浏览器自动登录 / 保活 =====
+
+  getEmbeddedBrowserStatus(): Promise<EmbeddedBrowserStatus> {
+    return request<EmbeddedBrowserStatus>(`${EMBEDDED_BROWSER_BASE}/status`)
+  },
+
+  startEmbeddedBrowser(req: EmbeddedBrowserStartRequest = {}): Promise<EmbeddedBrowserStatus> {
+    return request<EmbeddedBrowserStatus>(`${EMBEDDED_BROWSER_BASE}/start`, {
+      method: 'POST',
+      body: JSON.stringify(req),
+    })
+  },
+
+  stopEmbeddedBrowser(): Promise<EmbeddedBrowserStatus> {
+    return request<EmbeddedBrowserStatus>(`${EMBEDDED_BROWSER_BASE}/stop`, {
+      method: 'POST',
+    })
+  },
+
+  sendEmbeddedBrowserInput(input: EmbeddedBrowserInput): Promise<{ ok?: boolean } & Record<string, unknown>> {
+    return request<{ ok?: boolean } & Record<string, unknown>>(`${EMBEDDED_BROWSER_BASE}/input`, {
+      method: 'POST',
+      body: JSON.stringify(input),
+    })
+  },
+
+  syncEmbeddedBrowser(): Promise<EmbeddedBrowserStatus> {
+    return request<EmbeddedBrowserStatus>(`${EMBEDDED_BROWSER_BASE}/sync`, {
+      method: 'POST',
+    })
+  },
+
+  setEmbeddedBrowserKeepalive(req: EmbeddedBrowserKeepaliveRequest): Promise<EmbeddedBrowserStatus> {
+    return request<EmbeddedBrowserStatus>(`${EMBEDDED_BROWSER_BASE}/keepalive`, {
+      method: 'POST',
+      body: JSON.stringify(req),
     })
   },
 }

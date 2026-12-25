@@ -3,11 +3,14 @@ import { ref, computed, onMounted } from 'vue'
 import { useAccountsStore } from '@/stores/accounts.ts'
 import { useSystemStore } from '@/stores/system.ts'
 import { usePolling } from '@/composables/usePolling.ts'
-import type { AccountWithStats } from '@/types/accounts.ts'
+import { useToastStore } from '@/stores/toast.ts'
+import type { AccountWithStats, EmbeddedBrowserStatus, EmbeddedBrowserKeepaliveRequest } from '@/types/accounts.ts'
+import { accountsApi } from '@/api/accounts.ts'
 import Button from '@/components/ui/Button.vue'
 import AccountTable from '@/components/accounts/AccountTable.vue'
 import CookieImportModal from '@/components/modals/CookieImportModal.vue'
 import EditAccountModal from '@/components/modals/EditAccountModal.vue'
+import EmbeddedBrowserModal from '@/components/modals/EmbeddedBrowserModal.vue'
 import {
   Plus,
   RotateCcw,
@@ -18,9 +21,12 @@ import {
   Folder,
   Check,
   Puzzle,
+  Monitor,
+  Timer,
 } from 'lucide-vue-next'
 const accountsStore = useAccountsStore()
 const systemStore = useSystemStore()
+const toast = useToastStore()
 
 const importModalOpen = ref(false)
 const editModalOpen = ref(false)
@@ -30,16 +36,103 @@ const snapshotName = ref('')
 const snapshotDesc = ref('')
 const selectedGroup = ref<string>('ALL')
 
+const browserModalOpen = ref(false)
+const browserStatus = ref<EmbeddedBrowserStatus | null>(null)
+const savingBrowserKeepalive = ref(false)
+
+async function loadBrowserStatus() {
+  try {
+    browserStatus.value = await accountsApi.getEmbeddedBrowserStatus()
+  } catch {
+    // 后端未提供或暂不可用时保留上次状态
+  }
+}
+
 async function loadData() {
   await Promise.all([
     accountsStore.fetchAll(),
     accountsStore.fetchPresets(),
     accountsStore.fetchGroups(),
+    loadBrowserStatus(),
   ])
 }
 
 onMounted(loadData)
 usePolling(loadData, 8000)
+
+const browserBadge = computed<{ label: string; cls: string; dot: string }>(() => {
+  const s = browserStatus.value
+  if (!s || !s.available) {
+    return {
+      label: '未配置',
+      cls: 'bg-gray-50 text-gray-600 border-gray-200',
+      dot: 'bg-gray-400',
+    }
+  }
+  if (s.needs_manual_login || s.phase === 'needs_manual_login' || s.phase === 'error') {
+    return {
+      label: '需重新登录',
+      cls: 'bg-amber-50 text-amber-800 border-amber-200',
+      dot: 'bg-amber-500',
+    }
+  }
+  if (s.keepalive_enabled) {
+    return {
+      label: '已启用保活',
+      cls: 'bg-emerald-50 text-emerald-700 border-emerald-200',
+      dot: 'bg-emerald-500',
+    }
+  }
+  return {
+    label: '未配置',
+    cls: 'bg-gray-50 text-gray-600 border-gray-200',
+    dot: 'bg-gray-400',
+  }
+})
+
+const browserIntervalOptions = computed<number[]>(() => {
+  const base = [60, 90, 120]
+  const cur = browserStatus.value?.keepalive_interval_minutes
+  if (cur && !base.includes(cur)) {
+    return [...base, cur].sort((a, b) => a - b)
+  }
+  return base
+})
+
+async function updateBrowserKeepalive(patch: EmbeddedBrowserKeepaliveRequest) {
+  savingBrowserKeepalive.value = true
+  try {
+    browserStatus.value = await accountsApi.setEmbeddedBrowserKeepalive(patch)
+    if (patch.enabled === true) {
+      toast.success('已开启内置浏览器后台保活')
+    } else if (patch.enabled === false) {
+      toast.success('已关闭内置浏览器后台保活')
+    } else if (patch.interval_minutes) {
+      toast.success(`保活周期已更新为 ${patch.interval_minutes} 分钟`)
+    }
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : '更新保活设置失败'
+    toast.error(msg)
+    await loadBrowserStatus()
+  } finally {
+    savingBrowserKeepalive.value = false
+  }
+}
+
+function handleBrowserKeepaliveToggle(ev: Event) {
+  const checked = (ev.target as HTMLInputElement).checked
+  void updateBrowserKeepalive({ enabled: checked })
+}
+
+function handleBrowserIntervalChange(ev: Event) {
+  const minutes = Number((ev.target as HTMLSelectElement).value)
+  if (!Number.isFinite(minutes) || minutes <= 0) return
+  void updateBrowserKeepalive({ interval_minutes: minutes })
+}
+
+async function handleBrowserSynced() {
+  await Promise.all([accountsStore.fetchAll(), loadBrowserStatus()])
+}
 
 const allGroups = computed(() => {
   const set = new Set<string>()
@@ -129,6 +222,16 @@ async function handleDeletePreset(presetId: string, name: string) {
         </Button>
 
         <Button
+          variant="secondary"
+          size="md"
+          title="一键拉起本机独立浏览器或无头 VPS 远程画面内嵌登录 Google AI Studio"
+          @click="browserModalOpen = true"
+        >
+          <Monitor class="w-4 h-4" />
+          <span>内置浏览器登录</span>
+        </Button>
+
+        <Button
           variant="primary"
           size="md"
           @click="importModalOpen = true"
@@ -139,18 +242,107 @@ async function handleDeletePreset(presetId: string, name: string) {
       </div>
     </div>
 
-    <!-- Edge Extension Cookie Sync Hint -->
-    <div class="flex items-start gap-2.5 rounded-xl border border-sky-200/80 bg-sky-50/70 px-3.5 py-2.5 text-xs leading-relaxed text-sky-900">
-      <Puzzle class="w-3.5 h-3.5 text-sky-600 shrink-0 mt-0.5" />
-      <div>
-        <span class="font-semibold">Edge 扩展自动同步 Cookie：</span>
-        在 Edge
-        <code class="px-1 py-0.5 rounded bg-sky-100/80 font-mono text-[11px]">edge://extensions</code>
-        开启开发者模式后，加载仓库
-        <code class="px-1 py-0.5 rounded bg-sky-100/80 font-mono text-[11px]">extension/edge-cookie-sync</code>
-        即可自动探测导入包含
-        <code class="px-1 py-0.5 rounded bg-sky-100/80 font-mono text-[11px]">HttpOnly</code>
-        的 Cookie 并后台保活。
+    <!-- Embedded Browser Auto Login & Keepalive + Edge Extension Sync -->
+    <div class="rounded-xl border border-sky-200/80 bg-white shadow-2xs overflow-hidden">
+      <!-- 顶部：双模式说明 + 状态标签 -->
+      <div class="flex flex-col sm:flex-row sm:items-start justify-between gap-3 px-3.5 py-3 bg-sky-50/70 border-b border-sky-100">
+        <div class="flex items-start gap-2.5 min-w-0">
+          <Monitor class="w-4 h-4 text-sky-600 shrink-0 mt-0.5" />
+          <div class="text-xs leading-relaxed text-sky-900 min-w-0">
+            <div class="flex items-center gap-2 flex-wrap">
+              <span class="font-semibold">内置浏览器自动登录与保活 + Edge 扩展同步</span>
+              <span
+                class="inline-flex items-center gap-1 px-2 py-0.5 rounded-full border text-[11px] font-medium"
+                :class="browserBadge.cls"
+              >
+                <span class="w-1.5 h-1.5 rounded-full" :class="browserBadge.dot" />
+                <span>{{ browserBadge.label }}</span>
+              </span>
+              <span
+                v-if="browserStatus?.running"
+                class="inline-flex items-center gap-1 px-2 py-0.5 rounded-full border border-sky-200 bg-white text-[11px] font-medium text-sky-700"
+              >
+                浏览器运行中
+              </span>
+            </div>
+            <p class="mt-1 text-sky-800/90">
+              支持一键拉起<strong>本机独立浏览器</strong>，或无头 VPS 的<strong>远程画面内嵌登录</strong>
+              Google AI Studio，并基于<strong>同 IP + 持久化 Profile</strong> 后台自动保活重拉；无桌面服务器也无需安装 VNC。
+            </p>
+          </div>
+        </div>
+        <Button
+          variant="secondary"
+          size="sm"
+          class="shrink-0"
+          @click="browserModalOpen = true"
+        >
+          <Monitor class="w-3.5 h-3.5" />
+          <span>打开内置浏览器</span>
+        </Button>
+      </div>
+
+      <!-- 中部：保活开关 / 周期 / 同步状态 -->
+      <div class="flex flex-wrap items-center gap-2.5 px-3.5 py-2.5 border-b border-sky-100/70 text-xs text-gray-700">
+        <label class="inline-flex items-center gap-1.5 select-none cursor-pointer">
+          <input
+            type="checkbox"
+            class="rounded text-brand-600 focus:ring-brand-500 focus:ring-offset-0"
+            :checked="browserStatus?.keepalive_enabled === true"
+            :disabled="!browserStatus?.available || savingBrowserKeepalive"
+            @change="handleBrowserKeepaliveToggle"
+          >
+          <Timer class="w-3.5 h-3.5 text-gray-500" />
+          <span>后台自动保活</span>
+        </label>
+
+        <select
+          :value="browserStatus?.keepalive_interval_minutes || 90"
+          :disabled="!browserStatus?.available || savingBrowserKeepalive"
+          class="px-2 py-1 text-xs bg-white border border-gray-200 rounded-lg outline-none focus:border-brand-500 focus:ring-2 focus:ring-brand-500/20 disabled:opacity-60"
+          title="保活周期"
+          @change="handleBrowserIntervalChange"
+        >
+          <option
+            v-for="m in browserIntervalOptions"
+            :key="m"
+            :value="m"
+          >
+            每 {{ m }} 分钟
+          </option>
+        </select>
+
+        <span class="text-gray-400">
+          {{ browserStatus?.browser_name || '未检测到可用浏览器' }}
+        </span>
+        <span
+          v-if="browserStatus?.cookie_count"
+          class="text-gray-500"
+        >
+          · 已采集 {{ browserStatus.cookie_count }} 个 Cookie
+        </span>
+        <span
+          v-if="browserStatus?.last_error"
+          class="text-rose-600 truncate max-w-full sm:max-w-xs"
+          :title="browserStatus.last_error"
+        >
+          · {{ browserStatus.last_error }}
+        </span>
+      </div>
+
+      <!-- 底部：保留 Edge 扩展提示 -->
+      <div class="flex items-start gap-2.5 px-3.5 py-2.5 text-xs leading-relaxed text-sky-900">
+        <Puzzle class="w-3.5 h-3.5 text-sky-600 shrink-0 mt-0.5" />
+        <div>
+          <span class="font-semibold">Edge 扩展自动同步 Cookie：</span>
+          在 Edge
+          <code class="px-1 py-0.5 rounded bg-sky-100/80 font-mono text-[11px]">edge://extensions</code>
+          开启开发者模式后，加载仓库
+          <code class="px-1 py-0.5 rounded bg-sky-100/80 font-mono text-[11px]">extension/edge-cookie-sync</code>
+          即可自动探测导入包含
+          <code class="px-1 py-0.5 rounded bg-sky-100/80 font-mono text-[11px]">HttpOnly</code>
+          的 Cookie 并后台保活。
+        </div>
       </div>
     </div>
 
@@ -299,6 +491,12 @@ async function handleDeletePreset(presetId: string, name: string) {
 
     <!-- Cookie Import Modal -->
     <CookieImportModal v-model="importModalOpen" />
+
+    <!-- Embedded Browser Login & Keepalive Modal -->
+    <EmbeddedBrowserModal
+      v-model="browserModalOpen"
+      @synced="handleBrowserSynced"
+    />
 
     <!-- Edit Account Name Modal -->
     <EditAccountModal

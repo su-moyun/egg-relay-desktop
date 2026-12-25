@@ -29,6 +29,13 @@ cp .env.example .env
 docker compose up -d --build
 ```
 
+> **Docker 内使用内置浏览器远程登录（可选）**：默认镜像不包含浏览器（`INSTALL_BROWSER=0`，保持轻量快速构建）。如需在 Docker / VPS 中直接使用「内置浏览器登录」的网页远程交互画布，请在构建 `aistudio-api` 时传入 `--build-arg INSTALL_BROWSER=1`（自动安装 Chromium、中文字体 `fonts-noto-cjk` 与常用共享库）：
+> ```bash
+> docker compose build --build-arg INSTALL_BROWSER=1 aistudio-api
+> docker compose up -d
+> ```
+> 原生部署或容器内已有可用浏览器时，也可直接通过 `AISTUDIO_BROWSER_EXECUTABLE` 指定浏览器可执行文件路径。
+
 > 后续更新：可在管理台 `/admin → 系统概览 → 版本与仓库更新` 一键检查并拉取，或执行 `git pull && docker compose up -d --build` 重建容器（详见下方「版本更新」）。
 
 启动完成后：
@@ -38,6 +45,7 @@ docker compose up -d --build
      - 左侧 **「中转管理」**：创建分发给朋友的 `sk-...` 密钥、配置每模型调用配额、查看 7 周期日志、生成 `*.trycloudflare.com` 临时公网地址或切换固定前缀；
      - 左侧 **「本地反代 (`aistudio-api`)」**：直接内嵌操作账号池与 Cookie、模型额度总量、系统与模型配置、独立上游与请求明细（配置了 `AISTUDIO_WEB_PASSWORD` 时自动免密联通；若首次使用 Docker Compose 留空了 `.env`，可先查看 `aistudio-api/data/.web_password` 并建议在「系统与模型配置 → API 密钥管理」新建一条仅用于推理的 Key 填入 `.env` 的 `GATEWAY_UPSTREAM_API_KEY` 实现权限隔离；`start.sh` 启动原生一体包时会自动隔离生成两套随机凭据）。也支持单独打开 `http://127.0.0.1:8080`，侧栏底部带有一键跳转回 Egg Relay 的入口。
 2. **导入 Google AI Studio 账号 Cookie**：
+   - **内置浏览器登录（本机弹窗 / VPS 网页远程画布，推荐长期运行）**：在统一控制台「本地反代 (`aistudio-api`) → 账号池与 Cookie → 账号管理 → 内置浏览器登录」一键启动**内置隔离浏览器**（使用独立持久化 `browser_profile/default`，不污染日常浏览器）：本机有桌面环境（Windows / macOS / Linux 桌面）会自动弹出独立浏览器窗口，登录后自动探测入库；无桌面环境（Linux VPS / Docker）自动以 `--headless=new` + 网页交互远程画布运行，直接在网页里点击、输入账号密码即可登录并入库，无需安装 VNC / 桌面环境（需宿主机装有 Chrome / Edge / Chromium 或 Playwright Chromium，或通过 `AISTUDIO_BROWSER_EXECUTABLE` 指定）。同时默认开启**内置浏览器后台保活**（90 分钟周期，存在 429 冷却时自动跳过以免误清冷却），同服务器 / 同 IP 下自动检测号池为空或 `session_expired`，复用持久化 Profile 静默刷新并重拉最新 Cookie，解决跨 IP / 长期运行 Cookie 失效问题。
    - 在本地浏览器安装仓库自带 Edge 扩展 **`extension/edge-cookie-sync/`**（开启 Edge 开发者模式 →「加载解压缩的扩展」），即可全自动获取并同步 Google AI Studio 登录 Cookie（含 `HttpOnly` 凭据）；也可在统一控制台「本地反代 → 账号池与 Cookie」中手动粘贴 Cookie JSON。
    - **导入校验与等级探测修复**：手动导入会**强制检查核心 `HttpOnly` 登录凭据**（会话 `__Secure-1PSID`/`SID` 与签名 `SAPISID` 等，缺任一即直接返回明确中文错误并拒绝导入，避免导入“空壳账号”后被误判为 `Free`）；导入完成若订阅等级探测失败会弹出黄色警告并保留 `Free` 占位提示（不再静默成功）；在账号列表点击**等级胶囊**重新探测时，鉴权失败/网络异常会直接返回明确中文错误提示（例如提示 Cookie 失效或缺少 `HttpOnly` 核心凭据、检查代理连通性），**不再误报为 `Free`**。
 
@@ -119,7 +127,10 @@ git pull && docker compose up -d --build
 3. **Edge Cookie 全自动同步扩展 (`extension/edge-cookie-sync/`)**：
    - 读取 `HttpOnly` 关键 Cookie，支持多账号探测导入、静默刷新与 90 分钟无冷却预保活。
    - 手动导入同样强制校验核心 `HttpOnly` 凭据（会话 + 签名 Cookie），缺凭据直接拒绝并给出中文原因；点击账号等级胶囊重探失败会返回明确中文错误提示（如 Cookie 失效/缺少 `HttpOnly` 核心凭据/代理不可达），不再误报为 `Free`。
-4. **混合组网与 InstaBox 持续保活 / 定时重启 (`keeper/` & `scripts/`)**：
+4. **内置浏览器自动登录与保活（独立 Profile `browser_profile/default`）**：
+   - 在 Web 控制台 / 统一管理台「账号池与 Cookie (`aistudio-api`) → 账号管理 → 内置浏览器登录」一键启动**独立隔离浏览器**（独立 `browser_profile/default`，不污染日常浏览器）：本机有桌面环境自动弹出独立窗口，登录即自动探测入库；无桌面环境（Linux VPS / Docker）自动以 `--headless=new` + **网页交互远程画布**运行，直接在网页内点击、输入账号密码完成登录并入库，无需 VNC / 桌面环境（需宿主机已装 Chrome / Edge / Chromium、Playwright Chromium，或通过 `AISTUDIO_BROWSER_EXECUTABLE` 指定）；
+   - 默认开启**后台保活**（90 分钟周期，存在 429 冷却时自动跳过以免误清冷却）：同服务器 / 同 IP 下后台自动检测号池为空或 `session_expired`，复用持久化 Profile 静默刷新并重拉最新 Cookie，解决跨 IP / 长期运行 Cookie 失效问题；Docker 构建可选 `--build-arg INSTALL_BROWSER=1` 内置 Chromium 与中文字体（`fonts-noto-cjk`），默认 `INSTALL_BROWSER=0` 保持轻量。
+5. **混合组网与 InstaBox 持续保活 / 定时重启 (`keeper/` & `scripts/`)**：
    - `keeper/ts_forward.py`：用户态异步端口转发（默认 `TS_FORWARD_HOST=auto` 自动识别 Tailscale IPv4，无需管理员权限）；
    - `keeper/instabox_scheduler.py` / `keeper/instabox_keepalive.py`：**InstaBox 自动保活（默认关闭：`INSTABOX_SCHEDULER_ENABLED=0`）**：可在 `.env` 或 `/admin → 入口与朋友地址` 按需开启，开启后通过 `INSTABOX_KEEPALIVE_MODE` 选择三种模式：1) **持续保活 `keepalive`**（`keeper/instabox_keepalive.py`）：每 10 分钟（`KEEPALIVE_PING_INTERVAL=600`）探活 + 公网心跳，专门解决 InstaBox 免费版 **30 分钟无活动自动休眠**，并在接近 480 分钟（8 小时）运行上限前自动 `pause -> resume -> start.sh` 续期；2) **每日固定时刻重启 `times`**（默认）：每 6 小时四次（`00:00,06:00,12:00,18:00`）；3) **固定间隔重启 `interval`**：如 `6h`。**注意**：容器自身无法唤醒暂停中的自己，若要在 8h 运行上限/冷却到期后自动拉起，需由 Windows（`scripts/windows/start-relay.ps1`）或外部主机运行 `keeper/instabox_keepalive.py`；同时请留意免费套餐 8 小时运行上限、5~135 分钟渐进冷却及官方服务条款第 `2(e)(ii)` 条注意事项，如需 7×24 稳定在线建议使用自有 VPS 或付费套餐。
 
