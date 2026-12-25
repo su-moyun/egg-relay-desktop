@@ -44,6 +44,7 @@ from .config_init import (
     normalize_appearance,
     normalize_cloudflared_protocol,
     normalize_cloudflared_proxy_mode,
+    normalize_webview_proactive_refresh_minutes,
     save_desktop_settings,
 )
 from .constants import APP_NAME, APP_SLUG, APP_VERSION
@@ -70,6 +71,7 @@ from .proxy import (
     test_google_connectivity,
 )
 from .supervisor import RelaySupervisor, find_free_port, inspect_quick_tunnel_log
+from .webview_keepalive import WebViewKeepaliveManager
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -217,6 +219,7 @@ def build_desktop_log_paths(paths: AppPaths) -> dict[str, str]:
     return {
         "logs_dir": str(paths.logs_dir),
         "desktop_log": str(paths.logs_dir / "desktop.log"),
+        "login_window_log": str(paths.logs_dir / "login-window.log"),
         "supervisor_log": str(paths.logs_dir / "supervisor.log"),
         "gateway_log": str(paths.logs_dir / "gateway.log"),
         "aistudio_log": str(paths.logs_dir / "aistudio-api.log"),
@@ -242,6 +245,12 @@ def resolve_error_log_path(
     code = str(error_code or "").lower()
     cat = str(category or "").lower()
     log_map = build_desktop_log_paths(paths)
+    if (
+        cat == "keepalive"
+        or code in ("keepalive_error", "keepalive_sync_error")
+        or any(kw in text for kw in ("login-window", "keepalive", "保活", "重拉", "内置浏览器"))
+    ):
+        return log_map["login_window_log"]
     if any(
         kw in text
         for kw in ("named-gw", "cf_tunnel", "fixed-domain", "固定域名")
@@ -522,6 +531,7 @@ def build_diagnostic_report(
         ("cloudflared/named-gw.log", paths.cloudflared_dir / "named-gw.log", 120),
         ("logs/gateway.log", paths.logs_dir / "gateway.log", 120),
         ("logs/aistudio-api.log", paths.logs_dir / "aistudio-api.log", 120),
+        ("logs/login-window.log", paths.logs_dir / "login-window.log", 120),
         ("logs/supervisor.log", paths.logs_dir / "supervisor.log", 120),
         ("logs/desktop.log", paths.logs_dir / "desktop.log", 120),
     ]
@@ -659,6 +669,8 @@ class HubServer:
         on_activate: Callable[[], None] | None = None,
         on_request_exit: Callable[[], None] | None = None,
         updater: UpdateManager | Any | None = None,
+        keepalive: WebViewKeepaliveManager | Any | None = None,
+        keepalive_poll_interval: float = 60.0,
         login_poll_interval: float = 2.0,
     ) -> None:
         self.paths = paths or resolve_app_paths()
@@ -683,6 +695,7 @@ class HubServer:
         self.login_poll_interval = float(login_poll_interval)
 
         self._login_gate = threading.Lock()
+        self._webview_profile_lock = threading.Lock()
         self._state_lock = threading.RLock()
         self._login_state: dict[str, Any] = {
             "status": "idle",
@@ -698,6 +711,18 @@ class HubServer:
         }
         self._login_thread: threading.Thread | None = None
         self._active_capture: EdgeCdpCapture | None = None
+        self._keepalive: WebViewKeepaliveManager | Any = keepalive or WebViewKeepaliveManager(
+            self.paths,
+            settings_getter=self._current_settings,
+            ai_base_getter=self._ai_base_url,
+            web_password_getter=self._web_password,
+            proxy_getter=self._effective_proxy_or_none,
+            status_getter=self._runtime_status,
+            login_lock=self._webview_profile_lock,
+            is_interactive_login_active=lambda: bool(self._login_gate.locked()),
+            launch_fn=lambda *a, **kw: launch_login_window(*a, **kw),
+            poll_interval=float(keepalive_poll_interval),
+        )
 
         self._server: uvicorn.Server | None = None
         self._thread: threading.Thread | None = None
@@ -980,6 +1005,7 @@ class HubServer:
             "appearance": _public_appearance(getattr(settings, "appearance", None)),
             "update": self._updater.snapshot(),
             "login": self.login_status(),
+            "webview_keepalive": self._keepalive.snapshot(),
             "errors": errors,
         }
 
@@ -1182,6 +1208,14 @@ class HubServer:
                 message_text = humanize_error(
                     raw_message, category="login", context="登录采集失败"
                 )
+        if mode == "webview" and bool(result.get("ok")):
+            recorder = getattr(self._keepalive, "record_interactive_login_success", None)
+            if callable(recorder):
+                with contextlib.suppress(Exception):
+                    recorder(
+                        [a for a in accounts if isinstance(a, Mapping)],
+                        int(result.get("imported_count") or len(accounts)),
+                    )
         with self._state_lock:
             self._login_state.update(
                 {
@@ -1216,6 +1250,10 @@ class HubServer:
         busy = self._begin_login("webview")
         if busy is not None:
             return busy
+        canceller = getattr(self._keepalive, "cancel_active_run", None)
+        if callable(canceller):
+            with contextlib.suppress(Exception):
+                canceller()
         ai_base = self._ai_base_url()
         password = self._web_password()
         proxy = self._effective_proxy_or_none()
@@ -1223,6 +1261,7 @@ class HubServer:
 
         def _worker() -> None:
             result: dict[str, Any]
+            acquired_profile = self._webview_profile_lock.acquire(timeout=5.0)
             try:
                 result = launch_login_window(
                     self.paths,
@@ -1244,6 +1283,10 @@ class HubServer:
                     "imported_count": 0,
                     "cookie_count": 0,
                 }
+            finally:
+                if acquired_profile:
+                    with contextlib.suppress(RuntimeError):
+                        self._webview_profile_lock.release()
             self._finish_login("webview", result)
 
         thread = threading.Thread(
@@ -1333,6 +1376,65 @@ class HubServer:
             "message": "已启动独立 Edge 自动登录，请在打开的浏览器中登录 Google AI Studio",
             "state": self.login_status(),
         }
+
+    def save_webview_keepalive_config(
+        self, body: Mapping[str, Any]
+    ) -> dict[str, Any]:
+        """Persist embedded WebView2 keepalive toggle and proactive refresh period."""
+        with self._state_lock:
+            current = self._current_settings()
+            settings = DesktopSettings.from_dict(current.to_dict())
+            if "webview_keepalive_enabled" in body:
+                raw_enabled = body.get("webview_keepalive_enabled")
+            elif "enabled" in body:
+                raw_enabled = body.get("enabled")
+            else:
+                raw_enabled = settings.webview_keepalive_enabled
+            if isinstance(raw_enabled, str):
+                enabled = raw_enabled.strip().lower() not in ("0", "false", "no", "off", "")
+            else:
+                enabled = bool(raw_enabled)
+
+            if "webview_proactive_refresh_minutes" in body:
+                raw_minutes = body.get("webview_proactive_refresh_minutes")
+            elif "proactive_refresh_minutes" in body:
+                raw_minutes = body.get("proactive_refresh_minutes")
+            else:
+                raw_minutes = settings.webview_proactive_refresh_minutes
+            minutes = normalize_webview_proactive_refresh_minutes(raw_minutes)
+
+            settings.webview_keepalive_enabled = enabled
+            settings.webview_proactive_refresh_minutes = minutes
+            settings = settings.normalized()
+            save_desktop_settings(self.paths, settings)
+            self._settings = settings
+            sup_settings = getattr(self.supervisor, "settings", None)
+            if isinstance(sup_settings, DesktopSettings):
+                sup_settings.webview_keepalive_enabled = settings.webview_keepalive_enabled
+                sup_settings.webview_proactive_refresh_minutes = (
+                    settings.webview_proactive_refresh_minutes
+                )
+        snap = self._keepalive.snapshot()
+        return {
+            "ok": True,
+            "webview_keepalive": snap,
+            "webview_keepalive_enabled": settings.webview_keepalive_enabled,
+            "webview_proactive_refresh_minutes": settings.webview_proactive_refresh_minutes,
+            "message": (
+                f"已保存内置浏览器保活设置（每 {settings.webview_proactive_refresh_minutes} 分钟无冷却预刷新）"
+                if settings.webview_keepalive_enabled
+                else "已关闭内置浏览器自动保活同步"
+            ),
+        }
+
+    def trigger_webview_keepalive_sync(self) -> dict[str, Any]:
+        """Execute an immediate background silent WebView2 cookie pull."""
+        result = self._keepalive.run_once(trigger="manual", force=True)
+        payload = dict(result)
+        payload["webview_keepalive"] = result.get("state") or self._keepalive.snapshot()
+        payload.setdefault("log_path", str(self.paths.logs_dir / "login-window.log"))
+        payload.setdefault("logs_dir", str(self.paths.logs_dir))
+        return payload
 
     # ------------------------------------------------------------------ import / tunnel / keys
 
@@ -1932,6 +2034,8 @@ class HubServer:
         "wizard_error": "desktop",
         "activate_error": "desktop",
         "appearance_error": "desktop",
+        "keepalive_error": "keepalive",
+        "keepalive_sync_error": "keepalive",
     }
 
     def _json_error(
@@ -2152,6 +2256,40 @@ class HubServer:
         @app.get("/api/desktop/login/status")
         async def _login_status() -> Any:
             return self.login_status()
+
+        @app.post("/api/desktop/webview-keepalive/config")
+        async def _webview_keepalive_config(request: Request) -> Any:
+            try:
+                body = await self._read_json(request)
+            except ValueError as exc:
+                return self._json_error(exc, category="keepalive", error="keepalive_error")
+            try:
+                return await run_in_threadpool(self.save_webview_keepalive_config, body)
+            except ValueError as exc:
+                return self._json_error(exc, category="keepalive", error="keepalive_error")
+            except Exception as exc:  # noqa: BLE001
+                return self._json_error(
+                    exc,
+                    status_code=500,
+                    error="keepalive_error",
+                    context="保存内置浏览器保活设置失败",
+                )
+
+        @app.post("/api/desktop/webview-keepalive/sync")
+        async def _webview_keepalive_sync() -> Any:
+            try:
+                result = await run_in_threadpool(self.trigger_webview_keepalive_sync)
+            except Exception as exc:  # noqa: BLE001
+                return self._json_error(
+                    exc,
+                    status_code=500,
+                    error="keepalive_sync_error",
+                    context="后台重拉 Cookie 失败",
+                )
+            if not result.get("ok"):
+                status_code = 409 if result.get("busy") else 400
+                return JSONResponse(result, status_code=status_code)
+            return result
 
         @app.post("/api/desktop/accounts/import-json")
         async def _import_json(request: Request) -> Any:
@@ -2576,6 +2714,10 @@ class HubServer:
                 with httpx.Client(trust_env=False, timeout=0.6) as client:
                     response = client.get(f"{self.base_url}/health")
                 if response.status_code == 200:
+                    starter = getattr(self._keepalive, "start", None)
+                    if callable(starter):
+                        with contextlib.suppress(Exception):
+                            starter()
                     return
             except httpx.HTTPError:
                 pass
@@ -2585,6 +2727,10 @@ class HubServer:
 
     def stop(self, timeout: float = 8.0) -> None:
         """Signal Uvicorn to exit and join the thread; close owned guard."""
+        stopper = getattr(self._keepalive, "stop", None)
+        if callable(stopper):
+            with contextlib.suppress(Exception):
+                stopper()
         server = self._server
         thread = self._thread
         self._server = None
@@ -2782,6 +2928,17 @@ h1 { font-size: 22px; margin: 0; letter-spacing: .3px; }
 .progress { margin-top: 12px; padding: 11px 13px; border-radius: 10px; background: var(--soft); font-size: 13.5px; line-height: 1.5; }
 .progress.running { border-left: 3px solid var(--primary); }
 .progress.err { background: rgba(220, 38, 38, .12); color: var(--err); border-left: 3px solid var(--err); }
+.keepalive-box { margin-top: 14px; padding: 12px 14px; border: 1px solid var(--border); border-radius: 11px; background: var(--soft); }
+.keepalive-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; margin-bottom: 8px; }
+.keepalive-head b { font-size: 13.5px; }
+.keepalive-controls { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.keepalive-controls label.chk-row { font-size: 13px; color: var(--text); }
+.keepalive-period { display: inline-flex; align-items: center; gap: 6px; font-size: 12.5px; color: var(--muted); }
+.keepalive-period input { width: 76px; margin-top: 0; padding: 5px 8px; }
+.keepalive-status { margin-top: 9px; padding: 8px 10px; border-radius: 8px; background: var(--card); border: 1px solid var(--border); font-size: 12.5px; line-height: 1.5; }
+.keepalive-status.warn { border-color: rgba(217, 119, 6, .4); background: rgba(217, 119, 6, .09); color: var(--warn); }
+.keepalive-status.err { border-color: rgba(220, 38, 38, .35); background: rgba(220, 38, 38, .10); color: var(--err); }
+.keepalive-note { margin-top: 7px; font-size: 12px; color: var(--muted); line-height: 1.45; }
 .hidden { display: none !important; }
 details.manual { margin-top: 14px; border-top: 1px dashed var(--border); padding-top: 12px; }
 details.manual summary { cursor: pointer; color: var(--muted); font-size: 13px; }
@@ -2984,6 +3141,27 @@ window.__INITIAL_APPEARANCE__ = /*__INITIAL_APPEARANCE__*/{};
         <button class="btn" id="btn-login-edge" onclick="startLogin('edge')">添加 Google 账号（Edge 自动导入）</button>
       </div>
       <div id="login-progress" class="progress hidden"></div>
+      <div id="keepalive-panel" class="keepalive-box">
+        <div class="keepalive-head">
+          <b>内置浏览器自动保活同步</b>
+          <span id="keepalive-status-tag" class="tag">待初始化</span>
+        </div>
+        <div class="keepalive-controls">
+          <label class="chk-row">
+            <input type="checkbox" id="keepalive-enabled" checked>
+            <span>启用后台巡检、无冷却定期预刷新与掉线自动重拉</span>
+          </label>
+          <label class="keepalive-period" for="keepalive-minutes">
+            <span>预刷新周期</span>
+            <input id="keepalive-minutes" type="number" min="30" max="720" value="90">
+            <span>分钟</span>
+          </label>
+          <button type="button" class="btn sm" id="btn-keepalive-save" onclick="saveKeepaliveConfig()">保存设置</button>
+          <button type="button" class="btn sm primary" id="btn-keepalive-sync" onclick="syncKeepaliveNow()">立即后台重拉 Cookie</button>
+        </div>
+        <div id="keepalive-status-box" class="keepalive-status">首次完成「内嵌登录」后自动开启后台保活巡检。</div>
+        <div class="keepalive-note">同时兼容内置浏览器自动保活与独立 Edge / 浏览器扩展同步，互不冲突；冷却期将自动跳过定期预刷新，掉线或登出时绝不打扰弹窗。</div>
+      </div>
       <details class="manual">
         <summary>手动粘贴 Cookie JSON（备用方式）</summary>
         <textarea id="cookie-json" rows="5" placeholder="粘贴 Cookie-Editor 导出的 JSON 数组，例如：[{&quot;name&quot;:&quot;SID&quot;,&quot;value&quot;:&quot;...&quot;}]"></textarea>
@@ -3219,6 +3397,9 @@ function resolveErrorLogPath(message, explicitPath, category) {
   }
   if (cat === "aistudio" || cat === "proxy" || /aistudio|cookie|代理|测通/.test(text)) {
     return paths.aistudio_log || paths.logs_dir || "";
+  }
+  if (cat === "keepalive" || /login-window|keepalive|保活|重拉|内置浏览器/.test(text)) {
+    return paths.login_window_log || paths.desktop_log || paths.logs_dir || "";
   }
   if (cat === "login" || /登录|webview|edge/.test(text)) {
     return paths.desktop_log || paths.logs_dir || "";
@@ -3633,6 +3814,8 @@ function renderState(data) {
       }).join("")
     : '<div class="empty">还没有导入 Google 账号，请点击下方按钮登录添加。</div>';
 
+  renderWebviewKeepalive(data.webview_keepalive);
+
   const keys = Array.isArray(data.api_keys) ? data.api_keys : [];
   renderKeys(keys);
   renderQuickLocalConnect(data, keys);
@@ -3811,6 +3994,154 @@ async function importJson() {
     await refreshState();
   } catch (err) {
     showErrorToast(err, "aistudio");
+  }
+}
+
+function formatKeepaliveTime(epochSec) {
+  const ts = Number(epochSec || 0);
+  if (!ts || !isFinite(ts)) { return ""; }
+  try {
+    return new Date(ts * 1000).toLocaleString();
+  } catch (e) {
+    return "";
+  }
+}
+
+function renderWebviewKeepalive(ka) {
+  const box = $("keepalive-status-box");
+  const tag = $("keepalive-status-tag");
+  if (!box || !tag || !ka) { return; }
+
+  const enabledChk = $("keepalive-enabled");
+  const minInput = $("keepalive-minutes");
+  const serverEnabled = Boolean(ka.enabled);
+  const serverMinutes = Number(ka.proactive_refresh_minutes || 90);
+  if (enabledChk && pageState.lastKeepaliveEnabled !== serverEnabled) {
+    enabledChk.checked = serverEnabled;
+    pageState.lastKeepaliveEnabled = serverEnabled;
+  }
+  if (minInput && pageState.lastKeepaliveMinutes !== serverMinutes) {
+    minInput.value = String(serverMinutes);
+    pageState.lastKeepaliveMinutes = serverMinutes;
+  }
+
+  const syncBtn = $("btn-keepalive-sync");
+  if (syncBtn) {
+    syncBtn.disabled = Boolean(ka.running || (pageState.login && pageState.login.running));
+    syncBtn.textContent = ka.running ? "后台重拉中..." : "立即后台重拉 Cookie";
+  }
+
+  box.className = "keepalive-status";
+  box.onclick = null;
+  box.title = "";
+  box.innerHTML = "";
+
+  const timeText = formatKeepaliveTime(ka.last_sync_at);
+  const logPathHint = ka.log_path || ((pageState.data && pageState.data.paths && pageState.data.paths.login_window_log) || "");
+
+  if (ka.running) {
+    tag.className = "tag info";
+    tag.textContent = "后台同步中";
+    box.textContent = "正在静默刷新并重拉内置浏览器 Cookie，请稍候...";
+    return;
+  }
+
+  if (ka.needs_manual_login) {
+    tag.className = "tag warn";
+    tag.textContent = "需要重新登录";
+    box.className = "keepalive-status warn";
+    const errText = humanizeClientError(ka.last_sync_error || ka.last_sync_message || "内置浏览器 Google 登录态已退出");
+    const msgNode = document.createElement("div");
+    msgNode.textContent = errText + (timeText ? "（检测时间：" + timeText + "）" : "");
+    box.appendChild(msgNode);
+    const lp = bindCopyableError(box, errText, logPathHint, "keepalive");
+    if (lp) {
+      const hint = document.createElement("span");
+      hint.className = "err-copy-hint";
+      hint.textContent = "点击直接复制日志路径：" + lp;
+      box.appendChild(hint);
+    }
+    appendDiagnosticMiniButtons(box, errText, lp);
+    return;
+  }
+
+  if (ka.last_sync_ok === false && (ka.last_sync_error || ka.last_sync_message)) {
+    tag.className = "tag err";
+    tag.textContent = "最近同步失败";
+    box.className = "keepalive-status err";
+    const errText = humanizeClientError(ka.last_sync_error || ka.last_sync_message);
+    const backoffText = ka.backoff_until && ka.backoff_until > (Date.now() / 1000)
+      ? " · 下次自动重试：" + formatKeepaliveTime(ka.backoff_until)
+      : "";
+    const msgNode = document.createElement("div");
+    msgNode.textContent = errText + (timeText ? "（时间：" + timeText + "）" : "") + backoffText;
+    box.appendChild(msgNode);
+    const lp = bindCopyableError(box, errText, logPathHint, "keepalive");
+    if (lp) {
+      const hint = document.createElement("span");
+      hint.className = "err-copy-hint";
+      hint.textContent = "点击直接复制日志路径：" + lp;
+      box.appendChild(hint);
+    }
+    appendDiagnosticMiniButtons(box, errText, lp);
+    return;
+  }
+
+  if (!ka.has_profile) {
+    tag.className = "tag";
+    tag.textContent = serverEnabled ? "待首次内嵌登录" : "已暂停";
+    box.textContent = "尚未检测到内置浏览器会话，请先点击「添加 Google 账号（内嵌登录）」登录一次。";
+    return;
+  }
+
+  if (!serverEnabled) {
+    tag.className = "tag";
+    tag.textContent = "已关闭自动保活";
+    box.textContent = (ka.last_sync_message ? ka.last_sync_message + (timeText ? " · " + timeText : "") + " · " : "") + "自动后台保活已关闭，可随时点击右侧按钮手动后台重拉。";
+    return;
+  }
+
+  tag.className = "tag ok";
+  tag.textContent = "保活运行中";
+  const parts = [];
+  if (ka.last_sync_message) { parts.push(ka.last_sync_message); }
+  else { parts.push("已检测到内置浏览器会话，自动巡检已就绪"); }
+  if (timeText) { parts.push("最近同步：" + timeText); }
+  parts.push("无冷却预刷新周期：" + serverMinutes + " 分钟");
+  box.textContent = parts.join(" · ");
+}
+
+async function saveKeepaliveConfig() {
+  const enabled = Boolean($("keepalive-enabled") && $("keepalive-enabled").checked);
+  const rawMin = $("keepalive-minutes") ? Number($("keepalive-minutes").value) : 90;
+  try {
+    const res = await api("/api/desktop/webview-keepalive/config", {
+      webview_keepalive_enabled: enabled,
+      webview_proactive_refresh_minutes: isFinite(rawMin) ? Math.round(rawMin) : 90
+    });
+    pageState.lastKeepaliveEnabled = undefined;
+    pageState.lastKeepaliveMinutes = undefined;
+    if (res && res.webview_keepalive) { renderWebviewKeepalive(res.webview_keepalive); }
+    toast((res && res.message) || "已保存内置浏览器保活设置", "ok");
+    await refreshState();
+  } catch (err) {
+    showErrorToast(err, "keepalive");
+  }
+}
+
+async function syncKeepaliveNow() {
+  const btn = $("btn-keepalive-sync");
+  if (btn) { btn.disabled = true; btn.textContent = "后台重拉中..."; }
+  try {
+    const res = await api("/api/desktop/webview-keepalive/sync", {});
+    if (res && res.webview_keepalive) { renderWebviewKeepalive(res.webview_keepalive); }
+    toast((res && res.message) || "后台重拉 Cookie 成功", "ok");
+    await refreshState();
+  } catch (err) {
+    showErrorToast(err, "keepalive");
+    await refreshState();
+  } finally {
+    if (btn) { btn.disabled = false; btn.textContent = "立即后台重拉 Cookie"; }
   }
 }
 

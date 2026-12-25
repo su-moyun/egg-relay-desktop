@@ -36,11 +36,37 @@ _VALID_CLOUDFLARED_PROTOCOLS = frozenset(CLOUDFLARED_PROTOCOLS)
 CLOUDFLARED_PROXY_MODES = ("direct", "follow")
 _VALID_CLOUDFLARED_PROXY_MODES = frozenset(CLOUDFLARED_PROXY_MODES)
 
+WEBVIEW_PROACTIVE_REFRESH_MIN = 30
+WEBVIEW_PROACTIVE_REFRESH_MAX = 720
+WEBVIEW_PROACTIVE_REFRESH_DEFAULT = 90
+
 _HEX_COLOR_RE = re.compile(r"^#[0-9a-fA-F]{3}(?:[0-9a-fA-F]{3})?$")
 _VALID_APPEARANCE_MODES = frozenset({"light", "dark"})
 _VALID_BG_MODES = frozenset({"default", "solid", "gradient", "image"})
 
 _NO_PROXY_VALUE = "127.0.0.1,localhost,::1"
+
+
+def normalize_webview_proactive_refresh_minutes(value: Any) -> int:
+    """Normalize proactive refresh period into [30, 720] minutes (default 90)."""
+    if isinstance(value, bool) or value is None:
+        return WEBVIEW_PROACTIVE_REFRESH_DEFAULT
+    if isinstance(value, int):
+        parsed = value
+    elif isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return WEBVIEW_PROACTIVE_REFRESH_DEFAULT
+        try:
+            parsed = int(text)
+        except ValueError:
+            return WEBVIEW_PROACTIVE_REFRESH_DEFAULT
+    else:
+        return WEBVIEW_PROACTIVE_REFRESH_DEFAULT
+    return max(
+        WEBVIEW_PROACTIVE_REFRESH_MIN,
+        min(WEBVIEW_PROACTIVE_REFRESH_MAX, parsed),
+    )
 
 
 def normalize_cloudflared_protocol(value: Any) -> str:
@@ -148,6 +174,8 @@ class DesktopSettings:
     cloudflared_proxy_mode: str = "direct"
     skipped_update_version: str = ""
     appearance: dict[str, Any] = field(default_factory=dict)
+    webview_keepalive_enabled: bool = True
+    webview_proactive_refresh_minutes: int = WEBVIEW_PROACTIVE_REFRESH_DEFAULT
 
     def normalized(self) -> DesktopSettings:
         """Return a copy with out-of-range enum values reset to defaults."""
@@ -155,6 +183,9 @@ class DesktopSettings:
         page = self.start_page if self.start_page in _VALID_START_PAGES else "hub"
         protocol = normalize_cloudflared_protocol(self.cloudflared_protocol)
         cf_proxy_mode = normalize_cloudflared_proxy_mode(self.cloudflared_proxy_mode)
+        proactive_minutes = normalize_webview_proactive_refresh_minutes(
+            self.webview_proactive_refresh_minutes
+        )
         return DesktopSettings(
             proxy_mode=mode,
             proxy_url=str(self.proxy_url or "").strip(),
@@ -165,6 +196,8 @@ class DesktopSettings:
             cloudflared_proxy_mode=cf_proxy_mode,
             skipped_update_version=str(self.skipped_update_version or "").strip(),
             appearance=normalize_appearance(self.appearance),
+            webview_keepalive_enabled=bool(self.webview_keepalive_enabled),
+            webview_proactive_refresh_minutes=proactive_minutes,
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -179,6 +212,8 @@ class DesktopSettings:
             "cloudflared_protocol": normalized.cloudflared_protocol,
             "cloudflared_proxy_mode": normalized.cloudflared_proxy_mode,
             "skipped_update_version": normalized.skipped_update_version,
+            "webview_keepalive_enabled": normalized.webview_keepalive_enabled,
+            "webview_proactive_refresh_minutes": normalized.webview_proactive_refresh_minutes,
         }
         if normalized.appearance:
             payload["appearance"] = dict(normalized.appearance)
@@ -190,6 +225,12 @@ class DesktopSettings:
         if not isinstance(data, Mapping):
             return cls()
         defaults = cls()
+        raw_keepalive = data.get("webview_keepalive_enabled")
+        keepalive_enabled = (
+            defaults.webview_keepalive_enabled
+            if raw_keepalive is None
+            else bool(raw_keepalive)
+        )
         return cls(
             proxy_mode=str(data.get("proxy_mode", defaults.proxy_mode)),
             proxy_url=str(data.get("proxy_url", defaults.proxy_url) or ""),
@@ -211,6 +252,13 @@ class DesktopSettings:
                 or ""
             ).strip(),
             appearance=normalize_appearance(data.get("appearance")),
+            webview_keepalive_enabled=keepalive_enabled,
+            webview_proactive_refresh_minutes=normalize_webview_proactive_refresh_minutes(
+                data.get(
+                    "webview_proactive_refresh_minutes",
+                    defaults.webview_proactive_refresh_minutes,
+                )
+            ),
         ).normalized()
 
 

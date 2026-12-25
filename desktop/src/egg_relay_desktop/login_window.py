@@ -48,7 +48,9 @@ from .cookie_capture import (
     has_login_credentials,
     import_cookies_to_aistudio,
     is_aistudio_logged_in_url,
+    is_login_redirect_url,
 )
+from .error_messages import format_error, humanize_error
 from .paths import AppPaths, is_frozen, resolve_app_paths
 from .process_guard import ProcessGuard
 from .proxy import normalize_proxy_url
@@ -60,10 +62,61 @@ LOGIN_PARAMS_ENV = "EGG_RELAY_LOGIN_PARAMS"
 LOGIN_PARAMS_PREFIX = "login-params-"
 LOGIN_RESULT_PREFIX = "login-result-"
 DEFAULT_LOGIN_TIMEOUT = 600.0
+DEFAULT_SILENT_LOGIN_TIMEOUT = 45.0
+SILENT_LOAD_WAIT_SECONDS = 12.0
+SILENT_REFRESH_WAIT_SECONDS = 2.0
 LOGIN_POLL_INTERVAL = 2.0
 LOGIN_WINDOW_TITLE = "登录 Google AI Studio（登录后将自动采集导入） - Egg Relay"
 _WEBVIEW_PROXY_ENV = "WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS"
 _DIRECT_PROXY_TOKENS = frozenset({"", "direct", "none", "off"})
+
+_IN_PAGE_REFRESH_JS = """
+(function() {
+  try {
+    var reqs = [
+      fetch("https://accounts.google.com/RotateCookies", {
+        method: "POST",
+        credentials: "include",
+        headers: {"Content-Type": "application/json"},
+        body: '[null,"-1234567890",0]'
+      }).catch(function() {}),
+      fetch("https://accounts.google.com/RotateCookiesPage?origin=https://aistudio.google.com&yt_pid=1", {
+        method: "GET",
+        credentials: "include"
+      }).catch(function() {}),
+      fetch("https://ogs.google.com/u/0/widget/account", {
+        method: "GET",
+        credentials: "include"
+      }).catch(function() {}),
+      fetch("https://aistudio.google.com/", {
+        method: "GET",
+        credentials: "include",
+        redirect: "manual"
+      }).catch(function() {})
+    ];
+    if (typeof Promise !== "undefined" && Promise.allSettled) {
+      Promise.allSettled(reqs).catch(function() {});
+    }
+    return true;
+  } catch (e) {
+    return false;
+  }
+})();
+"""
+
+
+def _is_stale_probe_error(message: str) -> bool:
+    """Return True when probe-import failed with HTTP 400 stale/invalid cookies."""
+    text = str(message or "")
+    low = text.lower()
+    has_400 = "400" in low or "未探测到有效已登录" in text
+    has_hint = (
+        "未探测到有效已登录" in text
+        or "cookie" in low
+        or "失效" in text
+        or "过期" in text
+    )
+    return bool(has_400 and has_hint)
 
 
 # ---------------------------------------------------------------------------
@@ -205,10 +258,18 @@ def build_login_params(
     storage_dir: Path | str,
     result_file: Path | str,
     start_url: str = AI_STUDIO_URL,
-    timeout: float = DEFAULT_LOGIN_TIMEOUT,
+    timeout: float | None = None,
     name_prefix: str = DEFAULT_NAME_PREFIX,
+    silent: bool = False,
+    pre_refresh: bool = False,
 ) -> dict[str, Any]:
     """Build the JSON-serializable startup parameter mapping."""
+    is_silent = bool(silent)
+    effective_timeout = (
+        float(timeout)
+        if timeout is not None
+        else (DEFAULT_SILENT_LOGIN_TIMEOUT if is_silent else DEFAULT_LOGIN_TIMEOUT)
+    )
     return {
         "ai_url": str(ai_url or "").strip(),
         "web_password": str(web_password or "").strip(),
@@ -216,8 +277,10 @@ def build_login_params(
         "storage_dir": str(storage_dir),
         "result_file": str(result_file),
         "start_url": str(start_url or AI_STUDIO_URL),
-        "timeout": float(timeout),
+        "timeout": effective_timeout,
         "name_prefix": str(name_prefix or DEFAULT_NAME_PREFIX),
+        "silent": is_silent,
+        "pre_refresh": bool(pre_refresh),
     }
 
 
@@ -317,7 +380,7 @@ def launch_login_window(
     web_password: str,
     proxy_url: str | None = None,
     storage_dir: Path | str | None = None,
-    timeout: float = DEFAULT_LOGIN_TIMEOUT,
+    timeout: float | None = None,
     name_prefix: str = DEFAULT_NAME_PREFIX,
     guard: ProcessGuard | None = None,
     python_executable: str | None = None,
@@ -325,6 +388,8 @@ def launch_login_window(
     result_file: Path | str | None = None,
     params_file: Path | str | None = None,
     start_url: str = AI_STUDIO_URL,
+    silent: bool = False,
+    pre_refresh: bool = False,
 ) -> dict[str, Any]:
     """Spawn the ``--login-window`` subprocess and wait for its result.
 
@@ -342,6 +407,13 @@ def launch_login_window(
         raise ValueError("ai_base_url 不能为空")
     if not password:
         raise ValueError("web_password 不能为空")
+
+    is_silent = bool(silent)
+    effective_timeout = (
+        float(timeout)
+        if timeout is not None
+        else (DEFAULT_SILENT_LOGIN_TIMEOUT if is_silent else DEFAULT_LOGIN_TIMEOUT)
+    )
 
     token = _secrets.token_hex(8)
     params_path = (
@@ -369,8 +441,10 @@ def launch_login_window(
         storage_dir=profile_dir,
         result_file=result_path,
         start_url=start_url,
-        timeout=timeout,
+        timeout=effective_timeout,
         name_prefix=name_prefix,
+        silent=is_silent,
+        pre_refresh=bool(pre_refresh),
     )
     write_private_text(
         params_path, json.dumps(params, ensure_ascii=False, indent=2)
@@ -412,7 +486,7 @@ def launch_login_window(
         try:
             proc = subprocess.Popen(command, **popen_kwargs)
             active_guard.assign_process(proc)
-            deadline = time.monotonic() + max(5.0, float(timeout))
+            deadline = time.monotonic() + max(5.0, float(effective_timeout))
             while proc.poll() is None and time.monotonic() < deadline:
                 time.sleep(0.2)
             if proc.poll() is None:
@@ -447,7 +521,11 @@ def launch_login_window(
         return {
             "ok": False,
             "status": "timeout",
-            "message": "内嵌登录窗口等待超时",
+            "message": (
+                "后台静默刷新 Cookie 等待超时"
+                if is_silent
+                else "内嵌登录窗口等待超时"
+            ),
             "accounts": [],
             "imported_count": 0,
             "exit_code": returncode,
@@ -470,6 +548,18 @@ def launch_login_window(
                 "ok": True,
                 "status": "success",
                 "message": "内嵌登录窗口已完成",
+                "accounts": [],
+                "imported_count": 0,
+            }
+        elif returncode == 3:
+            result = {
+                "ok": False,
+                "status": "logged_out",
+                "logged_out": True,
+                "message": format_error(
+                    "内置浏览器 Google 登录态已退出",
+                    "请点击「添加 Google 账号（内嵌登录）」重新登录一次",
+                ),
                 "accounts": [],
                 "imported_count": 0,
             }
@@ -554,9 +644,20 @@ class LoginWindowController:
         self.storage_dir = Path(str(params.get("storage_dir") or "")).expanduser()
         self.result_file = params.get("result_file")
         self.start_url = str(params.get("start_url") or AI_STUDIO_URL)
-        self.timeout = float(params.get("timeout") or DEFAULT_LOGIN_TIMEOUT)
+        self.silent = bool(params.get("silent", False))
+        self.pre_refresh = bool(params.get("pre_refresh", False))
+        default_timeout = (
+            DEFAULT_SILENT_LOGIN_TIMEOUT if self.silent else DEFAULT_LOGIN_TIMEOUT
+        )
+        self.timeout = float(params.get("timeout") or default_timeout)
         self.name_prefix = str(
             params.get("name_prefix") or DEFAULT_NAME_PREFIX
+        )
+        self._silent_load_wait = float(
+            params.get("silent_load_wait") or SILENT_LOAD_WAIT_SECONDS
+        )
+        self._silent_refresh_wait = float(
+            params.get("silent_refresh_wait") or SILENT_REFRESH_WAIT_SECONDS
         )
         if not self.ai_url:
             raise ValueError("ai_url 不能为空")
@@ -569,6 +670,7 @@ class LoginWindowController:
         self._window: Any = None
         self._stop_event = threading.Event()
         self._done_event = threading.Event()
+        self._loaded_event = threading.Event()
         self._manual_sync_event = threading.Event()
         self._state_lock = threading.Lock()
         self._last_cookie_count = 0
@@ -633,17 +735,18 @@ class LoginWindowController:
 
         api = _LoginApi(self)
         menu = None
-        classes = _menu_classes(webview)
-        if classes is not None:
-            menu_cls, action_cls, separator_cls = classes
-            items: list[Any] = [
-                action_cls("我已登录，立即提取 Cookie", self.request_manual_sync),
-                action_cls("取消登录并关闭窗口", self._request_cancel),
-            ]
-            if separator_cls is not None:
-                items.insert(1, separator_cls())
-            with contextlib.suppress(Exception):
-                menu = [menu_cls("工具", items)]
+        if not self.silent:
+            classes = _menu_classes(webview)
+            if classes is not None:
+                menu_cls, action_cls, separator_cls = classes
+                items: list[Any] = [
+                    action_cls("我已登录，立即提取 Cookie", self.request_manual_sync),
+                    action_cls("取消登录并关闭窗口", self._request_cancel),
+                ]
+                if separator_cls is not None:
+                    items.insert(1, separator_cls())
+                with contextlib.suppress(Exception):
+                    menu = [menu_cls("工具", items)]
 
         create_kwargs: dict[str, Any] = {
             "title": LOGIN_WINDOW_TITLE,
@@ -656,6 +759,8 @@ class LoginWindowController:
             "text_select": True,
             "background_color": "#FFFFFF",
         }
+        if self.silent:
+            create_kwargs["hidden"] = True
         window = None
         try:
             if menu is not None:
@@ -663,14 +768,17 @@ class LoginWindowController:
             else:
                 window = webview.create_window(**create_kwargs)
         except TypeError:
-            # Older pywebview without create_window(menu=...) support.
-            window = webview.create_window(**create_kwargs)
+            # Older pywebview without create_window(menu=...) or hidden=... support.
+            fallback_kwargs = dict(create_kwargs)
+            fallback_kwargs.pop("hidden", None)
+            window = webview.create_window(**fallback_kwargs)
         self._window = window
         window.events.loaded += self._on_loaded
         window.events.closed += self._on_closed
 
+        poll_target = self._run_silent_poll_loop if self.silent else self._poll_loop
         poll_thread = threading.Thread(
-            target=self._poll_loop,
+            target=poll_target,
             name="egg-relay-login-poll",
             daemon=True,
         )
@@ -680,7 +788,7 @@ class LoginWindowController:
             "private_mode": False,
             "storage_path": str(self.storage_dir),
         }
-        if icon_path:
+        if icon_path and not self.silent:
             start_kwargs["icon"] = icon_path
         try:
             webview.start(**start_kwargs)
@@ -709,7 +817,9 @@ class LoginWindowController:
         self._done_event.set()
 
     def _on_loaded(self) -> None:
-        self._inject_login_banner()
+        self._loaded_event.set()
+        if not self.silent:
+            self._inject_login_banner()
 
     # ------------------------------------------------------------------ UI helpers
 
@@ -1067,6 +1177,209 @@ class LoginWindowController:
             if self._stop_event.wait(LOGIN_POLL_INTERVAL):
                 return
 
+    def _trigger_in_page_refresh(self) -> bool:
+        """Execute lightweight credentialed fetch calls inside WebView2 to rotate cookies."""
+        window = self._window
+        if window is None:
+            return False
+        evaluator = getattr(window, "evaluate_js", None)
+        if not callable(evaluator):
+            return False
+        try:
+            return bool(evaluator(_IN_PAGE_REFRESH_JS))
+        except Exception as exc:  # noqa: BLE001
+            _LOGGER.debug("静默页内刷新执行失败: %s", exc)
+            return False
+
+    def _make_logged_out_result(self, cookie_count: int = 0) -> dict[str, Any]:
+        return {
+            "ok": False,
+            "status": "logged_out",
+            "logged_out": True,
+            "message": format_error(
+                "内置浏览器 Google 登录态已退出",
+                "请点击「添加 Google 账号（内嵌登录）」重新登录一次",
+            ),
+            "accounts": [],
+            "imported_count": 0,
+            "cookie_count": int(cookie_count),
+        }
+
+    def _finish_silent_result(self, payload: Mapping[str, Any]) -> None:
+        final = dict(payload)
+        with self._state_lock:
+            self._last_message = str(final.get("message") or "")
+            self._result = final
+        self._stop_event.set()
+        self._done_event.set()
+        with contextlib.suppress(Exception):
+            write_login_result(self.result_file, final)
+        self._close_window()
+
+    def _run_silent_poll_loop(self) -> None:
+        """Background silent refresh & cookie recapture flow for keepalive."""
+        load_wait = max(0.0, float(self._silent_load_wait))
+        load_deadline = time.monotonic() + load_wait
+        while (
+            not self._stop_event.is_set()
+            and not self._loaded_event.is_set()
+            and time.monotonic() < load_deadline
+        ):
+            remaining = load_deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            self._loaded_event.wait(timeout=min(0.1, remaining))
+        if self._stop_event.is_set():
+            return
+
+        current_url = self._current_url()
+        if is_login_redirect_url(current_url):
+            self._finish_silent_result(
+                self._make_logged_out_result(self._last_cookie_count)
+            )
+            return
+
+        refresh_wait = max(0.0, float(self._silent_refresh_wait))
+        if self.pre_refresh:
+            self._trigger_in_page_refresh()
+            if refresh_wait > 0 and self._stop_event.wait(refresh_wait):
+                return
+            current_url = self._current_url()
+            if is_login_redirect_url(current_url):
+                self._finish_silent_result(
+                    self._make_logged_out_result(self._last_cookie_count)
+                )
+                return
+
+        try:
+            cookies = self.collect_cookies()
+        except Exception as exc:  # noqa: BLE001
+            self._finish_silent_result(
+                {
+                    "ok": False,
+                    "status": "error",
+                    "logged_out": False,
+                    "message": humanize_error(
+                        exc, category="login", context="后台读取内置浏览器 Cookie 失败"
+                    ),
+                    "accounts": [],
+                    "imported_count": 0,
+                    "cookie_count": self._last_cookie_count,
+                }
+            )
+            return
+
+        self._last_cookie_count = len(cookies)
+        if not has_login_credentials(cookies):
+            self._finish_silent_result(
+                self._make_logged_out_result(self._last_cookie_count)
+            )
+            return
+
+        try:
+            accounts = import_cookies_to_aistudio(
+                self.ai_url,
+                self.web_password,
+                list(cookies),
+                self.name_prefix,
+            )
+        except Exception as first_exc:  # noqa: BLE001
+            if not _is_stale_probe_error(str(first_exc)):
+                self._finish_silent_result(
+                    {
+                        "ok": False,
+                        "status": "error",
+                        "logged_out": False,
+                        "message": humanize_error(
+                            first_exc,
+                            category="login",
+                            context="后台重拉 Cookie 导入失败",
+                        ),
+                        "accounts": [],
+                        "imported_count": 0,
+                        "cookie_count": self._last_cookie_count,
+                    }
+                )
+                return
+
+            # One-shot in-page rotation + recapture retry on HTTP 400 stale probe.
+            self._trigger_in_page_refresh()
+            if refresh_wait > 0 and self._stop_event.wait(refresh_wait):
+                return
+            current_url = self._current_url()
+            if is_login_redirect_url(current_url):
+                self._finish_silent_result(
+                    self._make_logged_out_result(self._last_cookie_count)
+                )
+                return
+            try:
+                cookies = self.collect_cookies()
+            except Exception as collect_exc:  # noqa: BLE001
+                self._finish_silent_result(
+                    {
+                        "ok": False,
+                        "status": "error",
+                        "logged_out": False,
+                        "message": humanize_error(
+                            collect_exc,
+                            category="login",
+                            context="后台重试读取内置浏览器 Cookie 失败",
+                        ),
+                        "accounts": [],
+                        "imported_count": 0,
+                        "cookie_count": self._last_cookie_count,
+                    }
+                )
+                return
+            self._last_cookie_count = len(cookies)
+            if not has_login_credentials(cookies):
+                self._finish_silent_result(
+                    self._make_logged_out_result(self._last_cookie_count)
+                )
+                return
+            try:
+                accounts = import_cookies_to_aistudio(
+                    self.ai_url,
+                    self.web_password,
+                    list(cookies),
+                    self.name_prefix,
+                )
+            except Exception as retry_exc:  # noqa: BLE001
+                if is_login_redirect_url(self._current_url()):
+                    self._finish_silent_result(
+                        self._make_logged_out_result(self._last_cookie_count)
+                    )
+                    return
+                self._finish_silent_result(
+                    {
+                        "ok": False,
+                        "status": "error",
+                        "logged_out": False,
+                        "message": humanize_error(
+                            retry_exc,
+                            category="login",
+                            context="后台重拉 Cookie 导入失败",
+                        ),
+                        "accounts": [],
+                        "imported_count": 0,
+                        "cookie_count": self._last_cookie_count,
+                    }
+                )
+                return
+
+        imported_count = len(accounts)
+        self._finish_silent_result(
+            {
+                "ok": True,
+                "status": "success",
+                "logged_out": False,
+                "message": f"后台同步成功，已刷新 {imported_count} 个 Google 账号",
+                "accounts": accounts,
+                "imported_count": imported_count,
+                "cookie_count": self._last_cookie_count,
+            }
+        )
+
     def _request_cancel_from_menu(self) -> None:
         self._request_cancel()
 
@@ -1080,6 +1393,8 @@ def _exit_code_for_result(result: Mapping[str, Any]) -> int:
     if result.get("ok") or result.get("status") == "success":
         return 0
     status = str(result.get("status") or "")
+    if status == "logged_out" or result.get("logged_out"):
+        return 3
     if status in ("cancelled", "closed", "timeout"):
         return 2
     return 1
