@@ -10,6 +10,7 @@ import type {
   UpdateLoggingConfigRequest,
   UpdateLoggingConfigResponse,
   HealthCheckResponse,
+  RotatorConcurrencyConfig,
 } from '@/types'
 import type { SystemConfigDefaults } from '@/components/config/types.ts'
 
@@ -63,6 +64,21 @@ export const systemApi = {
 
   updateLoggingConfig(req: UpdateLoggingConfigRequest): Promise<UpdateLoggingConfigResponse> {
     return request<UpdateLoggingConfigResponse>('/config/logging', {
+      method: 'PUT',
+      body: JSON.stringify(req),
+    })
+  },
+
+  getRotatorConcurrency(): Promise<RotatorConcurrencyConfig> {
+    return request<RotatorConcurrencyConfig>('/config/rotator-concurrency')
+  },
+
+  updateRotatorConcurrency(req: {
+    global_max_concurrency?: number
+    per_account_max_concurrency?: number
+    auto_distribute_concurrency?: boolean
+  }): Promise<RotatorConcurrencyConfig> {
+    return request<RotatorConcurrencyConfig>('/config/rotator-concurrency', {
       method: 'PUT',
       body: JSON.stringify(req),
     })

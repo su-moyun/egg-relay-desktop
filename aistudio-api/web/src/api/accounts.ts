@@ -103,6 +103,13 @@ export const accountsApi = {
     })
   },
 
+  updateConcurrency(id: string, maxConcurrency: number | null): Promise<Account> {
+    return request<Account>(`/api/accounts/${id}/concurrency`, {
+      method: 'PUT',
+      body: JSON.stringify({ max_concurrency: maxConcurrency }),
+    })
+  },
+
   importCookies(req: ImportCookiesRequest): Promise<ImportCookiesResponse> {
     return request<ImportCookiesResponse>('/api/accounts/import-cookies', {
       method: 'POST',

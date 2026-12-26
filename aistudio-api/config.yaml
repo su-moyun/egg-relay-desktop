@@ -9,6 +9,7 @@ rotator:
   strategy: round_robin
   per_account_max_concurrency: 5
   global_max_concurrency: 0
+  auto_distribute_concurrency: true
   per_account_rate_limit_count: 0
   per_account_rate_limit_window: 60
   global_rate_limit_count: 0

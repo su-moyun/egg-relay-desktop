@@ -1,3 +1,5 @@
+import type { RotatorConcurrencyConfig } from './system.ts'
+
 export interface ModelDailyDetail {
   requests: number
   success: number
@@ -48,6 +50,7 @@ export interface RotationStatusResponse {
   enabled: boolean
   mode: string
   accounts: Record<string, AccountRotationStats>
+  concurrency?: RotatorConcurrencyConfig['snapshot']
   message?: string
 }
 

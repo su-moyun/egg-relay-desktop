@@ -7,7 +7,7 @@ import os
 import re
 import socket
 import time
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import yaml
 from fastapi import APIRouter, Depends, HTTPException, Request
@@ -1249,6 +1249,118 @@ async def update_logging_config(req: LoggingConfigRequest) -> dict[str, object]:
         "dump_to_file": is_dump_to_file_enabled(),
         "dump_dir": str(get_dump_dir()),
     }
+
+
+def _build_rotator_concurrency_response(
+    runtime_state: RuntimeState,
+) -> dict[str, object]:
+    """汇总并发配置、启用/自动/手动账号数及实时并发快照。"""
+    from aistudio_api.application.concurrency_limiter import (
+        get_concurrency_snapshot,
+        get_configured_limits,
+        resolve_account_concurrency_limits,
+    )
+
+    lim = get_configured_limits()
+    accounts = (
+        runtime_state.account_service.list_accounts()
+        if runtime_state.account_service is not None
+        else []
+    )
+    resolved = resolve_account_concurrency_limits(accounts, limits=lim)
+    enabled_accounts = [a for a in accounts if getattr(a, "enabled", True)]
+    manual_count = sum(
+        1
+        for a in enabled_accounts
+        if resolved.get(a.id, {}).get("source") == "manual"
+    )
+    auto_count = sum(
+        1
+        for a in enabled_accounts
+        if resolved.get(a.id, {}).get("source") == "auto"
+    )
+    return {
+        "global_max_concurrency": lim.global_max_concurrency,
+        "per_account_max_concurrency": lim.per_account_max_concurrency,
+        "auto_distribute_concurrency": lim.auto_distribute_concurrency,
+        "enabled_account_count": len(enabled_accounts),
+        "auto_account_count": auto_count,
+        "manual_account_count": manual_count,
+        "snapshot": get_concurrency_snapshot(),
+    }
+
+
+class RotatorConcurrencyConfigRequest(BaseModel):
+    global_max_concurrency: Any = None
+    per_account_max_concurrency: Any = None
+    auto_distribute_concurrency: Any = None
+
+
+@protected_router.get("/config/rotator-concurrency")
+async def get_rotator_concurrency_config(
+    runtime_state: RuntimeState = Depends(get_runtime_state),
+) -> dict[str, object]:
+    """获取当前并发配置、分配概览与实时快照。"""
+    return _build_rotator_concurrency_response(runtime_state)
+
+
+@protected_router.put("/config/rotator-concurrency")
+async def update_rotator_concurrency_config(
+    req: RotatorConcurrencyConfigRequest,
+    runtime_state: RuntimeState = Depends(get_runtime_state),
+) -> dict[str, object]:
+    """更新并发上限与自动均分开关，并持久化到 config.yaml。"""
+    from aistudio_api.infrastructure.gateway.model_defaults import (
+        update_configured_rotator_settings,
+    )
+
+    gmc = req.global_max_concurrency
+    if gmc is not None:
+        if isinstance(gmc, bool) or not isinstance(gmc, int) or gmc < 0:
+            raise HTTPException(
+                status_code=400,
+                detail="global_max_concurrency 必须是 >= 0 的整数",
+            )
+
+    pmc = req.per_account_max_concurrency
+    if pmc is not None:
+        if isinstance(pmc, bool) or not isinstance(pmc, int) or pmc < 0:
+            raise HTTPException(
+                status_code=400,
+                detail="per_account_max_concurrency 必须是 >= 0 的整数",
+            )
+
+    adc = req.auto_distribute_concurrency
+    if adc is not None and not isinstance(adc, bool):
+        raise HTTPException(
+            status_code=400,
+            detail="auto_distribute_concurrency 必须是布尔值",
+        )
+
+    try:
+        update_configured_rotator_settings(
+            global_max_concurrency=gmc,
+            per_account_max_concurrency=pmc,
+            auto_distribute_concurrency=adc,
+        )
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e)) from e
+
+    logger.info(
+        "并发配置已更新: global_max_concurrency=%s, per_account_max_concurrency=%s, auto_distribute_concurrency=%s",
+        gmc,
+        pmc,
+        adc,
+    )
+    return _build_rotator_concurrency_response(runtime_state)
+
+
+@protected_router.get("/rotator/concurrency")
+async def get_rotator_concurrency_status(
+    runtime_state: RuntimeState = Depends(get_runtime_state),
+) -> dict[str, object]:
+    """获取调度器当前并发分配状态与实时快照。"""
+    return _build_rotator_concurrency_response(runtime_state)
 
 
 # ========== API Key 备注与密钥管理 ==========

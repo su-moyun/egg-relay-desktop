@@ -2,6 +2,7 @@
 import { ref } from 'vue'
 import type { RotatorConfig } from './types.ts'
 import ConfigSelect from './ConfigSelect.vue'
+import ConfigSwitch from './ConfigSwitch.vue'
 import FieldHelpTip from './FieldHelpTip.vue'
 import Button from '@/components/ui/Button.vue'
 import { Repeat, Shield, Timer, Plus, Trash2, Gauge } from 'lucide-vue-next'
@@ -197,7 +198,7 @@ function updateCooldown(key: 'rate_limited_short' | 'rate_limited_drip' | 'rate_
       <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
         <div class="space-y-1.5">
           <label class="block text-xs font-semibold text-gray-700">
-            单号最高并发数 (默认 5，可修改)
+            单号最高并发数 / 默认并发兜底 (默认 5，未设总并发时生效)
           </label>
           <div class="flex items-center gap-2">
             <input
@@ -213,7 +214,7 @@ function updateCooldown(key: 'rate_limited_short' | 'rate_limited_drip' | 'rate_
 
         <div class="space-y-1.5">
           <label class="block text-xs font-semibold text-gray-700">
-            反代总并发上限 (0 = 不额外限制)
+            反代最高总并发上限 (global_max_concurrency，0 = 不额外限制)
           </label>
           <div class="flex items-center gap-2">
             <input
@@ -276,6 +277,34 @@ function updateCooldown(key: 'rate_limited_short' | 'rate_limited_drip' | 'rate_
             <span class="text-xs text-gray-500 shrink-0">秒</span>
           </div>
         </div>
+      </div>
+
+      <!-- 最高总并发与自动均分联动 -->
+      <div class="space-y-2">
+        <ConfigSwitch
+          :model-value="rotator.auto_distribute_concurrency !== false"
+          label="自动平均分配到未单独设置的账号 (auto_distribute_concurrency)"
+          description="设 > 0 且开启自动均分时，将把剩余总并发自动均分到所有未单独设定并发的启用账号"
+          @update:model-value="updateField('auto_distribute_concurrency', $event)"
+        />
+        <p
+          v-if="(rotator.global_max_concurrency ?? 0) > 0 && rotator.auto_distribute_concurrency !== false"
+          class="text-[11px] leading-relaxed text-brand-700 bg-brand-50/70 border border-brand-200/70 rounded-xl px-3 py-2"
+        >
+          当前联动：最高总并发 <strong class="font-mono">{{ rotator.global_max_concurrency }}</strong> 路，将自动平均分配给所有未单独设置并发的启用账号；单账号单独设置（覆盖）后不再参与均分，剩余总并发会自动重新均分给其他账号。单号默认并发兜底（{{ rotator.per_account_max_concurrency ?? 5 }} 路）仅在未设置总并发或关闭自动均分时生效。
+        </p>
+        <p
+          v-else-if="(rotator.global_max_concurrency ?? 0) > 0"
+          class="text-[11px] leading-relaxed text-amber-800 bg-amber-50/70 border border-amber-200/70 rounded-xl px-3 py-2"
+        >
+          当前联动：最高总并发 <strong class="font-mono">{{ rotator.global_max_concurrency }}</strong> 路，但自动平均分配已关闭；各启用账号仅按「单号最高并发数 / 单号默认并发兜底」（{{ rotator.per_account_max_concurrency ?? 5 }} 路）或单账号单独设置执行限制。
+        </p>
+        <p
+          v-else
+          class="text-[11px] leading-relaxed text-gray-500 bg-gray-50/70 border border-gray-200/70 rounded-xl px-3 py-2"
+        >
+          当前未启用最高总并发限制；各账号按「单号最高并发数 / 单号默认并发兜底」（{{ rotator.per_account_max_concurrency ?? 5 }} 路）或单账号单独设置执行限制。填写大于 0 的最高总并发并开启自动均分后，会自动平均分配给所有未单独设置并发的启用账号。
+        </p>
       </div>
     </div>
 

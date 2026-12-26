@@ -5,7 +5,9 @@ import { useSystemStore } from '@/stores/system.ts'
 import { usePolling } from '@/composables/usePolling.ts'
 import { useToastStore } from '@/stores/toast.ts'
 import type { AccountWithStats, EmbeddedBrowserStatus, EmbeddedBrowserKeepaliveRequest } from '@/types/accounts.ts'
+import type { RotatorConcurrencyConfig } from '@/types/system.ts'
 import { accountsApi } from '@/api/accounts.ts'
+import { systemApi } from '@/api/system.ts'
 import Button from '@/components/ui/Button.vue'
 import AccountTable from '@/components/accounts/AccountTable.vue'
 import CookieImportModal from '@/components/modals/CookieImportModal.vue'
@@ -23,6 +25,7 @@ import {
   Puzzle,
   Monitor,
   Timer,
+  Gauge,
 } from 'lucide-vue-next'
 const accountsStore = useAccountsStore()
 const systemStore = useSystemStore()
@@ -40,6 +43,147 @@ const browserModalOpen = ref(false)
 const browserStatus = ref<EmbeddedBrowserStatus | null>(null)
 const savingBrowserKeepalive = ref(false)
 
+// ===== 最高总并发与自动平均分配 =====
+const concurrencyConfig = ref<RotatorConcurrencyConfig | null>(null)
+const concurrencyForm = ref({
+  globalMax: '0',
+  autoDistribute: true,
+  perAccountFallback: '5',
+})
+const concurrencyDirty = ref(false)
+const savingConcurrency = ref(false)
+
+async function loadConcurrencyConfig() {
+  try {
+    const cfg = await systemApi.getRotatorConcurrency()
+    concurrencyConfig.value = cfg
+    if (!concurrencyDirty.value) {
+      concurrencyForm.value = {
+        globalMax: String(cfg.global_max_concurrency ?? 0),
+        autoDistribute: cfg.auto_distribute_concurrency !== false,
+        perAccountFallback: String(cfg.per_account_max_concurrency ?? 5),
+      }
+    }
+  } catch {
+    // 后端未提供或暂不可用时保留上次状态
+  }
+}
+
+const concurrencySummary = computed<{
+  text: string
+  detail: string
+  tone: 'emerald' | 'amber' | 'gray'
+}>(() => {
+  const cfg = concurrencyConfig.value
+  if (!cfg) {
+    return {
+      text: '正在读取并发配置...',
+      detail: '',
+      tone: 'gray',
+    }
+  }
+  const enabledCount = cfg.enabled_account_count ?? accountsStore.accounts.filter((a) => a.enabled !== false).length
+  const autoCount = cfg.auto_account_count ?? 0
+  const manualCount = cfg.manual_account_count ?? 0
+  const globalMax = cfg.global_max_concurrency ?? 0
+  const inflight = cfg.snapshot?.global_inflight ?? 0
+  const autoOn = cfg.auto_distribute_concurrency !== false
+  const fallback = cfg.per_account_max_concurrency ?? 5
+  if (globalMax > 0 && autoOn) {
+    return {
+      text: `实时总在途 ${inflight}/${globalMax} · ${enabledCount} 个启用账号（${autoCount} 自动均分 / ${manualCount} 单独固定）`,
+      detail: `单号默认并发兜底 ${fallback} 路（单独设置的账号优先，不再参与均分）`,
+      tone: 'emerald',
+    }
+  }
+  if (globalMax > 0) {
+    return {
+      text: `实时总在途 ${inflight}/${globalMax} · ${enabledCount} 个启用账号（自动均分已关闭，${manualCount} 个单独设置）`,
+      detail: `当前按单号默认并发兜底 ${fallback} 路或单账号单独设置执行`,
+      tone: 'amber',
+    }
+  }
+  return {
+    text: '填大于 0 的最高总并发并保存，即会自动平均分给全部启用账号',
+    detail: `当前 ${enabledCount} 个启用账号 · 单号默认并发兜底 ${fallback} 路 · 自动均分${autoOn ? '已开启' : '已关闭'}`,
+    tone: 'gray',
+  }
+})
+
+const concurrencySummaryClass = computed(() => {
+  const tone = concurrencySummary.value.tone
+  if (tone === 'emerald') return 'bg-emerald-50/70 border-emerald-200/80 text-emerald-900'
+  if (tone === 'amber') return 'bg-amber-50/70 border-amber-200/80 text-amber-900'
+  return 'bg-gray-50/70 border-gray-200/80 text-gray-700'
+})
+
+const concurrencyPreview = computed(() => {
+  const raw = concurrencyForm.value.globalMax.trim()
+  const val = raw === '' ? 0 : Number(raw)
+  if (!Number.isFinite(val) || val <= 0 || !concurrencyForm.value.autoDistribute) return ''
+  const cfg = concurrencyConfig.value
+  const enabledCount = cfg?.enabled_account_count ?? accountsStore.accounts.filter((a) => a.enabled !== false).length
+  const manualCount = cfg?.manual_account_count ?? 0
+  const autoCount = Math.max(0, enabledCount - manualCount)
+  if (enabledCount === 0) return '当前没有启用账号，保存后不会产生自动均分额度'
+  if (autoCount <= 0) return '当前没有可参与自动均分的启用账号（已全部单独设置并发）'
+  const per = Math.floor(val / autoCount)
+  const remainder = val % autoCount
+  return `保存后预计：${autoCount} 个自动均分账号各 ${per} 路${remainder > 0 ? `（其中 ${remainder} 个额外 +1 路）` : ''}，${manualCount} 个单独设置账号不参与均分`
+})
+
+function markConcurrencyDirty() {
+  concurrencyDirty.value = true
+}
+
+async function handleSaveConcurrency() {
+  const gRaw = concurrencyForm.value.globalMax.trim()
+  const fRaw = concurrencyForm.value.perAccountFallback.trim()
+  const globalMax = gRaw === '' ? 0 : Number(gRaw)
+  const perAccount = fRaw === '' ? 5 : Number(fRaw)
+  if (!Number.isInteger(globalMax) || globalMax < 0) {
+    toast.error('最高总并发必须是非负整数（0 = 不限制）')
+    return
+  }
+  if (!Number.isInteger(perAccount) || perAccount < 0) {
+    toast.error('单号默认并发兜底必须是非负整数（0 = 不限制）')
+    return
+  }
+  savingConcurrency.value = true
+  try {
+    const cfg = await systemApi.updateRotatorConcurrency({
+      global_max_concurrency: globalMax,
+      per_account_max_concurrency: perAccount,
+      auto_distribute_concurrency: concurrencyForm.value.autoDistribute,
+    })
+    concurrencyConfig.value = cfg
+    concurrencyDirty.value = false
+    concurrencyForm.value = {
+      globalMax: String(cfg.global_max_concurrency ?? globalMax),
+      autoDistribute: cfg.auto_distribute_concurrency !== false,
+      perAccountFallback: String(cfg.per_account_max_concurrency ?? perAccount),
+    }
+    await Promise.all([
+      accountsStore.fetchAll(),
+      systemStore.fetchRotation(),
+      loadConcurrencyConfig(),
+    ])
+    let resultText = '：未启用最高总并发限制'
+    if ((cfg.global_max_concurrency ?? 0) > 0 && cfg.auto_distribute_concurrency !== false) {
+      resultText = `：${cfg.enabled_account_count ?? 0} 个启用账号（${cfg.auto_account_count ?? 0} 自动均分 / ${cfg.manual_account_count ?? 0} 单独固定）`
+    } else if ((cfg.global_max_concurrency ?? 0) > 0) {
+      resultText = '：自动均分已关闭'
+    }
+    toast.success(`并发设置已保存${resultText}`)
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : '保存并发设置失败'
+    toast.error(msg)
+    await loadConcurrencyConfig()
+  } finally {
+    savingConcurrency.value = false
+  }
+}
+
 async function loadBrowserStatus() {
   try {
     browserStatus.value = await accountsApi.getEmbeddedBrowserStatus()
@@ -54,6 +198,7 @@ async function loadData() {
     accountsStore.fetchPresets(),
     accountsStore.fetchGroups(),
     loadBrowserStatus(),
+    loadConcurrencyConfig(),
   ])
 }
 
@@ -239,6 +384,110 @@ async function handleDeletePreset(presetId: string, name: string) {
           <Plus class="w-4 h-4" />
           <span>导入 Cookies</span>
         </Button>
+      </div>
+    </div>
+
+    <!-- Highest Total Concurrency & Auto Average Distribution -->
+    <div class="rounded-xl border border-indigo-200/80 bg-white shadow-2xs overflow-hidden">
+      <div class="flex items-start gap-2.5 px-3.5 py-3 bg-indigo-50/60 border-b border-indigo-100">
+        <Gauge class="w-4 h-4 text-indigo-600 shrink-0 mt-0.5" />
+        <div class="min-w-0 flex-1">
+          <div class="flex items-center gap-2 flex-wrap">
+            <span class="text-xs font-semibold text-indigo-950">最高总并发与自动平均分配</span>
+            <span class="text-[11px] font-mono text-indigo-700/80">global_max_concurrency / auto_distribute_concurrency</span>
+          </div>
+          <p class="mt-0.5 text-[11px] leading-relaxed text-indigo-900/80">
+            设大于 0 的最高总并发并开启自动均分后，剩余总并发会自动平均分配给所有未单独设置并发的启用账号；点击下方每行带 ✎ 图标的「并发 ...」按钮，即可为该账号单独设置固定并发 / 单独不限，或恢复自动均分。
+          </p>
+        </div>
+      </div>
+
+      <div class="px-3.5 py-3 space-y-3">
+        <div class="flex flex-wrap items-end gap-3">
+          <div class="space-y-1">
+            <label class="block text-[11px] font-semibold text-gray-700">
+              最高总并发 (global_max_concurrency)
+            </label>
+            <div class="flex items-center gap-1.5">
+              <input
+                v-model="concurrencyForm.globalMax"
+                type="number"
+                min="0"
+                step="1"
+                class="w-28 px-2.5 py-1.5 bg-white border border-gray-200 rounded-lg text-xs font-mono outline-none focus:border-indigo-500 focus:ring-2 focus:ring-indigo-500/20"
+                placeholder="0 = 不限制"
+                @input="markConcurrencyDirty"
+              >
+              <span class="text-[11px] text-gray-500">路（0 = 不限制）</span>
+            </div>
+          </div>
+
+          <div class="space-y-1">
+            <label class="block text-[11px] font-semibold text-gray-700">
+              单号默认并发兜底 (未设总并发时)
+            </label>
+            <div class="flex items-center gap-1.5">
+              <input
+                v-model="concurrencyForm.perAccountFallback"
+                type="number"
+                min="0"
+                step="1"
+                class="w-24 px-2.5 py-1.5 bg-white border border-gray-200 rounded-lg text-xs font-mono outline-none focus:border-indigo-500 focus:ring-2 focus:ring-indigo-500/20"
+                placeholder="默认 5"
+                @input="markConcurrencyDirty"
+              >
+              <span class="text-[11px] text-gray-500">路</span>
+            </div>
+          </div>
+
+          <label class="inline-flex items-center gap-2 px-2.5 py-2 rounded-lg border border-gray-200 bg-gray-50/70 text-xs text-gray-700 cursor-pointer select-none">
+            <input
+              v-model="concurrencyForm.autoDistribute"
+              type="checkbox"
+              class="rounded text-indigo-600 focus:ring-indigo-500 focus:ring-offset-0"
+              @change="markConcurrencyDirty"
+            >
+            <span>自动平均分配到未单独设置的账号</span>
+          </label>
+
+          <Button
+            variant="primary"
+            size="sm"
+            :loading="savingConcurrency"
+            @click="handleSaveConcurrency"
+          >
+            <Check class="w-3.5 h-3.5" />
+            <span>应用并发设置</span>
+          </Button>
+
+          <span
+            v-if="concurrencyDirty"
+            class="text-[11px] font-medium text-amber-600"
+          >
+            有未保存的修改
+          </span>
+        </div>
+
+        <div
+          class="rounded-lg border px-3 py-2 text-xs"
+          :class="concurrencySummaryClass"
+        >
+          <div class="font-medium">
+            {{ concurrencySummary.text }}
+          </div>
+          <div
+            v-if="concurrencySummary.detail"
+            class="mt-0.5 text-[11px] opacity-80"
+          >
+            {{ concurrencySummary.detail }}
+          </div>
+          <div
+            v-if="concurrencyDirty && concurrencyPreview"
+            class="mt-0.5 text-[11px] text-indigo-600"
+          >
+            {{ concurrencyPreview }}
+          </div>
+        </div>
       </div>
     </div>
 

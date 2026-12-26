@@ -7,7 +7,7 @@ import json
 from typing import TYPE_CHECKING, Any
 
 from fastapi import APIRouter, Body, Depends, HTTPException, Path as FastApiPath, Response
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 from aistudio_api.api.dependencies import (
     get_account_service,
@@ -72,13 +72,63 @@ class AccountResponse(BaseModel):
     enabled: bool = True
     group: str = "default"
     notes: str = ""
+    max_concurrency: int | None = None
+    effective_max_concurrency: int = 5
+    concurrency_source: str = "default"
 
 
-def to_account_response(account: AccountMeta) -> AccountResponse:
+def _resolve_eff_map(account_service: AccountService) -> dict[str, dict[str, Any]]:
+    from aistudio_api.application.concurrency_limiter import (
+        resolve_account_concurrency_limits,
+    )
+
+    return resolve_account_concurrency_limits(account_service.list_accounts())
+
+
+def to_account_response(
+    account: AccountMeta,
+    *,
+    eff_info: dict[str, Any] | None = None,
+) -> AccountResponse:
     cid = getattr(account, "cookie_id", None) or (
         f"cookie_{account.created_at[:16]}"
         if getattr(account, "created_at", None)
         else f"cookie_{account.id}"
+    )
+    info = eff_info
+    if info is None:
+        from aistudio_api.application.concurrency_limiter import (
+            get_configured_limits,
+            resolve_account_concurrency_limits,
+        )
+
+        lim = get_configured_limits()
+        resolved = resolve_account_concurrency_limits(limits=lim)
+        info = resolved.get(account.id)
+        if info is None:
+            info = resolve_account_concurrency_limits([account], limits=lim).get(
+                account.id
+            )
+
+    raw_mc = getattr(account, "max_concurrency", None)
+    manual_mc: int | None = (
+        max(0, int(raw_mc))
+        if raw_mc is not None and not isinstance(raw_mc, bool)
+        else None
+    )
+    effective_mc = (
+        max(0, int(info["effective"]))
+        if isinstance(info, dict) and "effective" in info
+        else (manual_mc if manual_mc is not None else 5)
+    )
+    source = (
+        str(info["source"])
+        if isinstance(info, dict) and "source" in info
+        else (
+            "disabled"
+            if not getattr(account, "enabled", True)
+            else ("manual" if manual_mc is not None else "default")
+        )
     )
     return AccountResponse(
         id=account.id,
@@ -92,6 +142,9 @@ def to_account_response(account: AccountMeta) -> AccountResponse:
         enabled=getattr(account, "enabled", True),
         group=getattr(account, "group", "default") or "default",
         notes=getattr(account, "notes", "") or "",
+        max_concurrency=manual_mc,
+        effective_max_concurrency=effective_mc,
+        concurrency_source=source,
     )
 
 
@@ -105,6 +158,17 @@ class UpdateGroupRequest(BaseModel):
 
 class UpdateNotesRequest(BaseModel):
     notes: str
+
+
+class UpdateAccountConcurrencyRequest(BaseModel):
+    max_concurrency: int | None = Field(default=None, ge=0)
+
+    @field_validator("max_concurrency", mode="before")
+    @classmethod
+    def _reject_bool(cls, v: Any) -> Any:
+        if isinstance(v, bool):
+            raise ValueError("max_concurrency 不能为布尔值")
+        return v
 
 
 class ToggleAccountRequest(BaseModel):
@@ -203,8 +267,13 @@ async def list_accounts(
     account_service: AccountService = Depends(get_account_service),
 ) -> list[AccountResponse]:
     """列出所有账号。"""
+    from aistudio_api.application.concurrency_limiter import (
+        resolve_account_concurrency_limits,
+    )
+
     accounts = account_service.list_accounts()
-    return [to_account_response(a) for a in accounts]
+    eff_map = resolve_account_concurrency_limits(accounts)
+    return [to_account_response(a, eff_info=eff_map.get(a.id)) for a in accounts]
 
 
 @router.get("/active", response_model=AccountResponse)
@@ -215,7 +284,8 @@ async def get_active_account(
     account = account_service.get_active_account()
     if account is None:
         raise HTTPException(status_code=404, detail="没有活跃账号")
-    return to_account_response(account)
+    eff_map = _resolve_eff_map(account_service)
+    return to_account_response(account, eff_info=eff_map.get(account.id))
 
 
 @router.post("/{account_id}/activate", response_model=AccountResponse)
@@ -237,7 +307,8 @@ async def activate_account(
         runtime_state.rotator.add_account(account.id)
         runtime_state.rotator.clear_cooldown(account.id)
     log.info("激活账号: id=%s, name=%s", account.id, account.name)
-    return to_account_response(account)
+    eff_map = _resolve_eff_map(account_service)
+    return to_account_response(account, eff_info=eff_map.get(account.id))
 
 
 @router.post("/{account_id}/detect-email", response_model=AccountResponse)
@@ -459,7 +530,8 @@ async def update_account(
     if account is None:
         raise HTTPException(status_code=404, detail="账号不存在")
     log.info("账号名称已更新: id=%s, name=%s", account.id, req.name)
-    return to_account_response(account)
+    eff_map = _resolve_eff_map(account_service)
+    return to_account_response(account, eff_info=eff_map.get(account.id))
 
 
 @router.post("/{account_id}/toggle", response_model=AccountResponse)
@@ -481,7 +553,8 @@ async def toggle_account(
 
         await try_switch_account(failed_account_id=account_id)
     log.info("账号状态已切换: id=%s, enabled=%s", account.id, account.enabled)
-    return to_account_response(account)
+    eff_map = _resolve_eff_map(account_service)
+    return to_account_response(account, eff_info=eff_map.get(account.id))
 
 
 @router.put("/{account_id}/group", response_model=AccountResponse)
@@ -495,7 +568,8 @@ async def update_account_group(
     if account is None:
         raise HTTPException(status_code=404, detail="账号不存在")
     log.info("账号分组已更新: id=%s, group=%s", account.id, account.group)
-    return to_account_response(account)
+    eff_map = _resolve_eff_map(account_service)
+    return to_account_response(account, eff_info=eff_map.get(account.id))
 
 
 @router.put("/{account_id}/notes", response_model=AccountResponse)
@@ -508,7 +582,32 @@ async def update_account_notes(
     account = account_service.update_account_notes(account_id, req.notes)
     if account is None:
         raise HTTPException(status_code=404, detail="账号不存在")
-    return to_account_response(account)
+    eff_map = _resolve_eff_map(account_service)
+    return to_account_response(account, eff_info=eff_map.get(account.id))
+
+
+@router.put("/{account_id}/concurrency", response_model=AccountResponse)
+async def update_account_concurrency(
+    account_id: str = FastApiPath(..., pattern=r"^[a-zA-Z0-9_\-\.@]+$"),
+    req: UpdateAccountConcurrencyRequest = Body(...),
+    account_service: AccountService = Depends(get_account_service),
+) -> AccountResponse:
+    """更新单账号自定义并发上限（传 null 恢复自动分配或全局默认）。"""
+    try:
+        account = account_service.update_account_concurrency(
+            account_id, req.max_concurrency
+        )
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e)) from e
+    if account is None:
+        raise HTTPException(status_code=404, detail="账号不存在")
+    log.info(
+        "账号并发上限已更新: id=%s, max_concurrency=%s",
+        account.id,
+        account.max_concurrency,
+    )
+    eff_map = _resolve_eff_map(account_service)
+    return to_account_response(account, eff_info=eff_map.get(account.id))
 
 
 @router.get("/groups/list", response_model=list[str])
@@ -920,7 +1019,11 @@ async def probe_and_import(
         client=client_obj,
     )
 
-    imported_accounts = [to_account_response(account) for account in metas]
+    eff_map = _resolve_eff_map(account_service)
+    imported_accounts = [
+        to_account_response(account, eff_info=eff_map.get(account.id))
+        for account in metas
+    ]
 
     active_account = account_service.get_active_account()
     imported_ids = {meta.id for meta in metas}

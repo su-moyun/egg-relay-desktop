@@ -356,6 +356,7 @@ def _default_config() -> dict[str, object]:
             "strategy": "sticky",
             "per_account_max_concurrency": 5,
             "global_max_concurrency": 0,
+            "auto_distribute_concurrency": True,
             "per_account_rate_limit_count": 0,
             "per_account_rate_limit_window": 60,
             "global_rate_limit_count": 0,
@@ -1181,6 +1182,10 @@ def validate_config_sections(parsed: dict[str, object]) -> None:
         ):
             if num_field in rot and not _is_nonneg_num(rot[num_field]):
                 raise ValueError(f"rotator.{num_field} 必须是非负数字")
+        if "auto_distribute_concurrency" in rot and not isinstance(
+            rot["auto_distribute_concurrency"], bool
+        ):
+            raise ValueError("rotator.auto_distribute_concurrency 必须是布尔值")
         for win_field in (
             "per_account_rate_limit_window",
             "global_rate_limit_window",
@@ -1234,6 +1239,63 @@ def get_configured_rotator_settings(
     if isinstance(def_rotator, dict):
         return def_rotator
     return {}
+
+
+def update_configured_rotator_settings(
+    *,
+    global_max_concurrency: int | None = None,
+    per_account_max_concurrency: int | None = None,
+    auto_distribute_concurrency: bool | None = None,
+    config_path: str | os.PathLike[str] | None = None,
+) -> dict[str, object]:
+    """更新 config.yaml 中 rotator 并发相关设置，校验后原子写入并刷新缓存。"""
+    resolved_path = _resolve_config_path(config_path)
+    if resolved_path.exists():
+        content = resolved_path.read_text(encoding="utf-8")
+        loaded = yaml.safe_load(content)
+        parsed: dict[str, object] = (
+            dict(loaded) if isinstance(loaded, dict) else _default_config()
+        )
+    else:
+        parsed = _default_config()
+
+    raw_rotator = parsed.get("rotator")
+    if isinstance(raw_rotator, dict):
+        rotator_dict = dict(raw_rotator)
+    else:
+        def_rot = _default_config().get("rotator")
+        rotator_dict = dict(def_rot) if isinstance(def_rot, dict) else {}
+
+    if global_max_concurrency is not None:
+        if (
+            isinstance(global_max_concurrency, bool)
+            or not isinstance(global_max_concurrency, int)
+            or global_max_concurrency < 0
+        ):
+            raise ValueError("rotator.global_max_concurrency 必须是非负整数")
+        rotator_dict["global_max_concurrency"] = global_max_concurrency
+    if per_account_max_concurrency is not None:
+        if (
+            isinstance(per_account_max_concurrency, bool)
+            or not isinstance(per_account_max_concurrency, int)
+            or per_account_max_concurrency < 0
+        ):
+            raise ValueError("rotator.per_account_max_concurrency 必须是非负整数")
+        rotator_dict["per_account_max_concurrency"] = per_account_max_concurrency
+    if auto_distribute_concurrency is not None:
+        if not isinstance(auto_distribute_concurrency, bool):
+            raise ValueError("rotator.auto_distribute_concurrency 必须是布尔值")
+        rotator_dict["auto_distribute_concurrency"] = auto_distribute_concurrency
+
+    parsed["rotator"] = rotator_dict
+    validate_config_sections(parsed)
+    atomic_write_text(
+        resolved_path,
+        yaml.safe_dump(parsed, allow_unicode=True, sort_keys=False),
+        mode=0o600,
+    )
+    invalidate_config_cache()
+    return dict(parsed["rotator"])  # type: ignore[arg-type]
 
 
 def get_configured_paid_model_rules(

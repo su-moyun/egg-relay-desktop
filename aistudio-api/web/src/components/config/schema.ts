@@ -367,17 +367,18 @@ export const CONFIG_SCHEMA: Record<string, FieldDefinition> = {
     title: '反代并发与时间窗限流',
     category: 'rotator',
     type: 'number',
-    description: '控制单个上游账号的最大同时请求数（默认 5）及反代总并发/时间窗频率上限。',
-    explanation: '单号并发打满或触发时间窗限流时优先自动分流给其他空闲账号；全池满载或超总并发时快速返回 HTTP 429。填 0 表示不限制。',
+    description: '控制单个上游账号的最大同时请求数（默认 5）、反代最高总并发（global_max_concurrency）与自动平均分配开关（auto_distribute_concurrency），以及时间窗频率上限。',
+    explanation: '当 global_max_concurrency > 0 且开启 auto_distribute_concurrency 时，会把剩余总并发自动平均分配到所有未单独设定并发的启用账号，单账号单独设置（覆盖）会从均分池中排除并优先占用其固定额度；单号并发打满或触发时间窗限流时优先自动分流给其他空闲账号；全池满载或超总并发时快速返回 HTTP 429。填 0 表示不限制。',
     defaultValue: {
       per_account_max_concurrency: 5,
       global_max_concurrency: 0,
+      auto_distribute_concurrency: true,
       per_account_rate_limit_count: 0,
       per_account_rate_limit_window: 60,
       global_rate_limit_count: 0,
       global_rate_limit_window: 60,
     },
-    tags: ['并发控制', '频率限制', '429'],
+    tags: ['并发控制', '自动均分', '频率限制', '429'],
   },
 }
 

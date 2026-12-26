@@ -15,8 +15,10 @@ import {
   Mail,
   Tag,
   Check,
+  Gauge,
 } from 'lucide-vue-next'
 import { useAccountsStore } from '@/stores/accounts.ts'
+import { useToastStore } from '@/stores/toast.ts'
 
 const props = defineProps<{
   account: AccountWithStats
@@ -48,11 +50,15 @@ const todayRequests = computed(() => {
 })
 
 const accountsStore = useAccountsStore()
+const toast = useToastStore()
 const detectingEmail = ref(false)
 const detectingTier = ref(false)
 const togglingEnabled = ref(false)
 const editingGroup = ref(false)
 const groupInput = ref('')
+const editingConcurrency = ref(false)
+const concurrencyInput = ref('')
+const savingConcurrency = ref(false)
 
 const accountTier = computed(() => {
   return props.account.tier || 'Free'
@@ -61,6 +67,117 @@ const accountTier = computed(() => {
 const isEnabled = computed(() => {
   return props.account.enabled !== false
 })
+
+const inflightConcurrency = computed(() => {
+  const stats = accountsStore.rotationStats?.concurrency?.accounts?.[props.account.id]
+  return stats?.inflight || 0
+})
+
+const concurrencySource = computed(() => {
+  if (!isEnabled.value) return 'disabled'
+  const src = props.account.concurrency_source
+  if (src) return src
+  if (props.account.max_concurrency === null) return 'auto'
+  if (typeof props.account.max_concurrency === 'number') return 'manual'
+  return 'default'
+})
+
+const effectiveConcurrencyLabel = computed(() => {
+  const eff = props.account.effective_max_concurrency
+  if (eff === undefined || eff === null || eff === 0) return '∞'
+  return String(eff)
+})
+
+const concurrencyBadge = computed<{ label: string; cls: string; title: string }>(() => {
+  const used = inflightConcurrency.value
+  if (!isEnabled.value) {
+    return {
+      label: `并发 ${used} · 已停用`,
+      cls: 'bg-gray-100 text-gray-500 border-gray-200',
+      title: '账号已停用，点击仍可预设置单独并发',
+    }
+  }
+  const src = concurrencySource.value
+  if (src === 'manual') {
+    const isUnlimited = props.account.max_concurrency === 0 || props.account.effective_max_concurrency === 0
+    return {
+      label: isUnlimited ? `并发 ${used}/∞ · 单独不限` : `并发 ${used}/${effectiveConcurrencyLabel.value} · 单独设置`,
+      cls: 'bg-purple-50 text-purple-700 border-purple-300',
+      title: '该账号已单独设置并发（不参与最高总并发自动均分），点击可修改或恢复自动',
+    }
+  }
+  if (src === 'auto') {
+    return {
+      label: `并发 ${used}/${effectiveConcurrencyLabel.value} · 自动均分`,
+      cls: 'bg-indigo-50 text-indigo-700 border-indigo-200',
+      title: '该账号并发由最高总并发自动平均分配，点击可单独覆盖',
+    }
+  }
+  return {
+    label: `并发 ${used}/${effectiveConcurrencyLabel.value} · 默认`,
+    cls: 'bg-sky-50 text-sky-700 border-sky-200',
+    title: '该账号使用全局单号默认并发兜底，点击可单独覆盖',
+  }
+})
+
+function startEditConcurrency() {
+  if (editingConcurrency.value) {
+    cancelEditConcurrency()
+    return
+  }
+  const manual = props.account.max_concurrency
+  if (typeof manual === 'number') {
+    concurrencyInput.value = String(manual)
+  } else if (typeof props.account.effective_max_concurrency === 'number') {
+    concurrencyInput.value = String(props.account.effective_max_concurrency)
+  } else {
+    concurrencyInput.value = ''
+  }
+  editingConcurrency.value = true
+}
+
+function cancelEditConcurrency() {
+  editingConcurrency.value = false
+  concurrencyInput.value = ''
+}
+
+async function saveConcurrency() {
+  if (savingConcurrency.value) return
+  const raw = concurrencyInput.value.trim()
+  if (raw === '') {
+    toast.error('请输入非负整数（>=1 固定并发，0 = 单独不限），或点击「恢复自动」')
+    return
+  }
+  const val = Number(raw)
+  if (!Number.isInteger(val) || val < 0) {
+    toast.error('并发数必须是非负整数（>=1 固定并发，0 = 单独不限）')
+    return
+  }
+  savingConcurrency.value = true
+  try {
+    const ok = await accountsStore.updateAccountConcurrency(props.account.id, val)
+    if (ok) {
+      editingConcurrency.value = false
+      concurrencyInput.value = ''
+    }
+  } finally {
+    savingConcurrency.value = false
+  }
+}
+
+async function restoreAutoConcurrency() {
+  if (savingConcurrency.value) return
+  savingConcurrency.value = true
+  try {
+    const ok = await accountsStore.updateAccountConcurrency(props.account.id, null)
+    if (ok) {
+      editingConcurrency.value = false
+      concurrencyInput.value = ''
+    }
+  } finally {
+    savingConcurrency.value = false
+  }
+}
 
 async function handleToggleEnabled() {
   togglingEnabled.value = true
@@ -258,6 +375,20 @@ async function handleDetectTier() {
           </Badge>
         </div>
 
+        <!-- Concurrency Button (click to edit per-account concurrency) -->
+        <button
+          type="button"
+          class="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-lg border text-[11px] font-mono font-semibold shrink-0 transition-all hover:shadow-xs hover:ring-2 hover:ring-indigo-400/35 cursor-pointer"
+          :class="[concurrencyBadge.cls, { 'ring-2 ring-purple-400/60': editingConcurrency, 'opacity-50 cursor-wait': savingConcurrency }]"
+          :title="concurrencyBadge.title"
+          :disabled="savingConcurrency"
+          @click="startEditConcurrency"
+        >
+          <Gauge class="w-3 h-3" />
+          <span>{{ concurrencyBadge.label }}</span>
+          <Edit2 class="w-2.5 h-2.5 opacity-75 ml-0.5" />
+        </button>
+
         <!-- Status Pill -->
         <div
           v-if="!isEnabled"
@@ -342,6 +473,57 @@ async function handleDetectTier() {
             <Trash2 class="w-3.5 h-3.5" />
           </button>
         </div>
+      </div>
+    </div>
+
+    <!-- Inline Per-Account Concurrency Editor -->
+    <div
+      v-if="editingConcurrency"
+      class="mt-2.5 rounded-lg border border-purple-200 bg-purple-50/50 px-3 py-2"
+    >
+      <div class="flex flex-wrap items-center gap-2 text-xs">
+        <span class="inline-flex items-center gap-1 font-semibold text-purple-900">
+          <Gauge class="w-3.5 h-3.5" />
+          <span>单独设置并发</span>
+        </span>
+        <input
+          v-model="concurrencyInput"
+          type="number"
+          min="0"
+          step="1"
+          class="w-24 px-2 py-1 bg-white border border-purple-200 rounded-lg text-xs font-mono outline-none focus:border-purple-500 focus:ring-2 focus:ring-purple-500/20"
+          placeholder=">=1 或 0"
+          @keydown.enter.prevent="saveConcurrency"
+          @keydown.esc.prevent="cancelEditConcurrency"
+        >
+        <button
+          type="button"
+          class="px-2.5 py-1 rounded-lg bg-purple-600 text-white hover:bg-purple-700 disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer text-[11px] font-medium transition-colors"
+          :disabled="savingConcurrency"
+          @click="saveConcurrency"
+        >
+          {{ savingConcurrency ? '保存中...' : '保存' }}
+        </button>
+        <button
+          type="button"
+          class="px-2.5 py-1 rounded-lg bg-white border border-gray-200 text-gray-700 hover:bg-gray-50 disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer text-[11px] font-medium transition-colors"
+          :disabled="savingConcurrency"
+          title="清空单独覆盖，重新参与最高总并发自动平均分配"
+          @click="restoreAutoConcurrency"
+        >
+          恢复自动
+        </button>
+        <button
+          type="button"
+          class="px-2.5 py-1 rounded-lg text-gray-500 hover:text-gray-800 hover:bg-gray-100 disabled:opacity-50 cursor-pointer text-[11px] font-medium transition-colors"
+          :disabled="savingConcurrency"
+          @click="cancelEditConcurrency"
+        >
+          取消
+        </button>
+        <span class="text-[11px] text-gray-500 leading-relaxed">
+          输入正整数（>=1）= 单独固定并发，不再参与自动均分；输入 <code class="font-mono text-gray-700">0</code> = 该账号单独不限；点击「恢复自动」= 清空覆盖重新参与自动均分。
+        </span>
       </div>
     </div>
 

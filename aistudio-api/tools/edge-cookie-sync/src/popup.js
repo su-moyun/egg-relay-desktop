@@ -7,6 +7,7 @@ import {
   loadSyncState,
   normalizeServerUrl,
   saveSettings,
+  syncCookiesToProxy,
   tryReadConsoleTokenFromTabs,
 } from "./shared.js";
 
@@ -286,6 +287,9 @@ async function refreshAll() {
 
   const status = await checkServerStatus(settings);
   renderServerStatus(status);
+  if (settings.autoSyncEnabled) {
+    chrome.runtime.sendMessage({ type: "ENSURE_ALARM" }).catch(() => {});
+  }
   const insecureWarning = getInsecureHttpWarning(settings.serverUrl);
   if (insecureWarning) {
     const existing = String(el.feedbackBanner.textContent || "").trim();
@@ -423,6 +427,44 @@ el.copyJsonBtn.addEventListener("click", async () => {
   }
 });
 
+function isDisconnectedSwError(err) {
+  const msg = String(err?.message || err || "");
+  return /Receiving end does not exist|Could not establish connection|message port closed/i.test(msg);
+}
+
+async function runManualSyncWithFallback() {
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    try {
+      return await chrome.runtime.sendMessage({ type: "MANUAL_SYNC" });
+    } catch (err) {
+      if (!isDisconnectedSwError(err)) {
+        throw err;
+      }
+      if (attempt === 0) {
+        await new Promise((r) => setTimeout(r, 200));
+      }
+    }
+  }
+  // MV3 Service Worker 被 Edge 休眠或未及时唤醒时，直接在弹窗上下文兜底执行抓取导入
+  try {
+    const res = await syncCookiesToProxy({
+      trigger: "manual",
+      allowWakeTab: true,
+    });
+    chrome.action?.setBadgeText?.({ text: String(res.importedCount || "OK") });
+    chrome.action?.setBadgeBackgroundColor?.({ color: "#10b981" });
+    return { ok: true, result: res };
+  } catch (err) {
+    chrome.action?.setBadgeText?.({ text: err?.loggedOut ? "LOG" : "!" });
+    chrome.action?.setBadgeBackgroundColor?.({ color: err?.loggedOut ? "#f59e0b" : "#ef4444" });
+    return {
+      ok: false,
+      status: err?.status || 0,
+      error: err?.message || "导入失败",
+    };
+  }
+}
+
 el.syncBtn.addEventListener("click", async () => {
   showFeedback("", "info");
   const saved = await persistFormSettings({ askPermission: true });
@@ -436,7 +478,7 @@ el.syncBtn.addEventListener("click", async () => {
       : "正在刷新并探测导入 (u/0..)...";
 
   try {
-    const res = await chrome.runtime.sendMessage({ type: "MANUAL_SYNC" });
+    const res = await runManualSyncWithFallback();
     if (!res?.ok) {
       if (res?.status === 401) {
         setSettingsExpanded(true);

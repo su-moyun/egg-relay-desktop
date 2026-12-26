@@ -6,6 +6,7 @@ import type {
   Account,
   AccountWithStats,
   AccountRotationStats,
+  RotationStatusResponse,
   ImportCookiesRequest,
   ProbeAndImportRequest,
   ImportBundleRequest,
@@ -20,6 +21,7 @@ export const useAccountsStore = defineStore('accounts', () => {
   const rotationAccounts = computed<Record<string, AccountRotationStats>>(() => {
     return systemStore.rotation?.accounts || {}
   })
+  const rotationStats = computed<RotationStatusResponse | null>(() => systemStore.rotation)
   const loading = ref(false)
   const activatingId = ref<string | null>(null)
   const importing = ref(false)
@@ -208,6 +210,26 @@ export const useAccountsStore = defineStore('accounts', () => {
     }
   }
 
+  async function updateAccountConcurrency(id: string, maxConcurrency: number | null) {
+    const toast = useToastStore()
+    try {
+      await accountsApi.updateConcurrency(id, maxConcurrency)
+      if (maxConcurrency === null) {
+        toast.success('已恢复为自动平均分配并发')
+      } else if (maxConcurrency === 0) {
+        toast.success('已设置为单独不限并发')
+      } else {
+        toast.success(`已单独设置该账号最高并发为 ${maxConcurrency}`)
+      }
+      await fetchAll()
+      return true
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : '更新并发设置失败'
+      toast.error(msg)
+      return false
+    }
+  }
+
   async function importCookies(payload: ImportCookiesRequest) {
     const toast = useToastStore()
     importing.value = true
@@ -307,6 +329,7 @@ export const useAccountsStore = defineStore('accounts', () => {
     activeAccount,
     activeId,
     rotationAccounts,
+    rotationStats,
     accountRows,
     loading,
     activatingId,
@@ -316,6 +339,7 @@ export const useAccountsStore = defineStore('accounts', () => {
     deleteAccount,
     deleteCookieGroup,
     updateAccountName,
+    updateAccountConcurrency,
     importCookies,
     probeAndImport,
     importBundle,

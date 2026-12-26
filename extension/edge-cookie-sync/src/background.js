@@ -22,12 +22,20 @@ function setBadge(text, color) {
   }
 }
 
-async function ensureWatchdogAlarm() {
+async function ensureWatchdogAlarm({ force = false } = {}) {
   await chrome.alarms.clear("periodic-cookie-check").catch(() => {});
+  if (!force) {
+    const existing = await chrome.alarms.get(LOCAL_WATCHDOG_ALARM).catch(() => null);
+    if (existing && Math.abs((existing.periodInMinutes || 0) - 1) < 0.01) {
+      return;
+    }
+  }
   await chrome.alarms.clear(LOCAL_WATCHDOG_ALARM).catch(() => {});
   // Lightweight local-only check against 127.0.0.1:8080 every 1 minute
   chrome.alarms.create(LOCAL_WATCHDOG_ALARM, { periodInMinutes: 1 });
 }
+
+ensureWatchdogAlarm().catch(() => {});
 
 async function runExclusiveSync(fn) {
   if (syncInFlight) {
@@ -156,14 +164,14 @@ function scheduleCookieChangedSync({ force = false, delayMs = 5000 } = {}) {
 }
 
 chrome.runtime.onInstalled.addListener(async () => {
-  await ensureWatchdogAlarm();
+  await ensureWatchdogAlarm({ force: true });
   setTimeout(() => {
     performAutoSyncIfNeeded("install").catch(() => {});
   }, 1500);
 });
 
 chrome.runtime.onStartup.addListener(async () => {
-  await ensureWatchdogAlarm();
+  await ensureWatchdogAlarm({ force: true });
   setTimeout(() => {
     performAutoSyncIfNeeded("startup").catch(() => {});
   }, 3000);
@@ -250,8 +258,8 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
     return true;
   }
 
-  if (msg.type === "RESET_ALARM") {
-    ensureWatchdogAlarm()
+  if (msg.type === "RESET_ALARM" || msg.type === "ENSURE_ALARM") {
+    ensureWatchdogAlarm({ force: msg.type === "RESET_ALARM" })
       .then(() => sendResponse({ ok: true }))
       .catch(() => sendResponse({ ok: false }));
     return true;

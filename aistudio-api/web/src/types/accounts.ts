@@ -12,6 +12,12 @@ export interface Account {
   enabled: boolean
   group: string
   notes?: string
+  /** 单账号并发覆盖：null=跟随总并发自动分配/全局默认，0=单独不限，>=1=单独固定并发 */
+  max_concurrency?: number | null
+  /** 后端计算后的实际生效并发上限（0 表示不限制） */
+  effective_max_concurrency?: number
+  /** 并发来源：manual=单独设置，auto=总并发自动均分，default=全局默认兜底，disabled=已停用 */
+  concurrency_source?: 'manual' | 'auto' | 'default' | 'disabled' | string
 }
 
 export type AccountWithStats = Omit<Account, 'last_used' | 'auth_user' | 'email'> &

@@ -45,3 +45,20 @@ export interface CreateApiKeyRequest {
 export interface UpdateApiKeyRequest {
   name: string
 }
+
+export interface RotatorConcurrencyConfig {
+  global_max_concurrency: number
+  per_account_max_concurrency: number
+  auto_distribute_concurrency: boolean
+  enabled_account_count: number
+  auto_account_count: number
+  manual_account_count: number
+  snapshot?: {
+    global_inflight: number
+    global_max_concurrency: number
+    per_account_max_concurrency: number
+    auto_distribute_concurrency: boolean
+    accounts: Record<string, { inflight: number; recent_requests: number }>
+    account_limits: Record<string, { effective: number; manual: number | null; source: string }>
+  }
+}

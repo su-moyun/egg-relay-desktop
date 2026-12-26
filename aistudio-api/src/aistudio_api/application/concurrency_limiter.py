@@ -42,6 +42,7 @@ class RateLimitExceededError(Exception):
 class RotatorRateLimits:
     per_account_max_concurrency: int = DEFAULT_PER_ACCOUNT_MAX_CONCURRENCY
     global_max_concurrency: int = 0
+    auto_distribute_concurrency: bool = True
     per_account_rate_limit_count: int = 0
     per_account_rate_limit_window: int = DEFAULT_RATE_LIMIT_WINDOW
     global_rate_limit_count: int = 0
@@ -76,6 +77,9 @@ def get_configured_limits(config_path: object = None) -> RotatorRateLimits:
     except Exception:  # noqa: BLE001
         rot_cfg = {}
 
+    raw_auto = rot_cfg.get("auto_distribute_concurrency")
+    auto_distribute = raw_auto if isinstance(raw_auto, bool) else True
+
     return RotatorRateLimits(
         per_account_max_concurrency=_parse_nonneg_int(
             rot_cfg.get("per_account_max_concurrency"),
@@ -84,6 +88,7 @@ def get_configured_limits(config_path: object = None) -> RotatorRateLimits:
         global_max_concurrency=_parse_nonneg_int(
             rot_cfg.get("global_max_concurrency"), 0
         ),
+        auto_distribute_concurrency=auto_distribute,
         per_account_rate_limit_count=_parse_nonneg_int(
             rot_cfg.get("per_account_rate_limit_count"), 0
         ),
@@ -97,6 +102,113 @@ def get_configured_limits(config_path: object = None) -> RotatorRateLimits:
             rot_cfg.get("global_rate_limit_window"), DEFAULT_RATE_LIMIT_WINDOW
         ),
     )
+
+
+def resolve_account_concurrency_limits(
+    accounts: Any = None,
+    *,
+    limits: RotatorRateLimits | None = None,
+) -> dict[str, dict[str, Any]]:
+    """计算每个账号当前生效的并发上限、手动覆写值及来源（manual/auto/default/disabled）。"""
+    lim = limits or get_configured_limits()
+    if accounts is None:
+        try:
+            from aistudio_api.api.state import runtime_state
+
+            svc = runtime_state.account_service
+            if svc is None:
+                return {}
+            accounts = svc.list_accounts()
+        except Exception:  # noqa: BLE001
+            return {}
+
+    result: dict[str, dict[str, Any]] = {}
+    enabled_items: list[tuple[str, int | None]] = []
+
+    for acc in accounts:
+        acc_id = str(getattr(acc, "id", "") or "").strip()
+        if not acc_id:
+            continue
+        enabled = bool(getattr(acc, "enabled", True))
+        raw_mc = getattr(acc, "max_concurrency", None)
+        manual_val: int | None = None
+        if raw_mc is not None and not isinstance(raw_mc, bool):
+            try:
+                parsed_mc = int(raw_mc)
+                if parsed_mc >= 0:
+                    manual_val = max(0, parsed_mc)
+            except (ValueError, TypeError):
+                manual_val = None
+
+        if not enabled:
+            result[acc_id] = {
+                "effective": manual_val if manual_val is not None else 0,
+                "manual": manual_val,
+                "source": "disabled",
+            }
+            continue
+
+        enabled_items.append((acc_id, manual_val))
+
+    if lim.global_max_concurrency > 0 and lim.auto_distribute_concurrency:
+        manual_sum = 0
+        auto_ids: list[str] = []
+        for acc_id, manual_val in enabled_items:
+            if manual_val is not None:
+                result[acc_id] = {
+                    "effective": manual_val,
+                    "manual": manual_val,
+                    "source": "manual",
+                }
+                if manual_val > 0:
+                    manual_sum += manual_val
+            else:
+                auto_ids.append(acc_id)
+
+        auto_ids.sort()
+        if auto_ids:
+            remaining = max(0, lim.global_max_concurrency - manual_sum)
+            base, rem = divmod(remaining, len(auto_ids))
+            for i, acc_id in enumerate(auto_ids):
+                alloc = max(1, base + (1 if i < rem else 0))
+                result[acc_id] = {
+                    "effective": alloc,
+                    "manual": None,
+                    "source": "auto",
+                }
+    else:
+        for acc_id, manual_val in enabled_items:
+            if manual_val is not None:
+                result[acc_id] = {
+                    "effective": manual_val,
+                    "manual": manual_val,
+                    "source": "manual",
+                }
+            else:
+                result[acc_id] = {
+                    "effective": lim.per_account_max_concurrency,
+                    "manual": None,
+                    "source": "default",
+                }
+
+    return result
+
+
+def get_effective_account_max_concurrency(
+    account_id: str,
+    *,
+    limits: RotatorRateLimits | None = None,
+) -> int:
+    """查询单个账号当前实际生效的并发上限；未找到时回落至 per_account_max_concurrency。"""
+    lim = limits or get_configured_limits()
+    clean_id = (account_id or "").strip()
+    if not clean_id:
+        return lim.per_account_max_concurrency
+    resolved = resolve_account_concurrency_limits(limits=lim)
+    info = resolved.get(clean_id)
+    if info is not None and "effective" in info:
+        return max(0, int(info["effective"]))
+    return lim.per_account_max_concurrency
 
 
 def _prune_deque(q: deque[float], cutoff: float) -> None:
@@ -177,6 +289,7 @@ class RequestConcurrencyGuard:
         cur_ts = time.monotonic() if now is None else float(now)
         lim = get_configured_limits()
         self.limits = lim
+        acc_limit = get_effective_account_max_concurrency(clean_id, limits=lim)
         retain_win = max(lim.per_account_rate_limit_window, 60)
 
         with _LOCK:
@@ -190,13 +303,10 @@ class RequestConcurrencyGuard:
                 self._account_id = None
 
             cur_inflight = _ACCOUNT_INFLIGHT.get(clean_id, 0)
-            if (
-                lim.per_account_max_concurrency > 0
-                and cur_inflight >= lim.per_account_max_concurrency
-            ):
+            if acc_limit > 0 and cur_inflight >= acc_limit:
                 return (
                     False,
-                    f"账号 {clean_id} 当前并发已满（{cur_inflight}/{lim.per_account_max_concurrency}）",
+                    f"账号 {clean_id} 当前并发已满（{cur_inflight}/{acc_limit}）",
                     1,
                 )
 
@@ -302,15 +412,13 @@ def is_account_capacity_available(
     if not clean_id:
         return True
     lim = get_configured_limits()
+    acc_limit = get_effective_account_max_concurrency(clean_id, limits=lim)
     cur_ts = time.monotonic() if now is None else float(now)
     with _LOCK:
         cur_inflight = _ACCOUNT_INFLIGHT.get(clean_id, 0)
         if clean_id == exclude_account_id and cur_inflight > 0:
             cur_inflight -= 1
-        if (
-            lim.per_account_max_concurrency > 0
-            and cur_inflight >= lim.per_account_max_concurrency
-        ):
+        if acc_limit > 0 and cur_inflight >= acc_limit:
             return False
         if lim.per_account_rate_limit_count > 0:
             q = _ACCOUNT_WINDOW_HITS.get(clean_id)
@@ -324,6 +432,7 @@ def is_account_capacity_available(
 def get_concurrency_snapshot(*, now: float | None = None) -> dict[str, Any]:
     """返回全局与逐账号实时并发数与最近时间窗请求统计。"""
     lim = get_configured_limits()
+    account_limits = resolve_account_concurrency_limits(limits=lim)
     cur_ts = time.monotonic() if now is None else float(now)
     with _LOCK:
         _prune_deque(_GLOBAL_WINDOW_HITS, cur_ts - max(lim.global_rate_limit_window, 60))
@@ -347,6 +456,7 @@ def get_concurrency_snapshot(*, now: float | None = None) -> dict[str, Any]:
         return {
             "global_inflight": _GLOBAL_INFLIGHT,
             "global_max_concurrency": lim.global_max_concurrency,
+            "auto_distribute_concurrency": lim.auto_distribute_concurrency,
             "global_recent_requests": g_recent,
             "global_rate_limit_count": lim.global_rate_limit_count,
             "global_rate_limit_window": lim.global_rate_limit_window,
@@ -354,6 +464,7 @@ def get_concurrency_snapshot(*, now: float | None = None) -> dict[str, Any]:
             "per_account_rate_limit_count": lim.per_account_rate_limit_count,
             "per_account_rate_limit_window": lim.per_account_rate_limit_window,
             "accounts": acc_map,
+            "account_limits": account_limits,
         }
 
 

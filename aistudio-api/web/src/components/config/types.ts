@@ -104,6 +104,7 @@ export interface RotatorConfig {
   strategy?: 'sticky' | 'round_robin' | string
   per_account_max_concurrency?: number
   global_max_concurrency?: number
+  auto_distribute_concurrency?: boolean
   per_account_rate_limit_count?: number
   per_account_rate_limit_window?: number
   global_rate_limit_count?: number

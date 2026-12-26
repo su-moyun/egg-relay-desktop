@@ -269,6 +269,18 @@ class AccountService:
         """更新账号运维备注。"""
         return self._store.update_account_notes(account_id, notes)
 
+    def update_account_concurrency(
+        self, account_id: str, max_concurrency: int | None
+    ) -> AccountMeta | None:
+        """更新账号单号并发覆写（None 表示恢复自动分配或全局默认）。"""
+        if max_concurrency is not None and (
+            isinstance(max_concurrency, bool)
+            or not isinstance(max_concurrency, int)
+            or max_concurrency < 0
+        ):
+            raise ValueError("max_concurrency 必须是 >= 0 的整数或 None")
+        return self._store.update_account_concurrency(account_id, max_concurrency)
+
     def list_groups(self) -> list[str]:
         """列出当前存在的所有分组。"""
         return self._store.list_groups()

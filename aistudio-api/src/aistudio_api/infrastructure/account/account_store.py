@@ -85,6 +85,7 @@ class AccountMeta:
     enabled: bool = True
     group: str = "default"
     notes: str = ""
+    max_concurrency: int | None = None
 
     def to_dict(self) -> dict[str, object]:
         return asdict(self)
@@ -94,6 +95,17 @@ class AccountMeta:
         raw_enabled = data.get("enabled")
         enabled = True if raw_enabled is None else bool(raw_enabled)
         raw_group = str(data.get("group") or "default").strip()
+        raw_mc = data.get("max_concurrency")
+        max_concurrency: int | None = None
+        if raw_mc is not None and not isinstance(raw_mc, bool):
+            try:
+                parsed_mc = (
+                    int(raw_mc.strip()) if isinstance(raw_mc, str) else int(raw_mc)
+                )
+                if parsed_mc >= 0:
+                    max_concurrency = max(0, parsed_mc)
+            except (ValueError, TypeError):
+                max_concurrency = None
         return cls(
             id=str(data.get("id") or ""),
             name=str(data.get("name") or ""),
@@ -116,6 +128,7 @@ class AccountMeta:
             enabled=enabled,
             group=raw_group or "default",
             notes=str(data.get("notes") or ""),
+            max_concurrency=max_concurrency,
         )
 
 
@@ -789,6 +802,33 @@ class AccountStore:
         if acc is None:
             return None
         acc.notes = str(notes or "")
+        account_dir = _safe_account_dir(self._accounts_dir, acc.id)
+        meta_path = account_dir / "meta.json"
+        if meta_path.exists():
+            _atomic_write_json(meta_path, acc.to_dict())
+        self._save_registry(registry)
+        return acc
+
+    def update_account_concurrency(
+        self, account_id: str, max_concurrency: int | None
+    ) -> AccountMeta | None:
+        """更新单个账号的自定义并发上限（None 表示取消单独覆写）。"""
+        if max_concurrency is not None:
+            if (
+                isinstance(max_concurrency, bool)
+                or not isinstance(max_concurrency, int)
+                or max_concurrency < 0
+            ):
+                raise ValueError("max_concurrency 必须是 >= 0 的整数或 None")
+            normalized: int | None = int(max_concurrency)
+        else:
+            normalized = None
+
+        registry = self._load_registry()
+        acc = self._find_registered_account(registry, account_id)
+        if acc is None:
+            return None
+        acc.max_concurrency = normalized
         account_dir = _safe_account_dir(self._accounts_dir, acc.id)
         meta_path = account_dir / "meta.json"
         if meta_path.exists():
