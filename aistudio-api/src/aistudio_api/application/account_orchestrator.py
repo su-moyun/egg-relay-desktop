@@ -119,7 +119,7 @@ async def _ensure_bound_account(
     return True
 
 
-async def try_switch_account(
+async def _try_switch_account_with_id(
     model: str | None = None,
     failed_account_id: str | None = None,
     required_tiers: tuple[str, ...] | list[str] | None = None,
@@ -128,8 +128,8 @@ async def try_switch_account(
     expected_cookie_id: str | None = None,
     failed_account_ids: set[str] | list[str] | None = None,
     respect_capacity: bool = False,
-) -> bool:
-    """尝试切换到下一个对目标 model 可用的账号。防止并发级联切号。"""
+) -> tuple[bool, str | None]:
+    """尝试切换到下一个对目标 model 可用的账号并返回 `(是否成功, 选中的 account_id)`。"""
     global _last_switch_time
     entry_time = time.time()
 
@@ -171,7 +171,7 @@ async def try_switch_account(
                 and (not respect_capacity or is_account_capacity_available(cur_active.id))
                 and _is_session_bound_to_account(cur_active.id)
             ):
-                return True
+                return True, cur_active.id
 
     async with _get_switch_lock():
         rotator = runtime_state.rotator
@@ -185,7 +185,7 @@ async def try_switch_account(
             or client.session is None
         ):
             _clear_gateway_context()
-            return False
+            return False, None
 
         current_active = account_service.get_active_account()
         current_id = current_active.id if current_active else None
@@ -210,8 +210,10 @@ async def try_switch_account(
                     in allowed_tier_keys
                 )
                 and rotator.is_account_available(current_id, model=model)
+                and (not respect_capacity or is_account_capacity_available(current_id))
             ):
-                return await _ensure_bound_account(current_id)
+                ok = await _ensure_bound_account(current_id)
+                return (True, current_id) if ok else (False, None)
             # 忽略旧代际处罚，但仍须选择并绑定一个当前可用账号。
             failed_account_id = None
             is_session_expired = False
@@ -245,7 +247,8 @@ async def try_switch_account(
                 current_id,
                 model,
             )
-            return await _ensure_bound_account(current_id)
+            ok = await _ensure_bound_account(current_id)
+            return (True, current_id) if ok else (False, None)
         # 双重检查 2：如果已经由并发协程切换到了新账号，且新账号对当前 model 可用，则直接复用
         if (
             failed_account_id
@@ -267,7 +270,8 @@ async def try_switch_account(
                 current_id,
                 model,
             )
-            return await _ensure_bound_account(current_id)
+            ok = await _ensure_bound_account(current_id)
+            return (True, current_id) if ok else (False, None)
         next_account = await rotator.get_next_account(
             model=model,
             current_account_id=current_id,
@@ -290,7 +294,7 @@ async def try_switch_account(
                     failed_account_id,
                 )
             _clear_gateway_context()
-            return False
+            return False, None
 
         if (
             current_id is None
@@ -308,14 +312,14 @@ async def try_switch_account(
                     next_account.tier,
                     model,
                 )
-            return activated
+            return (True, next_account.id) if activated else (False, None)
         # 登录态失效严禁在原账号原地重试
         if is_session_expired and (
             failed_account_id == current_id or next_account.id == failed_account_id
         ):
             logger.error("账号 %s 登录态已失效，跳过原地重试", failed_account_id)
             _clear_gateway_context()
-            return False
+            return False, None
 
         # 单账号模式或所有其他账号均不可用时（非登录态失效，如偶发 403 鉴权波动），如果指定了 failed_account_id，强制刷新当前会话
         if failed_account_id and failed_account_id == current_id:
@@ -327,7 +331,7 @@ async def try_switch_account(
             if activated:
                 rotator.clear_cooldown(current_id, model=model)
                 _last_switch_time = time.time()
-            return activated
+            return (True, current_id) if activated else (False, None)
         if (
             current_id
             and (
@@ -339,10 +343,35 @@ async def try_switch_account(
                 )
             )
             and rotator.is_account_available(current_id, model=model)
+            and (not respect_capacity or is_account_capacity_available(current_id))
         ):
-            return await _ensure_bound_account(current_id)
+            ok = await _ensure_bound_account(current_id)
+            return (True, current_id) if ok else (False, None)
         _clear_gateway_context()
-        return False
+        return False, None
+
+
+async def try_switch_account(
+    model: str | None = None,
+    failed_account_id: str | None = None,
+    required_tiers: tuple[str, ...] | list[str] | None = None,
+    *,
+    is_session_expired: bool = False,
+    expected_cookie_id: str | None = None,
+    failed_account_ids: set[str] | list[str] | None = None,
+    respect_capacity: bool = False,
+) -> bool:
+    """尝试切换到下一个对目标 model 可用的账号。防止并发级联切号。"""
+    ok, _ = await _try_switch_account_with_id(
+        model=model,
+        failed_account_id=failed_account_id,
+        required_tiers=required_tiers,
+        is_session_expired=is_session_expired,
+        expected_cookie_id=expected_cookie_id,
+        failed_account_ids=failed_account_ids,
+        respect_capacity=respect_capacity,
+    )
+    return ok
 
 
 async def _resolve_active_session_context(
@@ -392,7 +421,64 @@ async def ensure_active_account(
     account_svc = runtime_state.account_service
     rotator = runtime_state.rotator
     current = account_svc.get_active_account() if account_svc else None
+    guard = get_current_guard()
     allowed_tiers: set[str] | None = None
+    tier_tuple: tuple[str, ...] | None = None
+
+    async def _claim_and_resolve(
+        candidate_id: str | None,
+        *,
+        required_tiers: tuple[str, ...] | None = None,
+    ) -> SessionContext | None:
+        if not candidate_id:
+            return await _resolve_active_session_context()
+        if guard is None:
+            return await _resolve_active_session_context(candidate_id)
+
+        busy_ids: set[str] = set()
+        last_reason = ""
+        last_retry = 1
+        cur_id: str | None = candidate_id
+        max_hops = max(2, len(account_svc.list_accounts()) + 1 if account_svc else 2)
+        for _ in range(max_hops):
+            if not cur_id:
+                break
+            ok, reason, retry_after = guard.acquire_account(cur_id)
+            if ok:
+                return await _resolve_active_session_context(cur_id)
+            busy_ids.add(cur_id)
+            last_reason = reason
+            last_retry = max(1, retry_after)
+            logger.info("账号 %s 并发或频率已满（%s），尝试分流其他可用账号", cur_id, reason)
+            switched, picked_id = await _try_switch_account_with_id(
+                model=model,
+                failed_account_id=cur_id,
+                required_tiers=required_tiers,
+                failed_account_ids=busy_ids,
+                respect_capacity=True,
+            )
+            if not switched:
+                raise HTTPException(
+                    status_code=429,
+                    detail={
+                        "message": f"{last_reason}，且账号池暂无空闲可用账号，请稍后重试。",
+                        "type": "rate_limit_error",
+                    },
+                    headers={"Retry-After": str(last_retry)},
+                )
+            if picked_id:
+                cur_id = picked_id
+            else:
+                next_acc = account_svc.get_active_account() if account_svc else None
+                cur_id = next_acc.id if next_acc else None
+        raise HTTPException(
+            status_code=429,
+            detail={
+                "message": f"{last_reason or '账号并发或频率已达上限'}，请稍后重试。",
+                "type": "rate_limit_error",
+            },
+            headers={"Retry-After": str(last_retry)},
+        )
 
     # 核心拦截：检测目标模型是否为 Paid 模型且当前账号层级不满足要求（含重试期间被并发请求切到 Free 的场景）
     if model:
@@ -414,6 +500,7 @@ async def ensure_active_account(
                     else {"ultra", "ultra_20x"}
                 )
             )
+            tier_tuple = tuple(req_tiers) if req_tiers else tuple(allowed_tiers)
             cur_tier = normalize_benefit_tier(current.tier if current else None)
             if not current or cur_tier.lower() not in allowed_tiers:
                 logger.info(
@@ -423,13 +510,25 @@ async def ensure_active_account(
                     current.id if current else "none",
                     cur_tier,
                 )
-                switched = await try_switch_account(
+                switched, picked_id = await _try_switch_account_with_id(
                     model=model,
-                    required_tiers=tuple(req_tiers)
-                    if req_tiers
-                    else tuple(allowed_tiers),
+                    required_tiers=tier_tuple,
+                    respect_capacity=(guard is not None),
                 )
                 if not switched:
+                    if guard is not None and rotator is not None:
+                        raw_eligible = rotator._get_eligible_candidates(
+                            model=model, required_tiers=tier_tuple
+                        )
+                        if any(not is_account_capacity_available(a.id) for a, _ in raw_eligible):
+                            raise HTTPException(
+                                status_code=429,
+                                detail={
+                                    "message": f"模型 '{model}' 可用的付费账号当前并发或请求频率均已达上限，请稍后重试。",
+                                    "type": "rate_limit_error",
+                                },
+                                headers={"Retry-After": "1"},
+                            )
                     logger.warning(
                         "模型 %s 要求 %s 订阅，当前无可用对应等级账号",
                         model,
@@ -442,58 +541,10 @@ async def ensure_active_account(
                             "type": "permission_denied",
                         },
                     )
-                return await _resolve_active_session_context()
-
-    guard = get_current_guard()
-    tier_tuple = tuple(allowed_tiers) if allowed_tiers else None
-
-    async def _claim_and_resolve(candidate_id: str | None) -> SessionContext | None:
-        if not candidate_id:
-            return await _resolve_active_session_context()
-        if guard is None:
-            return await _resolve_active_session_context(candidate_id)
-
-        busy_ids: set[str] = set()
-        last_reason = ""
-        last_retry = 1
-        cur_id: str | None = candidate_id
-        max_hops = max(2, len(account_svc.list_accounts()) + 1 if account_svc else 2)
-        for _ in range(max_hops):
-            if not cur_id:
-                break
-            ok, reason, retry_after = guard.acquire_account(cur_id)
-            if ok:
-                return await _resolve_active_session_context(cur_id)
-            busy_ids.add(cur_id)
-            last_reason = reason
-            last_retry = max(1, retry_after)
-            logger.info("账号 %s 并发或频率已满（%s），尝试分流其他可用账号", cur_id, reason)
-            switched = await try_switch_account(
-                model=model,
-                failed_account_id=cur_id,
-                required_tiers=tier_tuple,
-                failed_account_ids=busy_ids,
-                respect_capacity=True,
-            )
-            if not switched:
-                raise HTTPException(
-                    status_code=429,
-                    detail={
-                        "message": f"{last_reason}，且账号池暂无空闲可用账号，请稍后重试。",
-                        "type": "rate_limit_error",
-                    },
-                    headers={"Retry-After": str(last_retry)},
-                )
-            next_acc = account_svc.get_active_account() if account_svc else None
-            cur_id = next_acc.id if next_acc else None
-        raise HTTPException(
-            status_code=429,
-            detail={
-                "message": f"{last_reason or '账号并发或频率已达上限'}，请稍后重试。",
-                "type": "rate_limit_error",
-            },
-            headers={"Retry-After": str(last_retry)},
-        )
+                if not picked_id and account_svc is not None:
+                    picked_acc = account_svc.get_active_account()
+                    picked_id = picked_acc.id if picked_acc else None
+                return await _claim_and_resolve(picked_id, required_tiers=tier_tuple)
 
     if (
         current is not None
@@ -526,7 +577,7 @@ async def ensure_active_account(
                         )
                     picked_id = best.id
         if picked_id:
-            return await _claim_and_resolve(picked_id)
+            return await _claim_and_resolve(picked_id, required_tiers=tier_tuple)
 
     if (
         current is not None
@@ -534,7 +585,7 @@ async def ensure_active_account(
         and rotator.is_account_available(current.id, model=model)
     ):
         if _is_session_bound_to_account(current.id):
-            return await _claim_and_resolve(current.id)
+            return await _claim_and_resolve(current.id, required_tiers=tier_tuple)
         sync_target_id: str | None = None
         async with _get_switch_lock():
             from aistudio_api.infrastructure.account.cookie_parser import (
@@ -560,14 +611,15 @@ async def ensure_active_account(
                     sync_target_id = current.id
                 # 当前账号凭据损坏时退出锁，继续尝试健康备用账号。
         if sync_target_id:
-            return await _claim_and_resolve(sync_target_id)
+            return await _claim_and_resolve(sync_target_id, required_tiers=tier_tuple)
 
-    if not await try_switch_account(
+    switched, picked_after_id = await _try_switch_account_with_id(
         model=model,
         failed_account_id=current.id if current else None,
         required_tiers=tier_tuple,
         respect_capacity=guard is not None,
-    ):
+    )
+    if not switched:
         # 区分「账号全部并发/频率占满(429)」与「无健康可用账号(503)」
         if guard is not None and rotator is not None:
             raw_eligible = rotator._get_eligible_candidates(
@@ -583,8 +635,10 @@ async def ensure_active_account(
                     headers={"Retry-After": "1"},
                 )
         raise HTTPException(503, detail="No available accounts for this request.")
-    picked_after = account_svc.get_active_account() if account_svc else None
-    return await _claim_and_resolve(picked_after.id if picked_after else None)
+    if not picked_after_id and account_svc is not None:
+        picked_after = account_svc.get_active_account()
+        picked_after_id = picked_after.id if picked_after else None
+    return await _claim_and_resolve(picked_after_id, required_tiers=tier_tuple)
 
 
 def record_rotator_event(

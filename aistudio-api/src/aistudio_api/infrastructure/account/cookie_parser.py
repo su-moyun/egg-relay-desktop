@@ -219,6 +219,17 @@ ROTATING_SESSION_COOKIE_NAMES: tuple[str, ...] = (
     "__Secure-3PSIDCC",
 )
 
+DBSC_COOKIE_NAMES: tuple[str, ...] = (
+    "__Secure-1PSIDRTS",
+    "__Secure-3PSIDRTS",
+)
+
+
+def has_dbsc_cookies(raw_or_dict: object) -> bool:
+    """检测 Cookie 中是否包含 Chrome/Edge DBSC 设备绑定凭据 (__Secure-1PSIDRTS / 3PSIDRTS)。"""
+    cookie_dict = _ensure_cookie_dict(raw_or_dict)
+    return any(cookie_dict.get(name) for name in DBSC_COOKIE_NAMES)
+
 
 _SESSION_COOKIE_NAMES: tuple[str, ...] = (
     "__Secure-1PSID",

@@ -406,3 +406,402 @@ def test_embedded_browser_http_routes(tmp_path, monkeypatch):
     if not isinstance(error_detail, str):
         error_detail = str((bad_payload.get("error") or {}).get("message") or "")
     assert "mode" in error_detail
+
+
+def test_dbsc_detection_and_save_account_preserves_max_concurrency(tmp_path):
+    """DBSC Cookie 识别与保活重导保留单账号 max_concurrency 覆写。"""
+    from aistudio_api.infrastructure.account.cookie_parser import has_dbsc_cookies
+
+    assert has_dbsc_cookies({"SID": "1", "SAPISID": "2"}) is False
+    assert has_dbsc_cookies({"SID": "1", "__Secure-1PSIDRTS": "rts1"}) is True
+    assert has_dbsc_cookies({"__Secure-3PSIDRTS": "rts3"}) is True
+
+    store = AccountStore(accounts_dir=tmp_path / "accounts_keep_conc")
+    service = AccountService(store)
+    acc = service.save_account_from_cookies(
+        name="KeepConc",
+        email="keepconc@example.test",
+        storage_state={
+            "cookies": [
+                {"name": "SID", "value": "sid1"},
+                {"name": "SAPISID", "value": "sap1"},
+            ]
+        },
+        auth_user="0",
+        cookie_id="cid_old",
+    )
+    assert service.update_account_concurrency(acc.id, 3) is not None
+
+    refreshed = service.save_account_from_cookies(
+        name="KeepConc",
+        email="keepconc@example.test",
+        storage_state={
+            "cookies": [
+                {"name": "SID", "value": "sid1"},
+                {"name": "SAPISID", "value": "sap1"},
+                {"name": "__Secure-1PSIDTS", "value": "ts_new"},
+            ]
+        },
+        auth_user="0",
+        cookie_id="cid_new",
+    )
+    assert refreshed.id == acc.id
+    assert refreshed.max_concurrency == 3
+    assert service.get_account(acc.id).max_concurrency == 3
+
+
+def test_can_auto_recover_and_defer_purge_on_session_expired(tmp_path, monkeypatch):
+    """开启内置浏览器保活时遇到 401 暂不删号，而是标记失效并触发后台重拉。"""
+    from types import SimpleNamespace
+
+    import pytest
+    from fastapi import HTTPException
+
+    from aistudio_api.application import api_service_gemini as gemini
+    from aistudio_api.domain.errors import SessionExpiredError
+    from aistudio_api.infrastructure.gateway.session import GatewaySession, SessionContext
+
+    data_dir = tmp_path / "defer_purge"
+    data_dir.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(eb, "resolve_data_dir", lambda: data_dir)
+    monkeypatch.setattr(
+        eb, "find_browser_executable", lambda: ("/fake/chrome", "Fake Chrome")
+    )
+    monkeypatch.setattr(settings, "persist_rotator", False)
+
+    manager = EmbeddedBrowserManager()
+    assert manager.can_auto_recover() is False
+
+    profile_dir = data_dir / "browser_profile" / "default"
+    profile_dir.mkdir(parents=True, exist_ok=True)
+    (profile_dir / ".profile_ready").write_text("ready", encoding="utf-8")
+    assert manager.can_auto_recover() is True
+
+    manager._save_state({"needs_manual_login": True})
+    assert manager.can_auto_recover() is False
+    manager._save_state({"needs_manual_login": False})
+    assert manager.can_auto_recover() is True
+
+    store = AccountStore(accounts_dir=data_dir / "accounts")
+    service = AccountService(store)
+    acc = service.save_account_from_cookies(
+        name="Recoverable",
+        email="rec@example.test",
+        storage_state={"cookies": [{"name": "SID", "value": "sid1"}]},
+        cookie_id="c_rec",
+    )
+    external_acc = service.save_account_from_cookies(
+        name="External",
+        email="ext@example.test",
+        storage_state={"cookies": [{"name": "SID", "value": "sid2"}]},
+        cookie_id="c_ext",
+    )
+    manager._save_state(
+        {
+            "imported_accounts": [
+                {"id": acc.id, "email": acc.email, "name": acc.name}
+            ]
+        }
+    )
+    assert manager.can_auto_recover(acc) is True
+    assert manager.can_auto_recover(external_acc) is False
+    rotator = AccountRotator(store)
+    session = GatewaySession()
+    client = SimpleNamespace(session=session)
+    ctx = SessionContext(
+        auth_file=str(service.get_account_auth_path(acc.id)),
+        auth_user="0",
+        cookies={"SID": "sid1"},
+        cookie_id="c_rec",
+    )
+
+    triggered: list[bool] = []
+    import aistudio_api.infrastructure.browser as browser_pkg
+
+    monkeypatch.setattr(browser_pkg, "embedded_browser_manager", manager)
+    monkeypatch.setattr(eb, "embedded_browser_manager", manager)
+    monkeypatch.setattr(
+        manager,
+        "trigger_background_recovery",
+        lambda **kwargs: triggered.append(True) or True,
+    )
+    monkeypatch.setattr(runtime_state, "account_service", service)
+    monkeypatch.setattr(runtime_state, "rotator", rotator)
+    monkeypatch.setattr(runtime_state, "client", client)
+    monkeypatch.setattr(
+        "aistudio_api.infrastructure.account.cookie_parser.probe_aistudio_session",
+        AsyncMock(return_value=(False, "signed_out")),
+    )
+    monkeypatch.setattr(gemini, "MAX_RETRIES", 1)
+
+    async def _run():
+        await service.activate_account(acc.id, session)
+        with pytest.raises(HTTPException) as err:
+            await gemini.handle_attempt_exception(
+                SessionExpiredError("expired"),
+                attempt=0,
+                model_path="gemini-helium",
+                normalized_model="models/gemini-helium",
+                request_ctx=ctx,
+            )
+        assert err.value.status_code == 401
+        assert service.get_account(acc.id) is not None
+        assert rotator.get_account_stats(acc.id).session_expired is True
+        assert triggered == [True]
+
+    asyncio.run(_run())
+
+
+def test_headless_refresh_runs_in_page_refresh_and_retries_stale_probe(
+    tmp_path, monkeypatch
+):
+    """无头保活必须执行页内 RotateCookies 刷新，并在首次探测陈旧或瞬时跳转时重试。"""
+    import types
+
+    data_dir = tmp_path / "headless_retry"
+    data_dir.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(eb, "resolve_data_dir", lambda: data_dir)
+    monkeypatch.setattr(
+        eb, "find_browser_executable", lambda: ("/fake/chrome", "Fake Chrome")
+    )
+    profile_dir = data_dir / "browser_profile" / "default"
+    profile_dir.mkdir(parents=True, exist_ok=True)
+    (profile_dir / ".profile_ready").write_text("ready", encoding="utf-8")
+
+    manager = EmbeddedBrowserManager()
+
+    class _FakeProc:
+        pid = 9999
+
+        def poll(self):
+            return None
+
+    class _FakeWS:
+        async def close(self):
+            pass
+
+    fake_websockets = types.SimpleNamespace(
+        connect=AsyncMock(return_value=_FakeWS())
+    )
+    monkeypatch.setitem(__import__("sys").modules, "websockets", fake_websockets)
+    monkeypatch.setattr(manager, "_spawn_browser", lambda *a, **kw: _FakeProc())
+    monkeypatch.setattr(
+        manager,
+        "_wait_cdp_targets",
+        AsyncMock(return_value=[{"webSocketDebuggerUrl": "ws://127.0.0.1:9/p"}]),
+    )
+    monkeypatch.setattr(manager, "_terminate_proc", lambda proc: None)
+    monkeypatch.setattr(asyncio, "sleep", AsyncMock(return_value=None))
+
+    expressions: list[str] = []
+    navigates: list[str] = []
+    url_seq = iter(
+        [
+            "https://accounts.google.com/ServiceLogin?continue=https://aistudio.google.com/",
+            "https://aistudio.google.com/prompts/new_chat",
+            "https://aistudio.google.com/prompts/new_chat",
+        ]
+    )
+
+    async def _fake_cdp_call(ws, method, params, seq):
+        if method == "Page.navigate":
+            navigates.append(str((params or {}).get("url") or ""))
+            return {}
+        if method == "Runtime.evaluate":
+            expr = str((params or {}).get("expression") or "")
+            expressions.append(expr)
+            if "window.location.href" in expr:
+                return {"result": {"value": next(url_seq, "https://aistudio.google.com/prompts/new_chat")}}
+            if "document.readyState" in expr:
+                return {"result": {"value": "complete"}}
+            return {"result": {"value": True}}
+        if method == "Storage.getCookies":
+            return {
+                "cookies": [
+                    {"name": "__Secure-1PSID", "value": "psid", "domain": ".google.com", "path": "/", "httpOnly": True},
+                    {"name": "SAPISID", "value": "sap", "domain": ".google.com", "path": "/", "httpOnly": False},
+                ]
+            }
+        return {}
+
+    monkeypatch.setattr(eb.cdp_client, "_call", _fake_cdp_call)
+
+    import_attempts = {"n": 0}
+
+    async def _fake_import(*args, **kwargs):
+        import_attempts["n"] += 1
+        if import_attempts["n"] == 1:
+            raise RuntimeError("HTTP 400: 未探测到有效已登录 Google 账号")
+        return {"imported_count": 1, "accounts": [], "message": "ok"}
+
+    monkeypatch.setattr(manager, "_import_cookies_snapshot", _fake_import)
+
+    res = asyncio.run(
+        manager._headless_refresh_and_import(
+            account_service=types.SimpleNamespace(),
+            rotator=None,
+            client=None,
+            trigger="定时保活",
+        )
+    )
+    assert res["imported_count"] == 1
+    assert eb.AI_STUDIO_URL in navigates
+    assert any("RotateCookiesPage" in u for u in navigates)
+    assert import_attempts["n"] == 2
+    assert manager.get_status()["needs_manual_login"] is False
+
+
+def test_headless_retry_logout_not_suppressed_and_model_cooldown_preserved(
+    tmp_path, monkeypatch
+):
+    """二次重试检测到登出必须抛出异常不被 suppress 吞掉，且单模型 429 冷却跳过定时保活。"""
+    import types
+    import pytest
+
+    data_dir = tmp_path / "retry_logout"
+    data_dir.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(eb, "resolve_data_dir", lambda: data_dir)
+    monkeypatch.setattr(
+        eb, "find_browser_executable", lambda: ("/fake/chrome", "Fake Chrome")
+    )
+    monkeypatch.setattr(settings, "persist_rotator", False)
+    profile_dir = data_dir / "browser_profile" / "default"
+    profile_dir.mkdir(parents=True, exist_ok=True)
+    (profile_dir / ".profile_ready").write_text("ready", encoding="utf-8")
+
+    store = AccountStore(accounts_dir=data_dir / "accounts")
+    service = AccountService(store)
+    acc = service.save_account_from_cookies(
+        name="ModelCooldown",
+        email="mc@example.test",
+        storage_state={"cookies": [{"name": "SID", "value": "sid1"}]},
+        cookie_id="c_mc",
+    )
+    rotator = AccountRotator(store)
+    st = rotator.get_account_stats(acc.id)
+    assert st is not None
+    st.restricted_until = 0.0
+    st.get_model_daily("gemini-helium").cooldown_until = time.time() + 1800
+
+    mgr_cd = EmbeddedBrowserManager()
+    mgr_cd._save_state(
+        {
+            "keepalive_enabled": True,
+            "keepalive_interval_minutes": 30,
+            "last_sync_at": time.time() - 7200,
+            "needs_manual_login": False,
+        }
+    )
+    mock_refresh = AsyncMock(return_value={"imported_count": 1})
+    monkeypatch.setattr(mgr_cd, "_headless_refresh_and_import", mock_refresh)
+    cd_res = asyncio.run(mgr_cd.run_keepalive_tick(service, rotator, None))
+    assert cd_res == {"skipped": True, "reason": "up_to_date"}
+    mock_refresh.assert_not_awaited()
+
+    mgr_lo = EmbeddedBrowserManager()
+
+    class _FakeProc:
+        pid = 8888
+
+        def poll(self):
+            return None
+
+    class _FakeWS:
+        async def close(self):
+            pass
+
+    monkeypatch.setitem(
+        __import__("sys").modules,
+        "websockets",
+        types.SimpleNamespace(connect=AsyncMock(return_value=_FakeWS())),
+    )
+    monkeypatch.setattr(mgr_lo, "_spawn_browser", lambda *a, **kw: _FakeProc())
+    monkeypatch.setattr(
+        mgr_lo,
+        "_wait_cdp_targets",
+        AsyncMock(return_value=[{"webSocketDebuggerUrl": "ws://127.0.0.1:9/p"}]),
+    )
+    monkeypatch.setattr(mgr_lo, "_terminate_proc", lambda proc: None)
+    monkeypatch.setattr(asyncio, "sleep", AsyncMock(return_value=None))
+
+    stage = {"after_first_import": False}
+
+    async def _fake_cdp(ws, method, params, seq):
+        if method == "Runtime.evaluate":
+            expr = str((params or {}).get("expression") or "")
+            if "window.location.href" in expr:
+                if stage["after_first_import"]:
+                    return {
+                        "result": {
+                            "value": "https://accounts.google.com/ServiceLogin?continue=https://aistudio.google.com/"
+                        }
+                    }
+                return {"result": {"value": "https://aistudio.google.com/prompts/new_chat"}}
+            if "document.readyState" in expr:
+                return {"result": {"value": "complete"}}
+            return {"result": {"value": True}}
+        if method == "Storage.getCookies":
+            return {
+                "cookies": [
+                    {"name": "__Secure-1PSID", "value": "psid", "domain": ".google.com", "path": "/"},
+                    {"name": "SAPISID", "value": "sap", "domain": ".google.com", "path": "/"},
+                ]
+            }
+        return {}
+
+    monkeypatch.setattr(eb.cdp_client, "_call", _fake_cdp)
+
+    async def _fail_once(*args, **kwargs):
+        stage["after_first_import"] = True
+        raise RuntimeError("HTTP 400: 未探测到有效已登录 Google 账号")
+
+    monkeypatch.setattr(mgr_lo, "_import_cookies_snapshot", _fail_once)
+
+    with pytest.raises(RuntimeError, match="登录态已退出"):
+        asyncio.run(
+            mgr_lo._headless_refresh_and_import(
+                account_service=service,
+                rotator=rotator,
+                client=None,
+                trigger="定时保活",
+            )
+        )
+    assert mgr_lo.get_status()["needs_manual_login"] is True
+
+
+def test_shutdown_cancels_recovery_task_and_windows_version_dir_probe(
+    tmp_path, monkeypatch
+):
+    """shutdown() 必须取消后台 _recovery_task，且 Windows 版本探测通过同级目录读取不阻塞。"""
+    app_dir = tmp_path / "Edge" / "Application"
+    (app_dir / "138.0.3351.83").mkdir(parents=True)
+    (app_dir / "142.0.3595.53").mkdir(parents=True)
+    fake_exe = app_dir / "msedge.exe"
+    fake_exe.write_bytes(b"MZ")
+
+    monkeypatch.setattr(eb.os, "name", "nt")
+    eb._BROWSER_MAJOR_CACHE.pop(str(fake_exe), None)
+    assert eb._detect_browser_major_version(str(fake_exe)) == "142"
+
+    manager = EmbeddedBrowserManager()
+
+    async def _run():
+        started = asyncio.Event()
+        cancelled = {"flag": False}
+
+        async def _slow_recovery():
+            started.set()
+            try:
+                await asyncio.sleep(60)
+            except asyncio.CancelledError:
+                cancelled["flag"] = True
+                raise
+
+        manager._recovery_task = asyncio.create_task(_slow_recovery())
+        await started.wait()
+        await manager.shutdown()
+        assert cancelled["flag"] is True
+        assert manager._shutting_down is True
+        assert manager.trigger_background_recovery(account_service=object(), rotator=None, client=None) is False
+
+    asyncio.run(_run())

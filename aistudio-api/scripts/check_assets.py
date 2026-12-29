@@ -116,7 +116,7 @@ def main() -> int:
                 print(f"  {name}")
             if len(unused) > 8:
                 print(f"  ... 另外 {len(unused) - 8} 个（加 --clean 移到 _trash）")
-    print("\n引用闭合 ✓")
+    print("\n引用闭合 [OK]")
     return 0
 
 

@@ -48,11 +48,96 @@ MAX_KEEPALIVE_INTERVAL_MINUTES = 720
 _DIRECT_PROXY_TOKENS = frozenset({"", "direct", "none", "off"})
 _CORE_SESSION_COOKIES = ("__Secure-1PSID", "SID", "__Secure-3PSID")
 _API_SID_COOKIES = ("SAPISID", "__Secure-1PAPISID", "__Secure-3PAPISID", "APISID")
-_DEFAULT_REMOTE_UA = (
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-    "AppleWebKit/537.36 (KHTML, like Gecko) "
-    "Chrome/134.0.0.0 Safari/537.36"
+_DEFAULT_REMOTE_CHROME_MAJOR = "134"
+_BROWSER_MAJOR_CACHE: dict[str, str] = {}
+_VERSION_DIR_RE = re.compile(r"^(\d+)\.(\d+)\.(\d+)\.(\d+)$")
+ROTATE_COOKIES_PAGE_URL = (
+    "https://accounts.google.com/RotateCookiesPage?origin=https://aistudio.google.com&yt_pid=1"
 )
+
+
+def _detect_version_from_sibling_dirs(exe_path: Path) -> str | None:
+    """扫描浏览器可执行文件同级版本目录（如 134.0.3124.93），取最高版本的主版本号。"""
+    parent = exe_path.parent
+    if not parent.is_dir():
+        return None
+    best_ver: tuple[int, int, int, int] | None = None
+    with contextlib.suppress(OSError):
+        for entry in parent.iterdir():
+            if not entry.is_dir():
+                continue
+            m = _VERSION_DIR_RE.match(entry.name)
+            if not m:
+                continue
+            ver = (int(m.group(1)), int(m.group(2)), int(m.group(3)), int(m.group(4)))
+            if best_ver is None or ver > best_ver:
+                best_ver = ver
+    return str(best_ver[0]) if best_ver is not None else None
+
+
+def _detect_browser_major_version(executable: str) -> str:
+    """探测已安装 Chrome/Edge/Chromium 主版本号（仅成功时缓存，失败回退默认版本）。"""
+    key = str(executable or "").strip()
+    if not key:
+        return _DEFAULT_REMOTE_CHROME_MAJOR
+    cached = _BROWSER_MAJOR_CACHE.get(key)
+    if cached:
+        return cached
+    detected: str | None = None
+    exe_path = Path(key)
+    if exe_path.is_file():
+        # 优先扫描同级版本目录（Chrome / Edge Windows 安装结构，零阻塞）
+        detected = _detect_version_from_sibling_dirs(exe_path)
+        # Windows 下绝不调用 [exe, "--version"]（GUI 子系统可能拉起窗口或阻塞事件循环）
+        if detected is None and os.name != "nt" and sys.platform != "win32":
+            with contextlib.suppress(Exception):
+                proc = subprocess.run(
+                    [key, "--version"],
+                    capture_output=True,
+                    text=True,
+                    timeout=2.0,
+                    check=False,
+                )
+                m = re.search(
+                    r"\b(\d{2,3})\.\d+\.\d+",
+                    (proc.stdout or "") + " " + (proc.stderr or ""),
+                )
+                if m:
+                    detected = m.group(1)
+    if detected:
+        _BROWSER_MAJOR_CACHE[key] = detected
+        return detected
+    return _DEFAULT_REMOTE_CHROME_MAJOR
+
+
+def _build_remote_user_agent(executable: str) -> str:
+    """构建与实际浏览器主版本对齐的桌面 UA（移除 HeadlessChrome 特征）。"""
+    major = _detect_browser_major_version(executable)
+    if sys.platform == "darwin":
+        platform_token = "Macintosh; Intel Mac OS X 10_15_7"
+    elif sys.platform.startswith("linux"):
+        platform_token = "X11; Linux x86_64"
+    else:
+        platform_token = "Windows NT 10.0; Win64; x64"
+    return (
+        f"Mozilla/5.0 ({platform_token}) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) "
+        f"Chrome/{major}.0.0.0 Safari/537.36"
+    )
+
+
+def _is_stale_probe_error(message: str) -> bool:
+    """判断探活导入失败是否源于旧 Cookie 失效（HTTP 400 / 未探测到有效已登录）。"""
+    text = str(message or "")
+    low = text.lower()
+    has_400 = "400" in low or "未探测到有效已登录" in text
+    has_hint = (
+        "未探测到有效已登录" in text
+        or "cookie" in low
+        or "失效" in text
+        or "过期" in text
+    )
+    return bool(has_400 and has_hint)
 
 _SPECIAL_KEYS: dict[str, tuple[str, int, str]] = {
     "Enter": ("Enter", 13, "\r"),
@@ -280,7 +365,7 @@ def build_browser_command(
                 "--headless=new",
                 "--disable-gpu",
                 "--hide-scrollbars",
-                f"--user-agent={_DEFAULT_REMOTE_UA}",
+                f"--user-agent={_build_remote_user_agent(executable)}",
             ]
         )
     args.append(start_url or AI_STUDIO_URL)
@@ -338,6 +423,8 @@ class EmbeddedBrowserManager:
         self._last_error: str = ""
         self._auto_close_on_login: bool = False
         self._monitor_task: asyncio.Task[None] | None = None
+        self._recovery_task: asyncio.Task[None] | None = None
+        self._shutting_down: bool = False
         self._ws: Any = None
         self._ws_url: str = ""
         self._seq: int = 10
@@ -465,6 +552,96 @@ class EmbeddedBrowserManager:
         if patch:
             self._save_state(patch)
         return self.get_status()
+
+    def can_auto_recover(self, account: Any = None) -> bool:
+        """判断当前是否具备通过内置浏览器持久化 Profile 自动重拉续期的条件。
+
+        传入 `account`（AccountMeta、account_id 或 email）时按账号粒度校验归属：
+        仅当 `embedded_browser.json` 中 `imported_accounts` 匹配该账号 id 或归一化 email 时返回 True；
+        `imported_accounts` 为空时保守返回 False（无参调用仍保持全局可用判断）。
+        """
+        state = self._load_state()
+        if not state.get("keepalive_enabled", True):
+            return False
+        if state.get("needs_manual_login"):
+            return False
+        if not self.profile_exists():
+            return False
+        exe, _ = find_browser_executable()
+        if not exe:
+            return False
+        if account is None:
+            return True
+
+        imported = state.get("imported_accounts") or []
+        if not isinstance(imported, list) or not imported:
+            return False
+
+        target_id = ""
+        target_email = ""
+        if isinstance(account, str):
+            raw = account.strip()
+            if not raw:
+                return False
+            if "@" in raw:
+                target_email = raw.lower()
+            else:
+                target_id = raw
+        elif isinstance(account, dict):
+            target_id = str(account.get("id") or "").strip()
+            target_email = str(account.get("email") or "").strip().lower()
+        else:
+            target_id = str(getattr(account, "id", "") or "").strip()
+            target_email = str(getattr(account, "email", "") or "").strip().lower()
+
+        if not target_id and not target_email:
+            return False
+
+        for item in imported:
+            if not isinstance(item, dict):
+                continue
+            imp_id = str(item.get("id") or "").strip()
+            imp_email = str(item.get("email") or "").strip().lower()
+            if target_id and imp_id and imp_id == target_id:
+                return True
+            if target_email and imp_email and imp_email == target_email:
+                return True
+        return False
+
+    def trigger_background_recovery(
+        self,
+        *,
+        account_service: AccountService | None,
+        rotator: AccountRotator | None,
+        client: Any,
+    ) -> bool:
+        """非阻塞触发一次后台重拉续期任务（若已在运行或处于退避期则安全跳过）。"""
+        if self._shutting_down:
+            return False
+        if account_service is None or not self.can_auto_recover():
+            return False
+        if self.is_running() or self._profile_lock.locked():
+            return False
+        if self._next_retry_at and time.time() < self._next_retry_at:
+            return False
+        existing = self._recovery_task
+        if existing is not None and not existing.done():
+            return False
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return False
+
+        async def _runner() -> None:
+            with contextlib.suppress(Exception):
+                await self.run_keepalive_tick(
+                    account_service=account_service,
+                    rotator=rotator,
+                    client=client,
+                )
+
+        self._recovery_task = loop.create_task(_runner())
+        return True
 
     # ------------------------------------------------------------------ process & CDP helpers
 
@@ -667,9 +844,22 @@ class EmbeddedBrowserManager:
             cookie_id=cid,
         )
         if rotator is not None:
+            dirty_session_reset = False
             for meta in metas:
                 rotator.add_account(meta.id)
-                rotator.clear_cooldown(meta.id)
+                if trigger == "定时保活":
+                    st = rotator.get_account_stats(meta.id)
+                    if st is not None and (
+                        getattr(st, "session_expired", False)
+                        or getattr(st, "last_session_expired", 0.0)
+                    ):
+                        st.session_expired = False
+                        st.last_session_expired = 0.0
+                        dirty_session_reset = True
+                else:
+                    rotator.clear_cooldown(meta.id)
+            if dirty_session_reset and hasattr(rotator, "save_state"):
+                rotator.save_state()
 
         await purge_existing_unusable_accounts(
             probe_sessions=False,
@@ -795,6 +985,13 @@ class EmbeddedBrowserManager:
             return self.get_status()
 
     async def shutdown(self) -> None:
+        self._shutting_down = True
+        recovery_task = self._recovery_task
+        self._recovery_task = None
+        if recovery_task is not None and not recovery_task.done():
+            recovery_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await recovery_task
         await self.stop()
 
     async def _monitor_loop(self) -> None:
@@ -959,27 +1156,52 @@ class EmbeddedBrowserManager:
                 seq += 1
                 return await cdp_client._call(ws, m, p, seq)
 
-            # 等待页面加载与 RotateCookies/OGS 脚本写回新滚动 Cookie
-            deadline = time.monotonic() + 14.0
-            final_url = ""
-            while time.monotonic() < deadline:
-                with contextlib.suppress(Exception):
-                    r_url = await _call("Runtime.evaluate", {"expression": "window.location.href"})
-                    final_url = str(((r_url.get("result") or {}).get("value")) or "")
-                    r_rs = await _call("Runtime.evaluate", {"expression": "document.readyState"})
-                    rs = str(((r_rs.get("result") or {}).get("value")) or "")
-                    if is_login_redirect_url(final_url):
-                        break
-                    if is_aistudio_logged_in_url(final_url) and rs == "complete":
-                        break
-                await asyncio.sleep(0.5)
+            async def _wait_page_ready(wait_sec: float) -> str:
+                deadline = time.monotonic() + wait_sec
+                url_seen = ""
+                while time.monotonic() < deadline:
+                    with contextlib.suppress(Exception):
+                        r_url = await _call("Runtime.evaluate", {"expression": "window.location.href"})
+                        url_seen = str(((r_url.get("result") or {}).get("value")) or "")
+                        r_rs = await _call("Runtime.evaluate", {"expression": "document.readyState"})
+                        rs = str(((r_rs.get("result") or {}).get("value")) or "")
+                        if is_login_redirect_url(url_seen):
+                            return url_seen
+                        if is_aistudio_logged_in_url(url_seen) and rs == "complete":
+                            return url_seen
+                    await asyncio.sleep(0.5)
+                if not url_seen:
+                    with contextlib.suppress(Exception):
+                        async with httpx.AsyncClient(timeout=2.0, trust_env=False) as hc:
+                            lst = (await hc.get(f"http://127.0.0.1:{port}/json/list")).json()
+                            if isinstance(lst, list) and lst:
+                                url_seen = str(lst[0].get("url") or "")
+                return url_seen
 
-            if not final_url:
+            async def _trigger_native_refresh() -> str:
+                # 通过 CDP 原生导航至 accounts.google.com/RotateCookiesPage 触发同源 Cookie/DBSC 续期，
+                # 再回到 AI Studio 页面等待就绪，彻底避免跨域 POST 被 CORS 预检静默拦截。
                 with contextlib.suppress(Exception):
-                    async with httpx.AsyncClient(timeout=2.0, trust_env=False) as hc:
-                        lst = (await hc.get(f"http://127.0.0.1:{port}/json/list")).json()
-                        if isinstance(lst, list) and lst:
-                            final_url = str(lst[0].get("url") or "")
+                    await _call("Page.navigate", {"url": ROTATE_COOKIES_PAGE_URL})
+                await asyncio.sleep(1.5)
+                with contextlib.suppress(Exception):
+                    await _call("Page.navigate", {"url": AI_STUDIO_URL})
+                return await _wait_page_ready(8.0)
+
+            async def _grab_filtered_cookies() -> list[dict[str, Any]]:
+                raw_res = await _call("Storage.getCookies", {})
+                return cdp_client._filter(
+                    (raw_res.get("cookies") if isinstance(raw_res, dict) else None) or [],
+                    ("google.com", "googleusercontent.com"),
+                )
+
+            final_url = await _wait_page_ready(14.0)
+            # 若首次出现登录重定向，重试导航一次，避免代理瞬时抖动永久写入 needs_manual_login
+            if is_login_redirect_url(final_url):
+                await asyncio.sleep(1.5)
+                with contextlib.suppress(Exception):
+                    await _call("Page.navigate", {"url": AI_STUDIO_URL})
+                final_url = await _wait_page_ready(8.0)
 
             if is_login_redirect_url(final_url):
                 msg = "内置浏览器 Google 登录态已退出，请重新打开内置浏览器登录一次"
@@ -995,12 +1217,9 @@ class EmbeddedBrowserManager:
                 self._last_error = msg
                 raise RuntimeError(msg)
 
-            await asyncio.sleep(2.5)
-            raw_res = await _call("Storage.getCookies", {})
-            cookies = cdp_client._filter(
-                (raw_res.get("cookies") if isinstance(raw_res, dict) else None) or [],
-                ("google.com", "googleusercontent.com"),
-            )
+            await _trigger_native_refresh()
+            await asyncio.sleep(2.0)
+            cookies = await _grab_filtered_cookies()
             self._cookie_count = len(cookies)
             self._has_login_creds = has_core_login_cookies(cookies)
             if not self._has_login_creds:
@@ -1015,13 +1234,54 @@ class EmbeddedBrowserManager:
                 )
                 raise RuntimeError(msg)
 
-            return await self._import_cookies_snapshot(
-                cookies,
-                account_service=account_service,
-                rotator=rotator,
-                client=client,
-                trigger=trigger,
-            )
+            try:
+                return await self._import_cookies_snapshot(
+                    cookies,
+                    account_service=account_service,
+                    rotator=rotator,
+                    client=client,
+                    trigger=trigger,
+                )
+            except Exception as first_exc:
+                if not _is_stale_probe_error(str(first_exc)):
+                    raise
+                # 陈旧 Cookie 探测失败时先执行真实页面重载并等待就绪，再触发原生 Cookie 刷新与重抓重试
+                with contextlib.suppress(Exception):
+                    await _call("Page.reload", {"ignoreCache": True})
+                await _wait_page_ready(8.0)
+                refreshed_url = await _trigger_native_refresh()
+                await asyncio.sleep(2.5)
+                recheck_url = refreshed_url
+                with contextlib.suppress(Exception):
+                    r_url = await _call("Runtime.evaluate", {"expression": "window.location.href"})
+                    evaluated_url = str(((r_url.get("result") or {}).get("value")) or "")
+                    if evaluated_url:
+                        recheck_url = evaluated_url
+                if is_login_redirect_url(recheck_url):
+                    msg = "内置浏览器 Google 登录态已退出，请重新打开内置浏览器登录一次"
+                    self._save_state(
+                        {
+                            "last_sync_at": time.time(),
+                            "last_sync_ok": False,
+                            "last_sync_message": msg,
+                            "needs_manual_login": True,
+                        }
+                    )
+                    self._phase = "needs_manual_login"
+                    self._last_error = msg
+                    raise RuntimeError(msg) from first_exc
+                cookies = await _grab_filtered_cookies()
+                self._cookie_count = len(cookies)
+                self._has_login_creds = has_core_login_cookies(cookies)
+                if not self._has_login_creds:
+                    raise
+                return await self._import_cookies_snapshot(
+                    cookies,
+                    account_service=account_service,
+                    rotator=rotator,
+                    client=client,
+                    trigger=trigger,
+                )
         finally:
             if ws is not None:
                 with contextlib.suppress(Exception):
@@ -1061,6 +1321,40 @@ class EmbeddedBrowserManager:
                 trigger=trigger,
             )
 
+    @staticmethod
+    def _evaluate_keepalive_trigger(
+        account_service: AccountService,
+        rotator: AccountRotator | None,
+        state: dict[str, Any],
+        now: float,
+    ) -> tuple[bool, str]:
+        accounts = account_service.list_accounts()
+        server_empty = len(accounts) == 0
+        has_expired = False
+        has_cooldown = False
+        if rotator is not None:
+            for acc in accounts:
+                st = rotator.get_account_stats(acc.id)
+                if st is None:
+                    continue
+                if bool(getattr(st, "session_expired", False)):
+                    has_expired = True
+                daily_models = getattr(st, "daily_models", None) or {}
+                if float(getattr(st, "restricted_until", 0.0) or 0.0) > now or any(
+                    float(getattr(m, "cooldown_until", 0.0) or 0.0) > now
+                    for m in daily_models.values()
+                ):
+                    has_cooldown = True
+
+        interval_sec = clamp_keepalive_interval(state.get("keepalive_interval_minutes")) * 60
+        last_sync_at = float(state.get("last_sync_at") or 0.0)
+        proactive_due = (not has_cooldown) and last_sync_at > 0 and (now - last_sync_at >= interval_sec)
+
+        if not (server_empty or has_expired or proactive_due):
+            return False, "up_to_date"
+        trigger = "空池自愈" if server_empty else ("失效重拉" if has_expired else "定时保活")
+        return True, trigger
+
     async def run_keepalive_tick(
         self,
         account_service: AccountService | None,
@@ -1068,6 +1362,8 @@ class EmbeddedBrowserManager:
         client: Any,
     ) -> dict[str, Any]:
         """后台巡检（每 60s 调一次），按需无头唤醒持久化 Profile 并重拉 Cookie。"""
+        if self._shutting_down:
+            return {"skipped": True, "reason": "shutting_down"}
         if account_service is None:
             return {"skipped": True, "reason": "no_service"}
         state = self._load_state()
@@ -1086,31 +1382,32 @@ class EmbeddedBrowserManager:
         if self._next_retry_at and now < self._next_retry_at:
             return {"skipped": True, "reason": "backoff"}
 
-        accounts = account_service.list_accounts()
-        server_empty = len(accounts) == 0
-        has_expired = False
-        has_cooldown = False
-        if rotator is not None:
-            for acc in accounts:
-                st = rotator.get_account_stats(acc.id)
-                if st is None:
-                    continue
-                if bool(getattr(st, "session_expired", False)):
-                    has_expired = True
-                if float(st.get_cooldown_remaining()) > 0:
-                    has_cooldown = True
+        should_run, reason_or_trigger = self._evaluate_keepalive_trigger(
+            account_service, rotator, state, now
+        )
+        if not should_run:
+            return {"skipped": True, "reason": reason_or_trigger}
 
-        interval_sec = clamp_keepalive_interval(state.get("keepalive_interval_minutes")) * 60
-        last_sync_at = float(state.get("last_sync_at") or 0.0)
-        proactive_due = (not has_cooldown) and last_sync_at > 0 and (now - last_sync_at >= interval_sec)
-
-        if not (server_empty or has_expired or proactive_due):
-            return {"skipped": True, "reason": "up_to_date"}
-
-        trigger = "空池自愈" if server_empty else ("失效重拉" if has_expired else "定时保活")
         async with self._profile_lock:
+            if self._shutting_down:
+                return {"skipped": True, "reason": "shutting_down"}
             if self.is_running():
                 return {"skipped": True, "reason": "interactive_running"}
+            state = self._load_state()
+            if not state.get("keepalive_enabled", True):
+                return {"skipped": True, "reason": "disabled"}
+            if not self.profile_exists():
+                return {"skipped": True, "reason": "no_profile"}
+            if state.get("needs_manual_login"):
+                return {"skipped": True, "reason": "needs_manual_login"}
+            now = time.time()
+            if self._next_retry_at and now < self._next_retry_at:
+                return {"skipped": True, "reason": "backoff"}
+            should_run, trigger = self._evaluate_keepalive_trigger(
+                account_service, rotator, state, now
+            )
+            if not should_run:
+                return {"skipped": True, "reason": trigger}
             try:
                 res = await self._headless_refresh_and_import(
                     account_service=account_service,

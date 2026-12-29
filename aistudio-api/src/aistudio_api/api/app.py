@@ -245,9 +245,11 @@ async def lifespan(_app: FastAPI):
 
         from aistudio_api.infrastructure.account.cookie_parser import (
             compute_session_anchor,
+            has_dbsc_cookies,
             load_cookies_from_auth_file,
             probe_aistudio_session,
         )
+        from aistudio_api.infrastructure.browser import embedded_browser_manager
 
         await asyncio.sleep(5.0)
         while True:
@@ -265,6 +267,13 @@ async def lifespan(_app: FastAPI):
                         cookie_id = acc.cookie_id or ""
                         st = rotator.get_account_stats(acc.id)
                         if st and getattr(st, "session_expired", False) is True:
+                            if embedded_browser_manager.can_auto_recover(acc):
+                                embedded_browser_manager.trigger_background_recovery(
+                                    account_service=account_service,
+                                    rotator=rotator,
+                                    client=client,
+                                )
+                                continue
                             await purge_unusable_account(
                                 acc.id,
                                 reason="session_expired",
@@ -294,6 +303,34 @@ async def lifespan(_app: FastAPI):
                             if session_key in seen_anchors:
                                 continue
                             seen_anchors.add(session_key)
+                        is_dbsc = has_dbsc_cookies(cdict)
+                        # DBSC 设备绑定凭据由内置 Chromium 原生续期，避免 httpx(Firefox UA) 抢跑导致 401/风控；
+                        # 但仍执行只读探活，发现登录态失效立刻标记并触发后台重拉，避免被动等用户撞 401。
+                        if is_dbsc and embedded_browser_manager.can_auto_recover(acc):
+                            logger.debug(
+                                "账号 %s 含 DBSC 设备绑定凭据 (__Secure-1PSIDRTS)，交由内置浏览器续期，跳过 httpx RotateCookies 并执行只读探活",
+                                acc.id,
+                            )
+                            alive, reason = await probe_aistudio_session(
+                                cdict, client=rot_client
+                            )
+                            if not account_service.is_cookie_generation_current(
+                                acc.id, cookie_id
+                            ):
+                                continue
+                            if not alive:
+                                rotator.record_session_expired(acc.id)
+                                logger.warning(
+                                    "账号 %s (DBSC) 只读探活失效 (%s)，标记 session_expired 并触发内置浏览器后台重拉",
+                                    acc.id,
+                                    reason,
+                                )
+                                embedded_browser_manager.trigger_background_recovery(
+                                    account_service=account_service,
+                                    rotator=rotator,
+                                    client=client,
+                                )
+                            continue
                         before_ts = cdict.get("__Secure-1PSIDTS", "")
                         rot_res = await account_service.rotate_account_cookies(
                             acc.id, client.session, client=rot_client
@@ -315,6 +352,23 @@ async def lifespan(_app: FastAPI):
                                 continue
                             if not alive:
                                 rotator.record_session_expired(acc.id)
+                                if embedded_browser_manager.can_auto_recover(acc):
+                                    logger.warning(
+                                        "账号 %s 会话需续期 (%s)，暂不删除，交由内置浏览器后台重拉",
+                                        acc.id,
+                                        reason,
+                                    )
+                                    embedded_browser_manager.trigger_background_recovery(
+                                        account_service=account_service,
+                                        rotator=rotator,
+                                        client=client,
+                                    )
+                                    continue
+                                if is_dbsc:
+                                    logger.warning(
+                                        "账号 %s 含 Chrome/Edge 设备绑定凭据 (__Secure-1PSIDRTS)，仅靠 httpx RotateCookies 无法续期，建议改用「内置浏览器登录」或 Firefox 导入",
+                                        acc.id,
+                                    )
                                 await purge_unusable_account(
                                     acc.id,
                                     reason=f"probe_{reason}",
@@ -343,6 +397,23 @@ async def lifespan(_app: FastAPI):
                                 continue
                             if not alive:
                                 rotator.record_session_expired(acc.id)
+                                if embedded_browser_manager.can_auto_recover(acc):
+                                    logger.warning(
+                                        "账号 %s 会话需续期 (%s)，暂不删除，交由内置浏览器后台重拉",
+                                        acc.id,
+                                        reason,
+                                    )
+                                    embedded_browser_manager.trigger_background_recovery(
+                                        account_service=account_service,
+                                        rotator=rotator,
+                                        client=client,
+                                    )
+                                    continue
+                                if is_dbsc:
+                                    logger.warning(
+                                        "账号 %s 含 Chrome/Edge 设备绑定凭据 (__Secure-1PSIDRTS)，仅靠 httpx RotateCookies 无法续期，建议改用「内置浏览器登录」或 Firefox 导入",
+                                        acc.id,
+                                    )
                                 await purge_unusable_account(
                                     acc.id,
                                     reason=f"probe_{reason}",

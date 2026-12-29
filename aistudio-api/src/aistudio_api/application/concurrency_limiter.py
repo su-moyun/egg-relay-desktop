@@ -13,7 +13,7 @@ from typing import Any
 DEFAULT_PER_ACCOUNT_MAX_CONCURRENCY = 5
 DEFAULT_RATE_LIMIT_WINDOW = 60
 
-_LOCK = threading.Lock()
+_LOCK = threading.RLock()
 _GLOBAL_INFLIGHT = 0
 _ACCOUNT_INFLIGHT: dict[str, int] = {}
 _GLOBAL_WINDOW_HITS: deque[float] = deque()
@@ -199,15 +199,18 @@ def get_effective_account_max_concurrency(
     *,
     limits: RotatorRateLimits | None = None,
 ) -> int:
-    """查询单个账号当前实际生效的并发上限；未找到时回落至 per_account_max_concurrency。"""
+    """查询单个账号当前实际生效的并发上限；0 表示不限，-1 表示账号已停用，未找到时回落至 per_account_max_concurrency。"""
     lim = limits or get_configured_limits()
     clean_id = (account_id or "").strip()
     if not clean_id:
         return lim.per_account_max_concurrency
     resolved = resolve_account_concurrency_limits(limits=lim)
     info = resolved.get(clean_id)
-    if info is not None and "effective" in info:
-        return max(0, int(info["effective"]))
+    if info is not None:
+        if info.get("source") == "disabled":
+            return -1
+        if "effective" in info:
+            return max(0, int(info["effective"]))
     return lim.per_account_max_concurrency
 
 
@@ -303,6 +306,12 @@ class RequestConcurrencyGuard:
                 self._account_id = None
 
             cur_inflight = _ACCOUNT_INFLIGHT.get(clean_id, 0)
+            if acc_limit < 0:
+                return (
+                    False,
+                    f"账号 {clean_id} 已停用",
+                    1,
+                )
             if acc_limit > 0 and cur_inflight >= acc_limit:
                 return (
                     False,
@@ -413,6 +422,8 @@ def is_account_capacity_available(
         return True
     lim = get_configured_limits()
     acc_limit = get_effective_account_max_concurrency(clean_id, limits=lim)
+    if acc_limit < 0:
+        return False
     cur_ts = time.monotonic() if now is None else float(now)
     with _LOCK:
         cur_inflight = _ACCOUNT_INFLIGHT.get(clean_id, 0)

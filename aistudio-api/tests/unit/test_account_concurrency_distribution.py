@@ -455,3 +455,35 @@ def test_update_rotator_concurrency_config_and_runtime_enforcement(tmp_path, mon
         asyncio.run(_run())
     finally:
         concurrency_limiter.reset()
+
+
+def test_disabled_account_capacity_and_rlock_reentrancy(tmp_path, monkeypatch):
+    """停用账号不可被误判为不限并发，且 _LOCK 为可重入 RLock。"""
+    import threading
+    from types import SimpleNamespace
+
+    from aistudio_api.api.state import runtime_state
+    from aistudio_api.application import concurrency_limiter
+
+    assert isinstance(concurrency_limiter._LOCK, type(threading.RLock()))
+
+    disabled_acc = SimpleNamespace(id="acc_disabled", enabled=False, max_concurrency=None)
+    enabled_acc = SimpleNamespace(id="acc_enabled", enabled=True, max_concurrency=None)
+    limits = concurrency_limiter.RotatorRateLimits(
+        per_account_max_concurrency=5,
+        global_max_concurrency=10,
+        auto_distribute_concurrency=True,
+    )
+    resolved = concurrency_limiter.resolve_account_concurrency_limits(
+        [disabled_acc, enabled_acc], limits=limits
+    )
+    assert resolved["acc_disabled"]["source"] == "disabled"
+    monkeypatch.setattr(
+        runtime_state,
+        "account_service",
+        SimpleNamespace(list_accounts=lambda: [disabled_acc, enabled_acc]),
+    )
+    monkeypatch.setattr(concurrency_limiter, "get_configured_limits", lambda *a, **kw: limits)
+    assert concurrency_limiter.get_effective_account_max_concurrency("acc_disabled", limits=limits) < 0
+    assert concurrency_limiter.is_account_capacity_available("acc_disabled") is False
+    assert concurrency_limiter.is_account_capacity_available("acc_enabled") is True

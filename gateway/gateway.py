@@ -257,12 +257,14 @@ def _on_token_deleted(old_key: str) -> None:
     _TOKEN_IDX_CACHE["at"] = 0.0
     if old_key:
         quota_store.delete_key(old_key)
+        _drop_key_window_hits(old_key)
 
 
 def _on_token_rotated(old_key: str, new_key: str, reset_used: bool = True) -> None:
     _TOKEN_IDX_CACHE["at"] = 0.0
     if old_key and new_key:
         quota_store.migrate_key(old_key, new_key, reset_used=reset_used)
+        _drop_key_window_hits(old_key, new_key)
 
 
 def _on_token_renew_quota(api_key: str) -> None:
@@ -5619,6 +5621,16 @@ _KEY_WINDOW_HITS: dict[str, deque[float]] = {}
 _MAX_KEY_WINDOW_HITS = 20000
 
 
+def _drop_key_window_hits(*keys: str) -> None:
+    """密钥被删除/轮换后同步清理其时间窗命中记录，避免哈希槽位残留。"""
+    kids = {quota_store.key_id(k) for k in keys if k}
+    if not kids:
+        return
+    with _KEY_LIMIT_LOCK:
+        for kid in kids:
+            _KEY_WINDOW_HITS.pop(kid, None)
+
+
 def _reset_key_limits_for_test() -> None:
     with _KEY_LIMIT_LOCK:
         _KEY_INFLIGHT.clear()
@@ -7010,12 +7022,25 @@ async def proxy(request: Request, path: str) -> Response:
     except asyncio.TimeoutError:
         _stats["keepalive_nonstream"] += 1
         handed_to_stream = True
+        slow_released = False
+
+        def _release_slow_nonstream() -> None:
+            nonlocal slow_released
+            if slow_released:
+                return
+            slow_released = True
+            if not task.done():
+                task.cancel()
+            if key_release is not None:
+                key_release()
+
         return _GuardedStreamingResponse(
             _newline_keepalive(
                 task, api_key, model, body, _kid, _kname, _t0,
-                on_finish=key_release,
+                error_cooldown=cooldown_enabled,
+                on_finish=_release_slow_nonstream,
             ),
-            on_finish=key_release,
+            on_finish=_release_slow_nonstream,
             media_type="application/json",
             headers={
                 "Cache-Control": "no-cache",
@@ -7023,6 +7048,12 @@ async def proxy(request: Request, path: str) -> Response:
                 "X-Gateway-Mode": "newline-keepalive",
             },
         )
+    except asyncio.CancelledError:
+        if not task.done():
+            task.cancel()
+        with contextlib.suppress(BaseException):
+            await task
+        raise
     except Exception as exc:  # noqa: BLE001
         if not task.done():
             task.cancel()
@@ -7125,6 +7156,7 @@ def _save_from_response(
 async def _newline_keepalive(
     task: "asyncio.Task[httpx.Response]", api_key: str, model: str, body: bytes,
     kid: str = "", kname: str = "", t0: float = 0.0, *, segmented: bool = False,
+    error_cooldown: bool = True,
     on_finish: Callable[[], None] | None = None,
 ):
     """上游慢时用换行撑住连接，最后一次性补上完整 JSON，并顺手存缓存与日志。"""
@@ -7153,6 +7185,12 @@ async def _newline_keepalive(
     except asyncio.CancelledError:
         cancelled = True
         task.cancel()
+        raise
+    except GeneratorExit:
+        # Starlette 在客户端提前断开时会对生成器 aclose()，不能当成上游 502
+        cancelled = True
+        if not task.done():
+            task.cancel()
         raise
     except Exception as exc:  # noqa: BLE001
         fail = 502
@@ -7186,6 +7224,12 @@ async def _newline_keepalive(
             else:
                 status = resp.status_code
                 err_type, err_msg = _error_fields(status, resp.content)
+            if not cancelled:
+                if status >= 400:
+                    if error_cooldown:
+                        _record_model_error(model, status)
+                else:
+                    _record_model_success(model)
             log_store.record(
                 key_id=kid, key_name=kname, model=model,
                 status=status,
@@ -7197,6 +7241,28 @@ async def _newline_keepalive(
             )
         if on_finish is not None:
             on_finish()
+
+
+_SSE_DONE_LINE_RE = re.compile(rb"^data:\s*\[DONE\]\s*$")
+
+
+def _split_sse_done(payload: bytes) -> tuple[bytes, bytes]:
+    """拆分 SSE 负载：仅扣留严格匹配 `data: [DONE]` 的结束行及其后空行，其余原样立即下发。"""
+    keep = bytearray()
+    done = bytearray()
+    in_done_tail = False
+    for raw_line in payload.splitlines(keepends=True):
+        bare = raw_line.rstrip(b"\r\n")
+        if _SSE_DONE_LINE_RE.match(bare):
+            done.extend(raw_line)
+            in_done_tail = True
+            continue
+        if in_done_tail and not bare.strip():
+            done.extend(raw_line)
+            continue
+        in_done_tail = False
+        keep.extend(raw_line)
+    return bytes(keep), bytes(done)
 
 
 async def _sse_with_ping(
@@ -7220,7 +7286,7 @@ async def _sse_with_ping(
     http_error: tuple[int, str, str] | None = None
     gateway_error = ""
     outcome: dict[str, Any] | None = None
-    pending_done = b""
+    pending_done: bytes | None = b""
 
     async def reader() -> None:
         nonlocal upstream_status, upstream_raw
@@ -7259,6 +7325,7 @@ async def _sse_with_ping(
             if kind == "done":
                 break
             if kind == "err":
+                pending_done = None
                 if upstream_status >= 400:
                     http_error = _parse_upstream_error(upstream_raw, upstream_status)
                     code, err_type, msg = http_error
@@ -7275,11 +7342,13 @@ async def _sse_with_ping(
                 yield ("data: " + frame + "\n\n").encode("utf-8")
                 yield b"data: [DONE]\n\n"
                 break
-            # 把上游的 [DONE] 押后：万一是空流，补发的错误帧必须排在它前面才可见
-            if b"[DONE]" in payload:
-                pending_done = payload
-                continue
-            yield payload
+            # 只押后严格的 `data: [DONE]` 结束行：万一是空流，补发的错误帧必须排在它前面才可见；
+            # 正文里出现 "[DONE]" 字面量时不能把整块丢弃。
+            keep, done = _split_sse_done(payload)
+            if done:
+                pending_done = (pending_done or b"") + done
+            if keep:
+                yield keep
 
         # 流正常结束：HTTP 错误 / 网关错误 / 流内 error / 空流 / 正常
         if http_error:
@@ -7316,7 +7385,10 @@ async def _sse_with_ping(
         cancelled = True
         raise
     finally:
-        rt.cancel()
+        if not rt.done():
+            rt.cancel()
+        with contextlib.suppress(BaseException):
+            await rt
         if model:
             elapsed = ((time.time() - t0) * 1000) if t0 else 0
             if outcome is None:

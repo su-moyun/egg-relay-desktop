@@ -821,6 +821,53 @@ class TestGatewayApi(unittest.TestCase):
         self.assertEqual(row["status"], 200)
         self.assertEqual(self.consumed, [MODEL], "纯工具调用是正常成功，要计次")
 
+    def test_stream_chunk_with_literal_done_is_not_dropped(self):
+        chunks = [
+            b'data: {"choices":[{"index":0,"delta":{"content":"[DONE]"}}]}\n\n',
+            b"data: [DONE]\n\n",
+        ]
+        gateway._client = _FakeClient(chunks=chunks)
+        r = self._post_chat(stream=True)
+        self.assertEqual(r.status_code, 200)
+        self.assertIn('"[DONE]"', r.text, "正文里的 [DONE] 字面量不能被误判为结束行丢弃")
+        self.assertEqual(r.text.count("data: [DONE]"), 1)
+        self.assertLess(r.text.index('"[DONE]"'), r.text.index("data: [DONE]"))
+        row = log_store.query()[0]
+        self.assertEqual(row["status"], 200)
+        self.assertEqual(self.consumed, [MODEL])
+
+    def test_stream_same_chunk_content_and_done_splits_correctly(self):
+        chunks = [
+            b'data: {"choices":[{"index":0,"delta":{"content":"hello"}}]}\n\n'
+            b"data: [DONE]\n\n",
+        ]
+        gateway._client = _FakeClient(chunks=chunks)
+        r = self._post_chat(stream=True)
+        self.assertEqual(r.status_code, 200)
+        self.assertIn('"content":"hello"', r.text)
+        self.assertEqual(r.text.count("data: [DONE]"), 1)
+
+    def test_on_token_deleted_clears_key_window_hits(self):
+        from collections import deque
+
+        gateway._reset_key_limits_for_test()
+        key = "sk-unit-window-deleted"
+        kid = gateway.quota_store.key_id(key)
+        gateway._KEY_WINDOW_HITS[kid] = deque([time.monotonic()])
+        self.assertIn(kid, gateway._KEY_WINDOW_HITS)
+        try:
+            gateway._on_token_deleted(key)
+            self.assertNotIn(kid, gateway._KEY_WINDOW_HITS)
+
+            old_key = "sk-unit-window-rotate-old"
+            new_key = "sk-unit-window-rotate-new"
+            old_kid = gateway.quota_store.key_id(old_key)
+            gateway._KEY_WINDOW_HITS[old_kid] = deque([time.monotonic()])
+            gateway._on_token_rotated(old_key, new_key)
+            self.assertNotIn(old_kid, gateway._KEY_WINDOW_HITS)
+        finally:
+            gateway._reset_key_limits_for_test()
+
     def test_nonstream_error_logs_real_status_and_reason(self):
         gateway._client = _FakeClient({"error": {"message": "invalid model"}}, status=400)
         r = self._post_chat(stream=False)
@@ -844,6 +891,62 @@ class TestGatewayApi(unittest.TestCase):
         self.assertEqual(row["error_type"], "rate_limit_error")
         self.assertIn("rate limit exceeded", row["error_message"])
         self.assertEqual(self.consumed, [])
+
+    def test_slow_nonstream_updates_model_circuit_and_respects_cooldown_toggle(self):
+        async def _run(status: int, error_cooldown: bool) -> None:
+            async def _response():
+                return _FakeResponse(
+                    status,
+                    json.dumps(_completion("ok", None), ensure_ascii=False).encode("utf-8"),
+                )
+
+            task = asyncio.create_task(_response())
+            gen = gateway._newline_keepalive(
+                task, "sk-unit-test-key", MODEL, b"{}",
+                kid="kid-slow-cd", kname="slow-cd", t0=time.time(),
+                error_cooldown=error_cooldown,
+            )
+            async for _chunk in gen:
+                pass
+
+        slot = gateway._circuit_slot(MODEL)
+        try:
+            # 慢路径 503 且 error_cooldown=True：记一次模型错误
+            gateway._MODEL_CIRCUIT.clear()
+            asyncio.run(_run(503, True))
+            self.assertEqual(len(gateway._MODEL_CIRCUIT.get(slot, {}).get("fails", [])), 1)
+
+            # 慢路径 503 但 error_cooldown=False：不写全局熔断
+            gateway._MODEL_CIRCUIT.clear()
+            asyncio.run(_run(503, False))
+            self.assertNotIn(slot, gateway._MODEL_CIRCUIT)
+
+            # 慢路径成功：清掉此前累计的错误
+            gateway._MODEL_CIRCUIT[slot] = {"fails": [time.time()], "cooldown_until": 0.0}
+            asyncio.run(_run(200, True))
+            self.assertNotIn(slot, gateway._MODEL_CIRCUIT)
+        finally:
+            gateway._MODEL_CIRCUIT.clear()
+
+    def test_slow_nonstream_generator_exit_logs_499_not_502(self):
+        async def _run() -> None:
+            loop = asyncio.get_running_loop()
+            pending = loop.create_future()
+            gen = gateway._newline_keepalive(
+                pending, "sk-unit-test-key", MODEL, b"{}",
+                kid="kid-slow-ge", kname="slow-ge", t0=time.time(),
+            )
+            first = await gen.__anext__()
+            self.assertEqual(first, b"\n")
+            await gen.aclose()
+            self.assertTrue(pending.cancelled(), "GeneratorExit 时必须取消未完成的上游任务")
+
+        asyncio.run(_run())
+        rows = log_store.query()
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["status"], 499)
+        self.assertEqual(rows[0]["error_type"], "client_closed")
+        self.assertNotEqual(rows[0]["status"], 502)
 
     def test_cache_replay_logs_no_new_tokens(self):
         cache_store.save(

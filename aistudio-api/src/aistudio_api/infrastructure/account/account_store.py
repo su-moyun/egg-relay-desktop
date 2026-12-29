@@ -454,6 +454,7 @@ class AccountStore:
             enabled=resolved_enabled,
             group=resolved_group,
             notes=resolved_notes,
+            max_concurrency=existing_meta.max_concurrency if existing_meta else None,
         )
         account_dir.mkdir(parents=True, exist_ok=True)
         _atomic_write_json(account_dir / "auth.json", storage_state)

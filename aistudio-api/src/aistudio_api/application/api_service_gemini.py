@@ -575,9 +575,11 @@ async def handle_attempt_exception(
             # 遇到 401 时先探活会话并尝试轮换滚动 Cookie，若拿到新 PSIDTS 则原地重试
             try:
                 from aistudio_api.infrastructure.account.cookie_parser import (
+                    has_dbsc_cookies,
                     load_cookies_from_auth_file,
                     probe_aistudio_session,
                 )
+                from aistudio_api.infrastructure.browser import embedded_browser_manager
 
                 auth_path = account_svc.get_account_auth_path(active_acc.id)
                 cdict = load_cookies_from_auth_file(auth_path) if auth_path else {}
@@ -586,7 +588,14 @@ async def handle_attempt_exception(
                     alive, _ = await probe_aistudio_session(cdict)
                     if not _is_request_generation_current(request_ctx):
                         return True
-                    if alive and hasattr(account_svc, "rotate_account_cookies"):
+                    if (
+                        alive
+                        and hasattr(account_svc, "rotate_account_cookies")
+                        and not (
+                            has_dbsc_cookies(cdict)
+                            and embedded_browser_manager.can_auto_recover(active_acc)
+                        )
+                    ):
                         session = (
                             runtime_state.client.session
                             if runtime_state.client
@@ -615,12 +624,16 @@ async def handle_attempt_exception(
                 logger.debug("401 Cookie 轮换探测异常: %s", rot_err)
 
         if not _is_request_generation_current(request_ctx):
-            return True
+            if not has_yielded_data:
+                return True
+            raise HTTPException(
+                503, detail="Request credentials were replaced."
+            ) from exc
         logger.warning("账号登录态已失效: account=%s, %s", failed_id, exc)
         expected_cid = request_ctx.cookie_id if request_ctx else None
+        tried_switch = MAX_RETRIES > 1 and not has_yielded_data
         switched = (
-            MAX_RETRIES > 1
-            and not has_yielded_data
+            tried_switch
             and await try_switch_account(
                 model=target_model,
                 failed_account_id=failed_id,
@@ -628,12 +641,29 @@ async def handle_attempt_exception(
                 expected_cookie_id=expected_cid,
             )
         )
-        if failed_id:
-            await purge_unusable_account(
-                failed_id,
-                reason="session_expired",
-                expected_cookie_id=expected_cid,
-            )
+        if failed_id and _is_request_generation_current(request_ctx):
+            from aistudio_api.infrastructure.browser import embedded_browser_manager
+
+            recover_target = active_acc if active_acc is not None else failed_id
+            if embedded_browser_manager.can_auto_recover(recover_target):
+                rot = runtime_state.rotator
+                if rot is not None and not tried_switch:
+                    rot.record_session_expired(failed_id, model=target_model)
+                logger.warning(
+                    "账号 %s 登录态已失效，暂不删除，交由内置浏览器后台重拉",
+                    failed_id,
+                )
+                embedded_browser_manager.trigger_background_recovery(
+                    account_service=account_svc,
+                    rotator=rot,
+                    client=runtime_state.client,
+                )
+            else:
+                await purge_unusable_account(
+                    failed_id,
+                    reason="session_expired",
+                    expected_cookie_id=expected_cid,
+                )
         if switched:
             logger.info("已切换账号重试 (%d/%d)", attempt + 1, MAX_RETRIES)
             return True
@@ -1070,7 +1100,7 @@ async def handle_gemini_generate_content(
         token = set_current_guard(guard)
         try:
             pre_ctx = await ensure_active_account(0, model=model_path)
-        except Exception:
+        except BaseException:
             guard.release_all()
             raise
         finally:
@@ -1083,7 +1113,7 @@ async def handle_gemini_generate_content(
                 preacquired_guard=guard,
                 preacquired_ctx=pre_ctx,
             )
-        except Exception:
+        except BaseException:
             guard.release_all()
             raise
 

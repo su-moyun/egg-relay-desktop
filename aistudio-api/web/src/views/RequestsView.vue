@@ -1091,7 +1091,7 @@ const tokenTotals = computed(() => {
                   </button>
                 </td>
                 <td class="px-3 py-2.5 text-xs text-gray-500 tabular-nums whitespace-nowrap">{{ e.time }}</td>
-                <td class="px-3 py-2.5 font-medium text-brand-700 truncate max-w-[180px]">{{ e.model }}</td>
+                <td class="px-3 py-2.5 font-medium text-brand-700 truncate max-w-[180px]" :title="e.model">{{ e.model }}</td>
                 <td class="px-3 py-2.5">
                   <span
                     class="text-[11px] px-1.5 py-0.5 rounded font-medium"
@@ -1140,12 +1140,23 @@ const tokenTotals = computed(() => {
                 </td>
               </tr>
               <tr v-if="expandedId === e.id" class="bg-gray-50/70 border-t border-gray-100">
-                <td colspan="11" class="px-6 py-4">
+                <td colspan="12" class="px-6 py-4">
                   <div class="grid grid-cols-2 sm:grid-cols-4 gap-x-6 gap-y-2 text-xs">
                     <div><span class="text-gray-400">记录号</span><div class="font-mono text-gray-800">#{{ e.id }}</div></div>
                     <div><span class="text-gray-400">方法</span><div class="font-mono text-gray-800">{{ e.method }}</div></div>
                     <div><span class="text-gray-400">流式</span><div class="text-gray-800">{{ e.stream ? '是' : '否' }}</div></div>
                     <div><span class="text-gray-400">状态</span><div class="text-gray-800">{{ e.status }} {{ e.ok ? '(成功)' : '(失败)' }}</div></div>
+                    <div class="col-span-2 sm:col-span-4">
+                      <span class="text-gray-400">模型</span>
+                      <div class="flex items-center gap-2 flex-wrap mt-0.5">
+                        <span class="font-mono font-medium text-brand-700 break-all">{{ e.model }}</span>
+                        <button
+                          type="button"
+                          class="text-[11px] px-1.5 py-0.5 rounded border border-gray-200 text-gray-600 hover:bg-gray-100 cursor-pointer shrink-0"
+                          @click.stop="copyText(e.model)"
+                        >复制</button>
+                      </div>
+                    </div>
                     <div class="col-span-2"><span class="text-gray-400">端点</span><div class="font-mono text-gray-800 break-all">{{ e.path }}</div></div>
                     <div class="col-span-2">
                       <span class="text-gray-400">凭证</span>

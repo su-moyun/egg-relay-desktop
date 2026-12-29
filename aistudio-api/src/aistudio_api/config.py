@@ -266,7 +266,7 @@ def resolve_timezone() -> str:
 class Settings:
     port: int = int(os.getenv("AISTUDIO_PORT", "8080"))
     auth_file: str | None = discover_auth_file()
-    tmp_dir: str = os.getenv("AISTUDIO_TMP_DIR", tempfile.gettempdir())
+    tmp_dir: str = os.getenv("AISTUDIO_TMP_DIR") or tempfile.gettempdir()
     proxy_url: str | None = discover_proxy_url()
     web_password: str | None = _load_web_password()
     api_keys: frozenset[str] = frozenset()
