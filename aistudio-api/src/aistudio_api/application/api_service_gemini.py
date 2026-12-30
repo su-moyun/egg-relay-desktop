@@ -591,10 +591,7 @@ async def handle_attempt_exception(
                     if (
                         alive
                         and hasattr(account_svc, "rotate_account_cookies")
-                        and not (
-                            has_dbsc_cookies(cdict)
-                            and embedded_browser_manager.can_auto_recover(active_acc)
-                        )
+                        and not has_dbsc_cookies(cdict)
                     ):
                         session = (
                             runtime_state.client.session
@@ -645,6 +642,10 @@ async def handle_attempt_exception(
             from aistudio_api.infrastructure.browser import embedded_browser_manager
 
             recover_target = active_acc if active_acc is not None else failed_id
+            external_keepalive = (
+                os.getenv("EGG_RELAY_DESKTOP", "").strip() == "1"
+                or os.getenv("AISTUDIO_EXTERNAL_KEEPALIVE", "").strip() == "1"
+            )
             if embedded_browser_manager.can_auto_recover(recover_target):
                 rot = runtime_state.rotator
                 if rot is not None and not tried_switch:
@@ -657,6 +658,14 @@ async def handle_attempt_exception(
                     account_service=account_svc,
                     rotator=rot,
                     client=runtime_state.client,
+                )
+            elif external_keepalive:
+                rot = runtime_state.rotator
+                if rot is not None and not tried_switch:
+                    rot.record_session_expired(failed_id, model=target_model)
+                logger.warning(
+                    "账号 %s 登录态已失效，暂不删除，等待桌面端/外部内置浏览器续期",
+                    failed_id,
                 )
             else:
                 await purge_unusable_account(

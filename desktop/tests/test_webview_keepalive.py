@@ -57,17 +57,62 @@ class _EventSlot:
 
 
 class _FakeWindow:
-    def __init__(self, url: str = "https://aistudio.google.com/prompts/new_chat") -> None:
+    def __init__(
+        self,
+        url: str = "https://aistudio.google.com/prompts/new_chat",
+        *,
+        on_load_url: Any = None,
+    ) -> None:
+        self.url = url
+        self.events = _FakeEvents()
+        self.eval_calls: list[str] = []
+        self.load_urls: list[str] = []
+        self.destroyed = False
+        self.destroyed_at: float | None = None
+        self._on_load_url = on_load_url
+
+    def get_current_url(self) -> str:
+        return self.url
+
+    def load_url(self, url: str) -> None:
+        self.load_urls.append(url)
+        if callable(self._on_load_url):
+            next_url = self._on_load_url(url, self)
+            if isinstance(next_url, str) and next_url:
+                self.url = next_url
+        else:
+            self.url = url
+        self.events.loaded.fire()
+
+    def evaluate_js(self, script: str) -> Any:
+        self.eval_calls.append(script)
+        return True
+
+    def destroy(self) -> None:
+        self.destroyed = True
+        self.destroyed_at = time.monotonic()
+
+
+class _FakeWindowNoLoadUrl:
+    def __init__(
+        self,
+        url: str = "https://aistudio.google.com/prompts/new_chat",
+        *,
+        eval_error: Exception | None = None,
+    ) -> None:
         self.url = url
         self.events = _FakeEvents()
         self.eval_calls: list[str] = []
         self.destroyed = False
+        self._eval_error = eval_error
 
     def get_current_url(self) -> str:
         return self.url
 
     def evaluate_js(self, script: str) -> Any:
         self.eval_calls.append(script)
+        if self._eval_error is not None:
+            raise self._eval_error
         return True
 
     def destroy(self) -> None:
@@ -147,13 +192,14 @@ def _seed_webview_profile(paths) -> Path:
 
 
 def test_config_init_webview_keepalive_normalization_and_roundtrip(tmp_path):
-    assert normalize_webview_proactive_refresh_minutes(None) == 90
-    assert normalize_webview_proactive_refresh_minutes(True) == 90
-    assert normalize_webview_proactive_refresh_minutes(False) == 90
-    assert normalize_webview_proactive_refresh_minutes("abc") == 90
-    assert normalize_webview_proactive_refresh_minutes(45.5) == 90
-    assert normalize_webview_proactive_refresh_minutes(10) == 30
-    assert normalize_webview_proactive_refresh_minutes("15") == 30
+    assert normalize_webview_proactive_refresh_minutes(None) == 25
+    assert normalize_webview_proactive_refresh_minutes(True) == 25
+    assert normalize_webview_proactive_refresh_minutes(False) == 25
+    assert normalize_webview_proactive_refresh_minutes("abc") == 25
+    assert normalize_webview_proactive_refresh_minutes(45.5) == 25
+    assert normalize_webview_proactive_refresh_minutes(5) == 10
+    assert normalize_webview_proactive_refresh_minutes("9") == 10
+    assert normalize_webview_proactive_refresh_minutes(10) == 10
     assert normalize_webview_proactive_refresh_minutes(30) == 30
     assert normalize_webview_proactive_refresh_minutes("120") == 120
     assert normalize_webview_proactive_refresh_minutes(999) == 720
@@ -161,25 +207,25 @@ def test_config_init_webview_keepalive_normalization_and_roundtrip(tmp_path):
     app_paths = resolve_app_paths(tmp_path / "cfg")
     defaults = config_init.load_desktop_settings(app_paths)
     assert defaults.webview_keepalive_enabled is True
-    assert defaults.webview_proactive_refresh_minutes == 90
+    assert defaults.webview_proactive_refresh_minutes == 25
 
     custom = DesktopSettings(
         webview_keepalive_enabled=False,
-        webview_proactive_refresh_minutes=15,
+        webview_proactive_refresh_minutes=5,
     )
     config_init.save_desktop_settings(app_paths, custom)
     loaded = config_init.load_desktop_settings(app_paths)
     assert loaded.webview_keepalive_enabled is False
-    assert loaded.webview_proactive_refresh_minutes == 30
+    assert loaded.webview_proactive_refresh_minutes == 10
 
     raw = json.loads(app_paths.desktop_settings_file.read_text(encoding="utf-8"))
     assert raw["webview_keepalive_enabled"] is False
-    assert raw["webview_proactive_refresh_minutes"] == 30
+    assert raw["webview_proactive_refresh_minutes"] == 10
 
-    # Invalid stored value falls back cleanly to 90.
+    # Invalid stored value falls back cleanly to 25.
     raw["webview_proactive_refresh_minutes"] = "not-an-int"
     app_paths.desktop_settings_file.write_text(json.dumps(raw), encoding="utf-8")
-    assert config_init.load_desktop_settings(app_paths).webview_proactive_refresh_minutes == 90
+    assert config_init.load_desktop_settings(app_paths).webview_proactive_refresh_minutes == 25
 
 
 # ---------------------------------------------------------------------------
@@ -251,6 +297,7 @@ def test_login_window_silent_run_hidden_no_menu_no_banner(tmp_path, monkeypatch)
     )
     params["silent_load_wait"] = 0.2
     params["silent_refresh_wait"] = 0.01
+    params["silent_flush_wait"] = 0.01
 
     controller = lw.LoginWindowController(params)
     monkeypatch.setattr(
@@ -276,16 +323,55 @@ def test_login_window_silent_run_hidden_no_menu_no_banner(tmp_path, monkeypatch)
     assert create_calls[0].get("hidden") is True
     assert "menu" not in create_calls[0]
     assert "hidden" not in create_calls[1]
-    # No banner injected; in-page refresh script executed instead.
+    # No banner injected; native same-origin navigation refresh executed instead.
     assert all("egg-relay-login-bar" not in js for js in fake_win.eval_calls)
-    assert any("RotateCookies" in js for js in fake_win.eval_calls)
-    assert any("RotateCookiesPage" in js for js in fake_win.eval_calls)
-    assert any("ogs.google.com/u/0/widget/account" in js for js in fake_win.eval_calls)
+    assert fake_win.load_urls == [lw.ROTATE_COOKIES_PAGE_URL, lw.AI_STUDIO_URL]
     assert len(imported) == 1
 
 
+def test_login_window_trigger_in_page_refresh_navigation_and_fallback(tmp_path):
+    params = lw.build_login_params(
+        ai_url="http://127.0.0.1:8080",
+        web_password="pw",
+        storage_dir=tmp_path / "p_nav",
+        result_file=tmp_path / "r_nav.json",
+        silent=True,
+        pre_refresh=True,
+    )
+    params["silent_load_wait"] = 0.05
+    params["silent_refresh_wait"] = 0.01
+
+    # 1. Native load_url sequence: RotateCookiesPage -> AI Studio.
+    ctrl = lw.LoginWindowController(params)
+    win = _FakeWindow("https://aistudio.google.com/prompts/new_chat")
+    win.events.loaded += ctrl._on_loaded
+    ctrl._window = win
+    assert ctrl._trigger_in_page_refresh() is True
+    assert win.load_urls == [lw.ROTATE_COOKIES_PAGE_URL, lw.AI_STUDIO_URL]
+
+    # 2. Legacy window without load_url falls back to evaluate_js safely.
+    ctrl_fb = lw.LoginWindowController(params)
+    win_fb = _FakeWindowNoLoadUrl("https://aistudio.google.com/")
+    ctrl_fb._window = win_fb
+    assert ctrl_fb._trigger_in_page_refresh() is True
+    assert len(win_fb.eval_calls) == 1
+
+    # 3. Fallback catches exceptions and returns False without raising.
+    ctrl_err = lw.LoginWindowController(params)
+    ctrl_err._window = _FakeWindowNoLoadUrl(
+        "https://aistudio.google.com/",
+        eval_error=RuntimeError("webview closed"),
+    )
+    assert ctrl_err._trigger_in_page_refresh() is False
+
+    # 4. Window without load_url or evaluate_js returns False cleanly.
+    ctrl_empty = lw.LoginWindowController(params)
+    ctrl_empty._window = types.SimpleNamespace()
+    assert ctrl_empty._trigger_in_page_refresh() is False
+
+
 def test_login_window_silent_logged_out_and_stale_retry(tmp_path, monkeypatch):
-    # Case A: redirected to ServiceLogin -> immediate logged_out
+    # Case A: redirected to ServiceLogin even after retry -> logged_out
     params = lw.build_login_params(
         ai_url="http://127.0.0.1:8080",
         web_password="pw",
@@ -296,10 +382,16 @@ def test_login_window_silent_logged_out_and_stale_retry(tmp_path, monkeypatch):
     )
     params["silent_load_wait"] = 0.05
     params["silent_refresh_wait"] = 0.01
+    params["silent_flush_wait"] = 0.0
     ctrl = lw.LoginWindowController(params)
-    ctrl._window = _FakeWindow("https://accounts.google.com/v3/signin/identifier")
+    ctrl._window = _FakeWindow(
+        "https://accounts.google.com/v3/signin/identifier",
+        on_load_url=lambda url, w: "https://accounts.google.com/v3/signin/identifier",
+    )
+    ctrl._window.events.loaded += ctrl._on_loaded
     ctrl._loaded_event.set()
     ctrl._run_silent_poll_loop()
+    assert ctrl._window.load_urls == [lw.AI_STUDIO_URL]
     assert ctrl.result["ok"] is False
     assert ctrl.result["status"] == "logged_out"
     assert ctrl.result["logged_out"] is True
@@ -315,9 +407,10 @@ def test_login_window_silent_logged_out_and_stale_retry(tmp_path, monkeypatch):
     assert ctrl2.result["logged_out"] is True
     assert ctrl2.result["status"] == "logged_out"
 
-    # Case C: HTTP 400 stale probe -> triggers one in-page refresh + recapture + succeeds
+    # Case C: HTTP 400 stale probe -> triggers native navigation refresh + recapture + succeeds
     ctrl3 = lw.LoginWindowController(params)
     fake_win3 = _FakeWindow("https://aistudio.google.com/prompts/new_chat")
+    fake_win3.events.loaded += ctrl3._on_loaded
     ctrl3._window = fake_win3
     ctrl3._loaded_event.set()
     collect_count = {"n": 0}
@@ -344,7 +437,105 @@ def test_login_window_silent_logged_out_and_stale_retry(tmp_path, monkeypatch):
     assert ctrl3.result["imported_count"] == 1
     assert attempts["n"] == 2
     assert collect_count["n"] == 2
-    assert any("RotateCookies" in js for js in fake_win3.eval_calls)
+    assert fake_win3.load_urls == [lw.ROTATE_COOKIES_PAGE_URL, lw.AI_STUDIO_URL]
+
+
+def test_login_window_silent_login_redirect_retry_and_flush_wait(tmp_path, monkeypatch):
+    # 1. Transient first redirect to ServiceLogin recovers on AI Studio retry -> success (no false logged_out).
+    params = lw.build_login_params(
+        ai_url="http://127.0.0.1:8080",
+        web_password="pw",
+        storage_dir=tmp_path / "p_retry_ok",
+        result_file=tmp_path / "r_retry_ok.json",
+        silent=True,
+        pre_refresh=False,
+    )
+    params["silent_load_wait"] = 0.05
+    params["silent_refresh_wait"] = 0.01
+    params["silent_flush_wait"] = 0.06
+
+    ctrl_ok = lw.LoginWindowController(params)
+    assert ctrl_ok._silent_flush_wait == pytest.approx(0.06)
+    win_ok = _FakeWindow(
+        "https://accounts.google.com/ServiceLogin?continue=https%3A%2F%2Faistudio.google.com",
+        on_load_url=lambda url, w: "https://aistudio.google.com/prompts/new_chat",
+    )
+    win_ok.events.loaded += ctrl_ok._on_loaded
+    ctrl_ok._window = win_ok
+    ctrl_ok._loaded_event.set()
+    monkeypatch.setattr(
+        ctrl_ok,
+        "collect_cookies",
+        lambda: [
+            {"name": "SID", "value": "sid-ok"},
+            {"name": "SAPISID", "value": "sapi-ok"},
+        ],
+    )
+    import_finished_at: dict[str, float] = {}
+
+    def fake_import(url, pw, cookies, prefix):
+        import_finished_at["ts"] = time.monotonic()
+        return [{"id": "acc-ok", "name": "Recovered Account"}]
+
+    monkeypatch.setattr(lw, "import_cookies_to_aistudio", fake_import)
+    ctrl_ok._run_silent_poll_loop()
+
+    assert win_ok.load_urls == [lw.AI_STUDIO_URL]
+    assert ctrl_ok.result["ok"] is True
+    assert ctrl_ok.result["status"] == "success"
+    assert ctrl_ok.result["logged_out"] is False
+    assert ctrl_ok.result["imported_count"] == 1
+    assert win_ok.destroyed is True
+    assert win_ok.destroyed_at is not None
+    assert win_ok.destroyed_at - import_finished_at["ts"] >= 0.04
+
+    # 2. Persistent redirect on both checks -> logged_out and keepalive marks needs_manual_login=True.
+    params_lo = lw.build_login_params(
+        ai_url="http://127.0.0.1:8080",
+        web_password="pw",
+        storage_dir=tmp_path / "p_retry_lo",
+        result_file=tmp_path / "r_retry_lo.json",
+        silent=True,
+        pre_refresh=False,
+    )
+    assert lw.LoginWindowController(params_lo)._silent_flush_wait == lw.SILENT_FLUSH_WAIT_SECONDS
+    params_lo["silent_load_wait"] = 0.05
+    params_lo["silent_refresh_wait"] = 0.01
+    params_lo["silent_flush_wait"] = 0.0
+
+    ctrl_lo = lw.LoginWindowController(params_lo)
+    win_lo = _FakeWindow(
+        "https://accounts.google.com/ServiceLogin?continue=https%3A%2F%2Faistudio.google.com",
+        on_load_url=lambda url, w: "https://accounts.google.com/ServiceLogin?still=1",
+    )
+    win_lo.events.loaded += ctrl_lo._on_loaded
+    ctrl_lo._window = win_lo
+    ctrl_lo._loaded_event.set()
+    ctrl_lo._run_silent_poll_loop()
+
+    assert win_lo.load_urls == [lw.AI_STUDIO_URL]
+    assert ctrl_lo.result["ok"] is False
+    assert ctrl_lo.result["status"] == "logged_out"
+    assert ctrl_lo.result["logged_out"] is True
+
+    # Feed this logged_out result into WebViewKeepaliveManager to confirm needs_manual_login=True.
+    paths = resolve_app_paths(tmp_path / "ka-lo")
+    paths.ensure_user_dirs()
+    _seed_webview_profile(paths)
+    mgr = WebViewKeepaliveManager(
+        paths,
+        settings_getter=lambda: DesktopSettings(),
+        ai_base_getter=lambda: "http://127.0.0.1:18080",
+        web_password_getter=lambda: "pw",
+        proxy_getter=lambda: None,
+        status_getter=lambda: {"running": True, "ai_healthy": True},
+        launch_fn=lambda *a, **kw: dict(ctrl_lo.result),
+        http_client_factory=_make_mock_http_factory([], {}),
+    )
+    ka_res = mgr.run_once(trigger="periodic", force=False)
+    assert ka_res["ok"] is False
+    assert ka_res["logged_out"] is True
+    assert mgr.snapshot()["needs_manual_login"] is True
 
 
 # ---------------------------------------------------------------------------
@@ -385,7 +576,7 @@ def test_keepalive_manager_skip_triggers_cooldown_proactive_logged_out_and_backo
     paths.ensure_user_dirs()
     settings = DesktopSettings(
         webview_keepalive_enabled=True,
-        webview_proactive_refresh_minutes=90,
+        webview_proactive_refresh_minutes=25,
     )
     clock = {"now": 10_000.0}
     launch_calls: list[dict[str, Any]] = []
@@ -462,15 +653,15 @@ def test_keepalive_manager_skip_triggers_cooldown_proactive_logged_out_and_backo
     assert res_exp["reason"] == "session_expired"
     assert launch_calls[-1]["pre_refresh"] is True
 
-    # 5. Cooldown skips 90-minute proactive refresh.
+    # 5. Cooldown skips 25-minute proactive refresh.
     server_state["rotation"] = {"acc-1": {"session_expired": False, "cooldown_remaining": 300}}
-    clock["now"] += 95 * 60
+    clock["now"] += 26 * 60
     res_cd = mgr.run_once(trigger="periodic", force=False)
     assert res_cd["skipped"] is True
     assert res_cd["reason"] == "cooldown_deferred"
     assert len(launch_calls) == 2
 
-    # 6. No cooldown + >= 90m -> proactive refresh triggers with pre_refresh=True.
+    # 6. No cooldown + >= 25m -> proactive refresh triggers with pre_refresh=True.
     server_state["rotation"] = {"acc-1": {"session_expired": False, "cooldown_remaining": 0}}
     res_pro = mgr.run_once(trigger="periodic", force=False)
     assert res_pro["ok"] is True
@@ -564,7 +755,7 @@ def test_hub_webview_keepalive_endpoints_coordination_and_html(tmp_path, monkeyp
         state = client.get("/api/desktop/state", headers=_AUTH).json()
         assert "webview_keepalive" in state
         assert state["webview_keepalive"]["enabled"] is True
-        assert state["webview_keepalive"]["proactive_refresh_minutes"] == 90
+        assert state["webview_keepalive"]["proactive_refresh_minutes"] == 25
         assert state["paths"]["login_window_log"] == str(
             paths.logs_dir / "login-window.log"
         )
@@ -575,17 +766,17 @@ def test_hub_webview_keepalive_endpoints_coordination_and_html(tmp_path, monkeyp
             headers=_AUTH,
             json={
                 "webview_keepalive_enabled": False,
-                "webview_proactive_refresh_minutes": 15,
+                "webview_proactive_refresh_minutes": 5,
             },
         )
         assert r_cfg.status_code == 200
         body_cfg = r_cfg.json()
         assert body_cfg["ok"] is True
         assert body_cfg["webview_keepalive"]["enabled"] is False
-        assert body_cfg["webview_keepalive"]["proactive_refresh_minutes"] == 30
+        assert body_cfg["webview_keepalive"]["proactive_refresh_minutes"] == 10
         persisted = config_init.load_desktop_settings(paths)
         assert persisted.webview_keepalive_enabled is False
-        assert persisted.webview_proactive_refresh_minutes == 30
+        assert persisted.webview_proactive_refresh_minutes == 10
 
         # 3. POST /api/desktop/webview-keepalive/sync invokes silent pre_refresh launch.
         sync_calls: list[dict[str, Any]] = []
@@ -636,6 +827,7 @@ def test_hub_webview_keepalive_endpoints_coordination_and_html(tmp_path, monkeyp
             "内置浏览器自动保活同步",
             'id="keepalive-enabled"',
             'id="keepalive-minutes"',
+            'min="10" max="720" value="25"',
             'id="btn-keepalive-save"',
             'id="btn-keepalive-sync"',
             "立即后台重拉 Cookie",

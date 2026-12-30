@@ -24,6 +24,9 @@ import httpx
 
 from .config_init import (
     DesktopSettings,
+    WEBVIEW_PROACTIVE_REFRESH_DEFAULT,
+    WEBVIEW_PROACTIVE_REFRESH_MAX,
+    WEBVIEW_PROACTIVE_REFRESH_MIN,
     normalize_webview_proactive_refresh_minutes,
 )
 from .constants import CORE_SESSION_COOKIES
@@ -230,7 +233,11 @@ class WebViewKeepaliveManager:
             settings = DesktopSettings()
         enabled = bool(getattr(settings, "webview_keepalive_enabled", True))
         proactive_minutes = normalize_webview_proactive_refresh_minutes(
-            getattr(settings, "webview_proactive_refresh_minutes", 90)
+            getattr(
+                settings,
+                "webview_proactive_refresh_minutes",
+                WEBVIEW_PROACTIVE_REFRESH_DEFAULT,
+            )
         )
         with self._lock:
             st = dict(self._state)
@@ -421,11 +428,15 @@ class WebViewKeepaliveManager:
         settings = self._settings_getter()
         enabled = bool(getattr(settings, "webview_keepalive_enabled", True))
         interval_minutes = max(
-            30,
+            WEBVIEW_PROACTIVE_REFRESH_MIN,
             min(
-                720,
+                WEBVIEW_PROACTIVE_REFRESH_MAX,
                 normalize_webview_proactive_refresh_minutes(
-                    getattr(settings, "webview_proactive_refresh_minutes", 90)
+                    getattr(
+                        settings,
+                        "webview_proactive_refresh_minutes",
+                        WEBVIEW_PROACTIVE_REFRESH_DEFAULT,
+                    )
                 ),
             ),
         )

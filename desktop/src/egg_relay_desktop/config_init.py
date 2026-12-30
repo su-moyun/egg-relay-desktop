@@ -36,9 +36,9 @@ _VALID_CLOUDFLARED_PROTOCOLS = frozenset(CLOUDFLARED_PROTOCOLS)
 CLOUDFLARED_PROXY_MODES = ("direct", "follow")
 _VALID_CLOUDFLARED_PROXY_MODES = frozenset(CLOUDFLARED_PROXY_MODES)
 
-WEBVIEW_PROACTIVE_REFRESH_MIN = 30
+WEBVIEW_PROACTIVE_REFRESH_MIN = 10
 WEBVIEW_PROACTIVE_REFRESH_MAX = 720
-WEBVIEW_PROACTIVE_REFRESH_DEFAULT = 90
+WEBVIEW_PROACTIVE_REFRESH_DEFAULT = 25
 
 _HEX_COLOR_RE = re.compile(r"^#[0-9a-fA-F]{3}(?:[0-9a-fA-F]{3})?$")
 _VALID_APPEARANCE_MODES = frozenset({"light", "dark"})
@@ -48,7 +48,7 @@ _NO_PROXY_VALUE = "127.0.0.1,localhost,::1"
 
 
 def normalize_webview_proactive_refresh_minutes(value: Any) -> int:
-    """Normalize proactive refresh period into [30, 720] minutes (default 90)."""
+    """Normalize proactive refresh period into [10, 720] minutes (default 25)."""
     if isinstance(value, bool) or value is None:
         return WEBVIEW_PROACTIVE_REFRESH_DEFAULT
     if isinstance(value, int):
@@ -462,6 +462,7 @@ def build_aistudio_env(
             ),
             "AISTUDIO_PROXY": proxy_value,
             "NO_PROXY": _NO_PROXY_VALUE,
+            "EGG_RELAY_DESKTOP": "1",
             "PYTHONUTF8": "1",
             "PYTHONDONTWRITEBYTECODE": "1",
         }

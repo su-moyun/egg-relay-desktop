@@ -651,6 +651,170 @@ def test_headless_refresh_runs_in_page_refresh_and_retries_stale_probe(
     assert manager.get_status()["needs_manual_login"] is False
 
 
+def test_headless_refresh_sends_browser_close_before_terminate(tmp_path, monkeypatch):
+    """无头保活退出前必须先发 CDP Browser.close 让 Cookie/DBSC 落盘，再兜底 terminate。"""
+    import types
+
+    data_dir = tmp_path / "headless_close"
+    data_dir.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(eb, "resolve_data_dir", lambda: data_dir)
+    monkeypatch.setattr(
+        eb, "find_browser_executable", lambda: ("/fake/chrome", "Fake Chrome")
+    )
+    profile_dir = data_dir / "browser_profile" / "default"
+    profile_dir.mkdir(parents=True, exist_ok=True)
+    (profile_dir / ".profile_ready").write_text("ready", encoding="utf-8")
+
+    manager = EmbeddedBrowserManager()
+    events: list[str] = []
+
+    class _FakeProc:
+        pid = 9998
+
+        def poll(self):
+            return None
+
+        def wait(self, timeout=None):
+            events.append(f"wait:{timeout}")
+            return 0
+
+    class _FakeWS:
+        async def close(self):
+            events.append("ws_close")
+
+    fake_websockets = types.SimpleNamespace(
+        connect=AsyncMock(return_value=_FakeWS())
+    )
+    monkeypatch.setitem(__import__("sys").modules, "websockets", fake_websockets)
+    monkeypatch.setattr(manager, "_spawn_browser", lambda *a, **kw: _FakeProc())
+    monkeypatch.setattr(
+        manager,
+        "_wait_cdp_targets",
+        AsyncMock(return_value=[{"webSocketDebuggerUrl": "ws://127.0.0.1:9/p"}]),
+    )
+    monkeypatch.setattr(manager, "_terminate_proc", lambda proc: events.append("terminate"))
+    monkeypatch.setattr(asyncio, "sleep", AsyncMock(return_value=None))
+
+    async def _fake_cdp_call(ws, method, params, seq):
+        if method == "Browser.close":
+            events.append("browser_close")
+            return {}
+        if method == "Runtime.evaluate":
+            expr = str((params or {}).get("expression") or "")
+            if "window.location.href" in expr:
+                return {"result": {"value": "https://aistudio.google.com/prompts/new_chat"}}
+            if "document.readyState" in expr:
+                return {"result": {"value": "complete"}}
+            return {"result": {"value": True}}
+        if method == "Storage.getCookies":
+            return {
+                "cookies": [
+                    {"name": "__Secure-1PSID", "value": "psid", "domain": ".google.com", "path": "/", "httpOnly": True},
+                    {"name": "SAPISID", "value": "sap", "domain": ".google.com", "path": "/", "httpOnly": False},
+                ]
+            }
+        return {}
+
+    monkeypatch.setattr(eb.cdp_client, "_call", _fake_cdp_call)
+    monkeypatch.setattr(
+        manager,
+        "_import_cookies_snapshot",
+        AsyncMock(return_value={"imported_count": 1, "accounts": [], "message": "ok"}),
+    )
+
+    asyncio.run(
+        manager._headless_refresh_and_import(
+            account_service=types.SimpleNamespace(),
+            rotator=None,
+            client=None,
+            trigger="定时保活",
+        )
+    )
+    assert "browser_close" in events
+    assert events.index("browser_close") < events.index("ws_close") < events.index("terminate")
+    assert any(e.startswith("wait:") for e in events)
+
+
+def test_desktop_external_keepalive_skips_dbsc_rotate_and_defers_purge(tmp_path, monkeypatch):
+    """桌面端 WebView2 托管 (EGG_RELAY_DESKTOP=1) 下，401 不抢跑 DBSC RotateCookies 且暂不删号。"""
+    from types import SimpleNamespace
+
+    import pytest
+    from fastapi import HTTPException
+
+    from aistudio_api.application import api_service_gemini as gemini
+    from aistudio_api.domain.errors import SessionExpiredError
+    from aistudio_api.infrastructure.gateway.session import GatewaySession, SessionContext
+
+    data_dir = tmp_path / "desktop_defer"
+    data_dir.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(eb, "resolve_data_dir", lambda: data_dir)
+    monkeypatch.setattr(settings, "persist_rotator", False)
+    monkeypatch.setenv("EGG_RELAY_DESKTOP", "1")
+
+    manager = EmbeddedBrowserManager()
+    assert manager.can_auto_recover() is False
+
+    store = AccountStore(accounts_dir=data_dir / "accounts")
+    service = AccountService(store)
+    acc = service.save_account_from_cookies(
+        name="WebViewAcc",
+        email="wv@example.test",
+        storage_state={
+            "cookies": [
+                {"name": "SID", "value": "sid1"},
+                {"name": "__Secure-1PSIDRTS", "value": "rts1"},
+            ]
+        },
+        cookie_id="c_wv",
+    )
+    rotator = AccountRotator(store)
+    session = GatewaySession()
+    client = SimpleNamespace(session=session)
+    ctx = SessionContext(
+        auth_file=str(service.get_account_auth_path(acc.id)),
+        auth_user="0",
+        cookies={"SID": "sid1", "__Secure-1PSIDRTS": "rts1"},
+        cookie_id="c_wv",
+    )
+    rotate_calls: list[str] = []
+
+    async def _fake_rotate(acc_id, sess, **kw):
+        rotate_calls.append(acc_id)
+        return {"ok": True, "cookies": {"__Secure-1PSIDTS": "new"}}
+
+    import aistudio_api.infrastructure.browser as browser_pkg
+
+    monkeypatch.setattr(browser_pkg, "embedded_browser_manager", manager)
+    monkeypatch.setattr(eb, "embedded_browser_manager", manager)
+    monkeypatch.setattr(service, "rotate_account_cookies", _fake_rotate)
+    monkeypatch.setattr(runtime_state, "account_service", service)
+    monkeypatch.setattr(runtime_state, "rotator", rotator)
+    monkeypatch.setattr(runtime_state, "client", client)
+    monkeypatch.setattr(
+        "aistudio_api.infrastructure.account.cookie_parser.probe_aistudio_session",
+        AsyncMock(return_value=(True, "ok")),
+    )
+    monkeypatch.setattr(gemini, "MAX_RETRIES", 1)
+
+    async def _run():
+        await service.activate_account(acc.id, session)
+        with pytest.raises(HTTPException) as err:
+            await gemini.handle_attempt_exception(
+                SessionExpiredError("expired"),
+                attempt=0,
+                model_path="gemini-helium",
+                normalized_model="models/gemini-helium",
+                request_ctx=ctx,
+            )
+        assert err.value.status_code == 401
+        assert rotate_calls == []
+        assert service.get_account(acc.id) is not None
+        assert rotator.get_account_stats(acc.id).session_expired is True
+
+    asyncio.run(_run())
+
+
 def test_headless_retry_logout_not_suppressed_and_model_cooldown_preserved(
     tmp_path, monkeypatch
 ):

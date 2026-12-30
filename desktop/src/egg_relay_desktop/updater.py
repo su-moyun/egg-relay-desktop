@@ -58,7 +58,7 @@ _ALLOWED_REDIRECT_HOSTS = frozenset(
     }
 )
 _MAX_REDIRECTS = 6
-_MAX_NOTES_CHARS = 1200
+_MAX_NOTES_CHARS = 4000
 
 
 def _now_iso() -> str:
@@ -426,7 +426,12 @@ def check_for_update(
         if is_allowed_page_url(raw_release_url, allowed_repo=allowed_repo)
         else f"https://github.com/{allowed_repo}/releases"
     )
-    notes = str(payload.get("body") or "").strip()
+    raw_body = payload.get("body")
+    notes = (
+        str(raw_body).replace("\r\n", "\n").replace("\r", "\n").strip()
+        if raw_body is not None
+        else ""
+    )
     if len(notes) > _MAX_NOTES_CHARS:
         notes = notes[:_MAX_NOTES_CHARS].rstrip() + "..."
 

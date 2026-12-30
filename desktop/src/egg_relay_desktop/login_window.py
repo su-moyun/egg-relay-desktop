@@ -65,44 +65,14 @@ DEFAULT_LOGIN_TIMEOUT = 600.0
 DEFAULT_SILENT_LOGIN_TIMEOUT = 45.0
 SILENT_LOAD_WAIT_SECONDS = 12.0
 SILENT_REFRESH_WAIT_SECONDS = 2.0
+SILENT_FLUSH_WAIT_SECONDS = 0.5
+ROTATE_COOKIES_PAGE_URL = (
+    "https://accounts.google.com/RotateCookiesPage?origin=https://aistudio.google.com&yt_pid=1"
+)
 LOGIN_POLL_INTERVAL = 2.0
 LOGIN_WINDOW_TITLE = "登录 Google AI Studio（登录后将自动采集导入） - Egg Relay"
 _WEBVIEW_PROXY_ENV = "WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS"
 _DIRECT_PROXY_TOKENS = frozenset({"", "direct", "none", "off"})
-
-_IN_PAGE_REFRESH_JS = """
-(function() {
-  try {
-    var reqs = [
-      fetch("https://accounts.google.com/RotateCookies", {
-        method: "POST",
-        credentials: "include",
-        headers: {"Content-Type": "application/json"},
-        body: '[null,"-1234567890",0]'
-      }).catch(function() {}),
-      fetch("https://accounts.google.com/RotateCookiesPage?origin=https://aistudio.google.com&yt_pid=1", {
-        method: "GET",
-        credentials: "include"
-      }).catch(function() {}),
-      fetch("https://ogs.google.com/u/0/widget/account", {
-        method: "GET",
-        credentials: "include"
-      }).catch(function() {}),
-      fetch("https://aistudio.google.com/", {
-        method: "GET",
-        credentials: "include",
-        redirect: "manual"
-      }).catch(function() {})
-    ];
-    if (typeof Promise !== "undefined" && Promise.allSettled) {
-      Promise.allSettled(reqs).catch(function() {});
-    }
-    return true;
-  } catch (e) {
-    return false;
-  }
-})();
-"""
 
 
 def _is_stale_probe_error(message: str) -> bool:
@@ -659,6 +629,12 @@ class LoginWindowController:
         self._silent_refresh_wait = float(
             params.get("silent_refresh_wait") or SILENT_REFRESH_WAIT_SECONDS
         )
+        raw_flush_wait = params.get("silent_flush_wait")
+        self._silent_flush_wait = (
+            SILENT_FLUSH_WAIT_SECONDS
+            if raw_flush_wait is None
+            else max(0.0, float(raw_flush_wait))
+        )
         if not self.ai_url:
             raise ValueError("ai_url 不能为空")
         if not self.web_password:
@@ -1177,18 +1153,76 @@ class LoginWindowController:
             if self._stop_event.wait(LOGIN_POLL_INTERVAL):
                 return
 
-    def _trigger_in_page_refresh(self) -> bool:
-        """Execute lightweight credentialed fetch calls inside WebView2 to rotate cookies."""
+    def _navigate_and_wait(self, url: str, *, wait_sec: float) -> bool:
+        """Navigate WebView2 via ``load_url`` and wait until page load or timeout."""
         window = self._window
         if window is None:
             return False
+        loader = getattr(window, "load_url", None)
+        if not callable(loader):
+            return False
+        timeout = min(8.0, max(0.02, float(wait_sec)))
+        self._loaded_event.clear()
+        try:
+            loader(url)
+        except Exception as exc:  # noqa: BLE001
+            _LOGGER.debug("WebView2 导航到 %s 失败: %s", url, exc)
+            return False
+        deadline = time.monotonic() + timeout
+        while (
+            not self._stop_event.is_set()
+            and not self._loaded_event.is_set()
+            and time.monotonic() < deadline
+        ):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            self._loaded_event.wait(timeout=min(0.1, remaining))
+        return not self._stop_event.is_set()
+
+    def _trigger_in_page_refresh(
+        self,
+        *,
+        load_wait: float | None = None,
+        refresh_wait: float | None = None,
+    ) -> bool:
+        """Trigger same-origin Cookie/DBSC rotation via native WebView2 navigation."""
+        window = self._window
+        if window is None:
+            return False
+        effective_load_wait = (
+            self._silent_load_wait if load_wait is None else load_wait
+        )
+        effective_refresh_wait = (
+            self._silent_refresh_wait if refresh_wait is None else refresh_wait
+        )
+        nav_wait = min(8.0, max(0.02, float(effective_load_wait)))
+        settle_wait = min(2.0, max(0.0, float(effective_refresh_wait)))
+
+        loader = getattr(window, "load_url", None)
+        if callable(loader):
+            if not self._navigate_and_wait(ROTATE_COOKIES_PAGE_URL, wait_sec=nav_wait):
+                return False
+            if settle_wait > 0 and self._stop_event.wait(settle_wait):
+                return False
+            target_url = self.start_url or AI_STUDIO_URL
+            return self._navigate_and_wait(target_url, wait_sec=nav_wait)
+
+        # Fallback for legacy pywebview or minimal mocks without load_url.
         evaluator = getattr(window, "evaluate_js", None)
         if not callable(evaluator):
             return False
         try:
-            return bool(evaluator(_IN_PAGE_REFRESH_JS))
+            fallback_js = (
+                "(function(){try{"
+                "if(typeof fetch==='function'){"
+                "fetch('https://aistudio.google.com/',{method:'GET',credentials:'include',redirect:'manual'}).catch(function(){});"
+                "}"
+                "return true;}catch(e){return false;}})();"
+            )
+            return bool(evaluator(fallback_js))
         except Exception as exc:  # noqa: BLE001
-            _LOGGER.debug("静默页内刷新执行失败: %s", exc)
+            _LOGGER.debug("静默页内刷新降级执行失败: %s", exc)
             return False
 
     def _make_logged_out_result(self, cookie_count: int = 0) -> dict[str, Any]:
@@ -1205,20 +1239,28 @@ class LoginWindowController:
             "cookie_count": int(cookie_count),
         }
 
-    def _finish_silent_result(self, payload: Mapping[str, Any]) -> None:
+    def _finish_silent_result(
+        self,
+        payload: Mapping[str, Any],
+        *,
+        flush_before_close: bool = False,
+    ) -> None:
         final = dict(payload)
         with self._state_lock:
             self._last_message = str(final.get("message") or "")
             self._result = final
-        self._stop_event.set()
-        self._done_event.set()
         with contextlib.suppress(Exception):
             write_login_result(self.result_file, final)
+        if flush_before_close and self._silent_flush_wait > 0:
+            self._stop_event.wait(self._silent_flush_wait)
+        self._stop_event.set()
+        self._done_event.set()
         self._close_window()
 
     def _run_silent_poll_loop(self) -> None:
         """Background silent refresh & cookie recapture flow for keepalive."""
         load_wait = max(0.0, float(self._silent_load_wait))
+        refresh_wait = max(0.0, float(self._silent_refresh_wait))
         load_deadline = time.monotonic() + load_wait
         while (
             not self._stop_event.is_set()
@@ -1234,20 +1276,38 @@ class LoginWindowController:
 
         current_url = self._current_url()
         if is_login_redirect_url(current_url):
-            self._finish_silent_result(
-                self._make_logged_out_result(self._last_cookie_count)
+            retry_delay = min(1.5, refresh_wait)
+            if retry_delay > 0 and self._stop_event.wait(retry_delay):
+                return
+            self._navigate_and_wait(
+                self.start_url or AI_STUDIO_URL,
+                wait_sec=min(8.0, max(0.02, load_wait)),
             )
-            return
-
-        refresh_wait = max(0.0, float(self._silent_refresh_wait))
-        if self.pre_refresh:
-            self._trigger_in_page_refresh()
-            if refresh_wait > 0 and self._stop_event.wait(refresh_wait):
+            if self._stop_event.is_set():
                 return
             current_url = self._current_url()
             if is_login_redirect_url(current_url):
                 self._finish_silent_result(
                     self._make_logged_out_result(self._last_cookie_count)
+                )
+                return
+
+        did_refresh = False
+        if self.pre_refresh:
+            did_refresh = True
+            self._trigger_in_page_refresh(
+                load_wait=load_wait,
+                refresh_wait=refresh_wait,
+            )
+            if self._stop_event.is_set():
+                return
+            if refresh_wait > 0 and self._stop_event.wait(refresh_wait):
+                return
+            current_url = self._current_url()
+            if is_login_redirect_url(current_url):
+                self._finish_silent_result(
+                    self._make_logged_out_result(self._last_cookie_count),
+                    flush_before_close=did_refresh,
                 )
                 return
 
@@ -1265,14 +1325,16 @@ class LoginWindowController:
                     "accounts": [],
                     "imported_count": 0,
                     "cookie_count": self._last_cookie_count,
-                }
+                },
+                flush_before_close=did_refresh,
             )
             return
 
         self._last_cookie_count = len(cookies)
         if not has_login_credentials(cookies):
             self._finish_silent_result(
-                self._make_logged_out_result(self._last_cookie_count)
+                self._make_logged_out_result(self._last_cookie_count),
+                flush_before_close=did_refresh,
             )
             return
 
@@ -1298,18 +1360,26 @@ class LoginWindowController:
                         "accounts": [],
                         "imported_count": 0,
                         "cookie_count": self._last_cookie_count,
-                    }
+                    },
+                    flush_before_close=did_refresh,
                 )
                 return
 
-            # One-shot in-page rotation + recapture retry on HTTP 400 stale probe.
-            self._trigger_in_page_refresh()
+            # One-shot native navigation rotation + recapture retry on HTTP 400 stale probe.
+            did_refresh = True
+            self._trigger_in_page_refresh(
+                load_wait=load_wait,
+                refresh_wait=refresh_wait,
+            )
+            if self._stop_event.is_set():
+                return
             if refresh_wait > 0 and self._stop_event.wait(refresh_wait):
                 return
             current_url = self._current_url()
             if is_login_redirect_url(current_url):
                 self._finish_silent_result(
-                    self._make_logged_out_result(self._last_cookie_count)
+                    self._make_logged_out_result(self._last_cookie_count),
+                    flush_before_close=did_refresh,
                 )
                 return
             try:
@@ -1328,13 +1398,15 @@ class LoginWindowController:
                         "accounts": [],
                         "imported_count": 0,
                         "cookie_count": self._last_cookie_count,
-                    }
+                    },
+                    flush_before_close=did_refresh,
                 )
                 return
             self._last_cookie_count = len(cookies)
             if not has_login_credentials(cookies):
                 self._finish_silent_result(
-                    self._make_logged_out_result(self._last_cookie_count)
+                    self._make_logged_out_result(self._last_cookie_count),
+                    flush_before_close=did_refresh,
                 )
                 return
             try:
@@ -1347,7 +1419,8 @@ class LoginWindowController:
             except Exception as retry_exc:  # noqa: BLE001
                 if is_login_redirect_url(self._current_url()):
                     self._finish_silent_result(
-                        self._make_logged_out_result(self._last_cookie_count)
+                        self._make_logged_out_result(self._last_cookie_count),
+                        flush_before_close=did_refresh,
                     )
                     return
                 self._finish_silent_result(
@@ -1363,7 +1436,8 @@ class LoginWindowController:
                         "accounts": [],
                         "imported_count": 0,
                         "cookie_count": self._last_cookie_count,
-                    }
+                    },
+                    flush_before_close=did_refresh,
                 )
                 return
 
@@ -1377,7 +1451,8 @@ class LoginWindowController:
                 "accounts": accounts,
                 "imported_count": imported_count,
                 "cookie_count": self._last_cookie_count,
-            }
+            },
+            flush_before_close=True,
         )
 
     def _request_cancel_from_menu(self) -> None:

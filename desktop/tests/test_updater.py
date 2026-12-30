@@ -325,8 +325,12 @@ def test_spawn_detached_powershell_executes_script(tmp_path: Path):
     _spawn_detached_powershell(ps1)
     deadline = time.monotonic() + 10.0
     while time.monotonic() < deadline:
-        if marker.is_file() and "OK" in marker.read_text(encoding="utf-8-sig"):
-            return
+        if marker.is_file():
+            try:
+                if "OK" in marker.read_text(encoding="utf-8-sig"):
+                    return
+            except OSError:
+                pass
         time.sleep(0.1)
     pytest.fail("Detached PowerShell script did not execute and write marker file")
 
@@ -427,3 +431,165 @@ def test_hub_update_endpoints_and_ui(tmp_path: Path, monkeypatch):
     mgr._worker.join(timeout=5)
     assert exited == [True]
     assert mgr.snapshot()["status"] == "applying"
+
+
+def _load_release_notes_module():
+    import importlib.util
+
+    script_path = Path(__file__).resolve().parent.parent / "scripts" / "generate_release_notes.py"
+    spec = importlib.util.spec_from_file_location("generate_release_notes", script_path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_generate_release_notes_changelog_fallback_and_git(tmp_path: Path):
+    mod = _load_release_notes_module()
+    changelog_path = Path(__file__).resolve().parent.parent / "CHANGELOG.md"
+    assert changelog_path.is_file()
+
+    # Exact section match from real desktop/CHANGELOG.md (and version boundary check).
+    notes_14 = mod.build_release_notes(
+        "0.11.45.14",
+        changelog_path=changelog_path,
+        prev_tag="v0.11.45.1",
+        commits=["fix(gateway): 优化 SSE [DONE] 拆分", "feat: 全局最高总并发自动平均分配"],
+    )
+    assert "### 本次更新说明" in notes_14
+    assert "流式扛截断-" in notes_14
+    assert "DBSC" in notes_14
+    assert "### 提交记录" in notes_14
+    assert "- 优化 SSE [DONE] 拆分" in notes_14
+    assert "- 全局最高总并发自动平均分配" in notes_14
+    assert (
+        "**Full Changelog**: https://github.com/su-moyun/egg-relay-desktop/compare/v0.11.45.1...v0.11.45.14"
+        in notes_14
+    )
+
+    notes_4 = mod.extract_changelog_section(changelog_path.read_text(encoding="utf-8"), "0.11.4")
+    assert "Inno Setup" in notes_4
+    assert "SHA-256" not in notes_4
+
+    # Fallback to real git commits when version is missing from CHANGELOG.md.
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    git_env = {
+        **os.environ,
+        "GIT_AUTHOR_NAME": "Tester",
+        "GIT_AUTHOR_EMAIL": "tester@example.com",
+        "GIT_COMMITTER_NAME": "Tester",
+        "GIT_COMMITTER_EMAIL": "tester@example.com",
+    }
+
+    def _git(*args: str) -> None:
+        subprocess.run(["git", *args], cwd=repo, env=git_env, check=True, capture_output=True)
+
+    _git("init")
+    (repo / "a.txt").write_text("1", encoding="utf-8")
+    _git("add", "a.txt")
+    _git("commit", "-m", "chore: initial release")
+    _git("tag", "v0.11.45.1")
+    (repo / "a.txt").write_text("2", encoding="utf-8")
+    _git("add", "a.txt")
+    _git("commit", "-m", "feat(desktop): 新增详细中文更新说明")
+    (repo / "a.txt").write_text("3", encoding="utf-8")
+    _git("add", "a.txt")
+    _git("commit", "-m", "[fix] 修复更新弹窗换行问题")
+
+    out_file = tmp_path / "out" / "RELEASE_NOTES.md"
+    rc = mod.main(
+        [
+            "--version",
+            "0.11.45.99",
+            "--changelog",
+            str(changelog_path),
+            "--out",
+            str(out_file),
+            "--repo",
+            "su-moyun/egg-relay-desktop",
+            "--repo-root",
+            str(repo),
+        ]
+    )
+    assert rc == 0
+    generated = out_file.read_text(encoding="utf-8")
+    assert "自动整理自提交记录" in generated
+    assert "- 新增详细中文更新说明" in generated
+    assert "- 修复更新弹窗换行问题" in generated
+    assert "initial release" not in generated
+    assert (
+        "**Full Changelog**: https://github.com/su-moyun/egg-relay-desktop/compare/v0.11.45.1...v0.11.45.99"
+        in generated
+    )
+
+
+def test_check_for_update_long_notes_and_empty_body():
+    api_url = f"https://api.github.com/repos/{UPDATE_REPO}/releases/latest"
+    good_zip = f"https://github.com/{UPDATE_REPO}/releases/download/v0.11.45.15/{UPDATE_PORTABLE_ASSET}"
+    good_sum = f"https://github.com/{UPDATE_REPO}/releases/download/v0.11.45.15/{UPDATE_CHECKSUMS_ASSET}"
+
+    long_notes = "### 本次更新说明\n" + ("- 优化桌面端自动更新体验与中文日志展示\n" * 80)
+    assert 1200 < len(long_notes) < 4000
+    payload_long = {
+        "tag_name": "v0.11.45.15",
+        "html_url": f"https://github.com/{UPDATE_REPO}/releases/tag/v0.11.45.15",
+        "body": long_notes.replace("\n", "\r\n"),
+        "assets": [
+            {"name": UPDATE_PORTABLE_ASSET, "size": 100, "browser_download_url": good_zip},
+            {"name": UPDATE_CHECKSUMS_ASSET, "size": 64, "browser_download_url": good_sum},
+        ],
+    }
+    info_long = check_for_update(
+        current_version="0.11.45.14",
+        install_mode="portable",
+        proxies=[None],
+        http_client_factory=lambda p, t: _FakeHttpClient(
+            {api_url: _FakeResponse(200, json_data=payload_long)}, p
+        ),
+    )
+    assert info_long["notes"] == long_notes.strip()
+    assert not info_long["notes"].endswith("...")
+
+    # Exceeding 4000 chars truncates cleanly without breaking.
+    over_notes = "中" * 4500
+    payload_over = {**payload_long, "body": over_notes}
+    info_over = check_for_update(
+        current_version="0.11.45.14",
+        install_mode="portable",
+        proxies=[None],
+        http_client_factory=lambda p, t: _FakeHttpClient(
+            {api_url: _FakeResponse(200, json_data=payload_over)}, p
+        ),
+    )
+    assert len(info_over["notes"]) == 4003
+    assert info_over["notes"].endswith("...")
+
+    # Empty / None body does not crash and returns empty notes string.
+    payload_empty = {**payload_long, "body": None}
+    info_empty = check_for_update(
+        current_version="0.11.45.14",
+        install_mode="portable",
+        proxies=[None],
+        http_client_factory=lambda p, t: _FakeHttpClient(
+            {api_url: _FakeResponse(200, json_data=payload_empty)}, p
+        ),
+    )
+    assert info_empty["notes"] == ""
+
+
+def test_hub_html_formats_update_notes_and_keeps_during_download():
+    from egg_relay_desktop.hub_server import _HUB_HTML
+
+    assert "max-height: 220px" in _HUB_HTML
+    assert "line-height: 1.55" in _HUB_HTML
+    assert "function formatUpdateNotesHtml(notes)" in _HUB_HTML
+    assert "esc(raw)" in _HUB_HTML
+    assert "formatUpdateNotesHtml(info.notes)" in _HUB_HTML
+
+    # Verify the downloading/applying branch also injects notesHtml.
+    start = _HUB_HTML.index('if (status === "downloading" || status === "applying")')
+    end = _HUB_HTML.index("stopUpdatePolling();", start)
+    downloading_block = _HUB_HTML[start:end]
+    assert "notesHtml" in downloading_block
+

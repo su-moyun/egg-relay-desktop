@@ -252,6 +252,10 @@ async def lifespan(_app: FastAPI):
         from aistudio_api.infrastructure.browser import embedded_browser_manager
 
         await asyncio.sleep(5.0)
+        external_keepalive = (
+            os.getenv("EGG_RELAY_DESKTOP", "").strip() == "1"
+            or os.getenv("AISTUDIO_EXTERNAL_KEEPALIVE", "").strip() == "1"
+        )
         while True:
             try:
                 now_ts = time.time()
@@ -273,6 +277,8 @@ async def lifespan(_app: FastAPI):
                                     rotator=rotator,
                                     client=client,
                                 )
+                                continue
+                            if external_keepalive:
                                 continue
                             await purge_unusable_account(
                                 acc.id,
@@ -304,12 +310,16 @@ async def lifespan(_app: FastAPI):
                                 continue
                             seen_anchors.add(session_key)
                         is_dbsc = has_dbsc_cookies(cdict)
-                        # DBSC 设备绑定凭据由内置 Chromium 原生续期，避免 httpx(Firefox UA) 抢跑导致 401/风控；
-                        # 但仍执行只读探活，发现登录态失效立刻标记并触发后台重拉，避免被动等用户撞 401。
-                        if is_dbsc and embedded_browser_manager.can_auto_recover(acc):
+                        # DBSC 设备绑定凭据 (__Secure-1PSIDRTS / 3PSIDRTS) 只能由原浏览器环境原生续期，
+                        # 禁止用 httpx(Firefox UA、无设备签名) 抢跑 RotateCookies，避免加速 401/风控踢出；
+                        # 改为只读探活，发现登录态失效后标记 session_expired 并交由托管浏览器续期。
+                        if is_dbsc:
+                            can_recover = embedded_browser_manager.can_auto_recover(acc)
                             logger.debug(
-                                "账号 %s 含 DBSC 设备绑定凭据 (__Secure-1PSIDRTS)，交由内置浏览器续期，跳过 httpx RotateCookies 并执行只读探活",
+                                "账号 %s 含 DBSC 设备绑定凭据 (__Secure-1PSIDRTS)，跳过 httpx RotateCookies 并执行只读探活 (can_recover=%s, external_keepalive=%s)",
                                 acc.id,
+                                can_recover,
+                                external_keepalive,
                             )
                             alive, reason = await probe_aistudio_session(
                                 cdict, client=rot_client
@@ -320,15 +330,33 @@ async def lifespan(_app: FastAPI):
                                 continue
                             if not alive:
                                 rotator.record_session_expired(acc.id)
+                                if can_recover:
+                                    logger.warning(
+                                        "账号 %s (DBSC) 只读探活失效 (%s)，标记 session_expired 并触发内置浏览器后台重拉",
+                                        acc.id,
+                                        reason,
+                                    )
+                                    embedded_browser_manager.trigger_background_recovery(
+                                        account_service=account_service,
+                                        rotator=rotator,
+                                        client=client,
+                                    )
+                                    continue
+                                if external_keepalive:
+                                    logger.warning(
+                                        "账号 %s (DBSC) 只读探活失效 (%s)，标记 session_expired 并暂不删号，等待桌面端/外部内置浏览器续期",
+                                        acc.id,
+                                        reason,
+                                    )
+                                    continue
                                 logger.warning(
-                                    "账号 %s (DBSC) 只读探活失效 (%s)，标记 session_expired 并触发内置浏览器后台重拉",
+                                    "账号 %s 含 Chrome/Edge 设备绑定凭据 (__Secure-1PSIDRTS)，仅靠 httpx RotateCookies 无法续期，建议改用「内置浏览器登录」或 Firefox 导入",
                                     acc.id,
-                                    reason,
                                 )
-                                embedded_browser_manager.trigger_background_recovery(
-                                    account_service=account_service,
-                                    rotator=rotator,
-                                    client=client,
+                                await purge_unusable_account(
+                                    acc.id,
+                                    reason=f"probe_{reason}",
+                                    expected_cookie_id=cookie_id,
                                 )
                             continue
                         before_ts = cdict.get("__Secure-1PSIDTS", "")
@@ -362,6 +390,13 @@ async def lifespan(_app: FastAPI):
                                         account_service=account_service,
                                         rotator=rotator,
                                         client=client,
+                                    )
+                                    continue
+                                if external_keepalive:
+                                    logger.warning(
+                                        "账号 %s 会话需续期 (%s)，暂不删除，等待桌面端/外部内置浏览器续期",
+                                        acc.id,
+                                        reason,
                                     )
                                     continue
                                 if is_dbsc:
@@ -407,6 +442,13 @@ async def lifespan(_app: FastAPI):
                                         account_service=account_service,
                                         rotator=rotator,
                                         client=client,
+                                    )
+                                    continue
+                                if external_keepalive:
+                                    logger.warning(
+                                        "账号 %s 会话需续期 (%s)，暂不删除，等待桌面端/外部内置浏览器续期",
+                                        acc.id,
+                                        reason,
                                     )
                                     continue
                                 if is_dbsc:

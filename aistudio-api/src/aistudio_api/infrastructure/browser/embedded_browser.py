@@ -1284,8 +1284,17 @@ class EmbeddedBrowserManager:
                 )
         finally:
             if ws is not None:
+                # 先通过 CDP Browser.close 请求浏览器正常退出，让 SQLite Cookie/DBSC 状态落盘后再关闭连接与兜底强杀。
+                with contextlib.suppress(Exception):
+                    await asyncio.wait_for(
+                        cdp_client._call(ws, "Browser.close", None, 999999),
+                        timeout=2.0,
+                    )
                 with contextlib.suppress(Exception):
                     await ws.close()
+            if proc is not None and proc.poll() is None and callable(getattr(proc, "wait", None)):
+                with contextlib.suppress(Exception):
+                    await asyncio.to_thread(proc.wait, timeout=3.0)
             self._terminate_proc(proc)
 
     async def sync_now(

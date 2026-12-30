@@ -3016,7 +3016,24 @@ textarea { resize: vertical; font-family: ui-monospace, Consolas, monospace; }
 }
 .update-banner.err { border-color: rgba(220, 38, 38, .35); background: rgba(220, 38, 38, .08); }
 .update-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
-.update-notes { margin: 8px 0 0; font-size: 12.5px; color: var(--muted); white-space: pre-wrap; max-height: 110px; overflow: auto; }
+.update-notes {
+  margin: 10px 0 0; padding: 10px 12px; border-radius: 10px;
+  background: var(--card); border: 1px solid var(--border);
+  font-size: 12.5px; line-height: 1.55; color: var(--text);
+  max-height: 220px; overflow: auto;
+}
+.update-notes h4 { margin: 8px 0 4px; font-size: 13px; font-weight: 700; color: var(--text); }
+.update-notes h4:first-child { margin-top: 0; }
+.update-notes p { margin: 4px 0; color: var(--muted); word-break: break-word; }
+.update-notes p:first-child { margin-top: 0; }
+.update-notes p:last-child, .update-notes ul:last-child { margin-bottom: 0; }
+.update-notes ul { margin: 4px 0 6px; padding-left: 18px; color: var(--muted); }
+.update-notes li { margin: 2px 0; word-break: break-word; }
+.update-notes strong { color: var(--text); font-weight: 600; }
+.update-notes code {
+  font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size: 11.5px;
+  padding: 1px 5px; border-radius: 5px; background: var(--soft); color: var(--text);
+}
 .update-bar { height: 6px; border-radius: 999px; background: rgba(37, 99, 235, .18); margin-top: 10px; overflow: hidden; }
 .update-bar > span { display: block; height: 100%; background: var(--primary); transition: width .2s ease; }
 footer { text-align: center; color: var(--muted); font-size: 12px; margin-top: 26px; }
@@ -3153,7 +3170,7 @@ window.__INITIAL_APPEARANCE__ = /*__INITIAL_APPEARANCE__*/{};
           </label>
           <label class="keepalive-period" for="keepalive-minutes">
             <span>预刷新周期</span>
-            <input id="keepalive-minutes" type="number" min="30" max="720" value="90">
+            <input id="keepalive-minutes" type="number" min="10" max="720" value="25">
             <span>分钟</span>
           </label>
           <button type="button" class="btn sm" id="btn-keepalive-save" onclick="saveKeepaliveConfig()">保存设置</button>
@@ -4015,7 +4032,7 @@ function renderWebviewKeepalive(ka) {
   const enabledChk = $("keepalive-enabled");
   const minInput = $("keepalive-minutes");
   const serverEnabled = Boolean(ka.enabled);
-  const serverMinutes = Number(ka.proactive_refresh_minutes || 90);
+  const serverMinutes = Number(ka.proactive_refresh_minutes || 25);
   if (enabledChk && pageState.lastKeepaliveEnabled !== serverEnabled) {
     enabledChk.checked = serverEnabled;
     pageState.lastKeepaliveEnabled = serverEnabled;
@@ -4113,11 +4130,11 @@ function renderWebviewKeepalive(ka) {
 
 async function saveKeepaliveConfig() {
   const enabled = Boolean($("keepalive-enabled") && $("keepalive-enabled").checked);
-  const rawMin = $("keepalive-minutes") ? Number($("keepalive-minutes").value) : 90;
+  const rawMin = $("keepalive-minutes") ? Number($("keepalive-minutes").value) : 25;
   try {
     const res = await api("/api/desktop/webview-keepalive/config", {
       webview_keepalive_enabled: enabled,
-      webview_proactive_refresh_minutes: isFinite(rawMin) ? Math.round(rawMin) : 90
+      webview_proactive_refresh_minutes: isFinite(rawMin) ? Math.round(rawMin) : 25
     });
     pageState.lastKeepaliveEnabled = undefined;
     pageState.lastKeepaliveMinutes = undefined;
@@ -4913,6 +4930,48 @@ function scheduleUpdatePolling() {
   stopUpdatePolling();
   pageState.updateTimer = setTimeout(function () { refreshState(); }, 1000);
 }
+function formatUpdateNotesInline(escapedText) {
+  const codeSlots = [];
+  const withCodes = escapedText.replace(/`([^`]+)`/g, function (_, code) {
+    const idx = codeSlots.length;
+    codeSlots.push("<code>" + code + "</code>");
+    return "<CODE_" + idx + ">";
+  });
+  const formatted = withCodes.replace(/\\*\\*([^*\\n]+?)\\*\\*/g, "<strong>$1</strong>");
+  return formatted.replace(/<CODE_(\\d+)>/g, function (_, idx) {
+    return codeSlots[Number(idx)] || "";
+  });
+}
+function formatUpdateNotesHtml(notes) {
+  const raw = String(notes == null ? "" : notes).replace(/\\r\\n?/g, "\\n").trim();
+  if (!raw) { return ""; }
+  const lines = esc(raw).split("\\n");
+  const parts = [];
+  let inList = false;
+  function flushList() {
+    if (inList) { parts.push("</ul>"); inList = false; }
+  }
+  for (let i = 0; i < lines.length; i++) {
+    const trimmed = lines[i].trim();
+    if (!trimmed) { flushList(); continue; }
+    const headingMatch = trimmed.match(/^(#{1,4})\\s+(.+)$/);
+    if (headingMatch) {
+      flushList();
+      parts.push("<h4>" + formatUpdateNotesInline(headingMatch[2].trim()) + "</h4>");
+      continue;
+    }
+    const listMatch = trimmed.match(/^[-*+]\\s+(.+)$/);
+    if (listMatch) {
+      if (!inList) { parts.push("<ul>"); inList = true; }
+      parts.push("<li>" + formatUpdateNotesInline(listMatch[1].trim()) + "</li>");
+      continue;
+    }
+    flushList();
+    parts.push("<p>" + formatUpdateNotesInline(trimmed) + "</p>");
+  }
+  flushList();
+  return parts.join("");
+}
 function renderUpdateBanner(upd) {
   const box = $("update-banner");
   if (!box || !upd) { return; }
@@ -4922,6 +4981,9 @@ function renderUpdateBanner(upd) {
   const modeLabel = mode === "portable" ? "便携版无损替换（保留 EggRelayData）" : (mode === "installer" ? "安装版静默升级" : "源码运行模式（请通过 git pull 更新）");
   const hasUpdate = Boolean(info && info.has_update);
   const skipped = Boolean(info && info.skipped);
+  const notesHtml = (info && info.notes)
+    ? '<div class="update-notes">' + formatUpdateNotesHtml(info.notes) + '</div>'
+    : '';
 
   if (status === "downloading" || status === "applying") {
     const pct = Math.max(0, Math.min(100, Number(upd.percent || 0)));
@@ -4929,7 +4991,8 @@ function renderUpdateBanner(upd) {
     box.innerHTML =
       '<div class="update-head"><b>' + esc(upd.message || "正在更新...") + '</b>' +
       '<span class="small">' + esc(modeLabel) + '</span></div>' +
-      '<div class="update-bar"><span style="width:' + pct + '%"></span></div>';
+      '<div class="update-bar"><span style="width:' + pct + '%"></span></div>' +
+      notesHtml;
     scheduleUpdatePolling();
     return;
   }
@@ -4966,7 +5029,7 @@ function renderUpdateBanner(upd) {
         '<button class="btn sm ghost" data-ver="' + esc(info.latest_version || "") + '" onclick="skipUpdate(this.dataset.ver)">跳过此版本</button>' +
       '</div>' +
     '</div>' +
-    (info.notes ? '<div class="update-notes">' + esc(info.notes) + '</div>' : '');
+    notesHtml;
 }
 function hideUpdateBanner() {
   pageState.forceShowUpdate = false;

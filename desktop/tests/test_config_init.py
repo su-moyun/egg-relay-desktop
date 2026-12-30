@@ -237,6 +237,7 @@ def test_build_aistudio_env_direct_clears_proxy_vars(tmp_path):
         "AISTUDIO_DUMP_DIR": str(app_paths.dumps_dir),
         "AISTUDIO_WEB_PASSWORD": secrets_bundle.web_password,
         "NO_PROXY": "127.0.0.1,localhost,::1",
+        "EGG_RELAY_DESKTOP": "1",
         "PYTHONUTF8": "1",
         "PYTHONDONTWRITEBYTECODE": "1",
     }
