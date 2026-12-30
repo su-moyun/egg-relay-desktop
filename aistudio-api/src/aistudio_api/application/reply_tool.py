@@ -61,7 +61,8 @@ REPLY_TOOL_SPEC: dict[str, Any] = {
             "提交最终回复的一段正文。你必须在当前这一轮回复内一次性连续并行发出全部 "
             "final 分段调用（idx=0, 1, 2, ...）直到整篇回复写完，绝不要调用一次就停下来等待工具回执。"
             f"每段默认 {SEGMENT_SOFT_MIN}-{SEGMENT_SOFT_MAX} 字，硬上限 {SEGMENT_HARD_MAX} 字，"
-            "段内禁止出现空行（连续换行）。同轮未到最后一段时 more=true，整篇最后一段设 more=false。"
+            "请按自然段边界切分，并完整保留正文原本的段落换行与空行（\\n\\n）格式，不要删除或合并空行。"
+            "同轮未到最后一段时 more=true，整篇最后一段设 more=false。"
         ),
         "parameters": {
             "type": "object",
@@ -71,7 +72,7 @@ REPLY_TOOL_SPEC: dict[str, Any] = {
                     "type": "string",
                     "description": (
                         f"该段正文，{SEGMENT_SOFT_MIN}-{SEGMENT_SOFT_MAX} 字（硬上限 "
-                        f"{SEGMENT_HARD_MAX} 字），不要包含空行"
+                        f"{SEGMENT_HARD_MAX} 字），完整保留原有的段落换行与空行（\\n\\n）"
                     ),
                 },
                 "more": {
@@ -89,23 +90,24 @@ SYSTEM_RULES = (
     "1. 给用户的最终正文必须通过 `final` 工具分段提交，不要直接写在普通 assistant 消息里。\n"
     "2. **必须在当前这一轮回复内，一次性连续并行调用全部 `final`（idx=0, 1, 2, ...）把完整回复全部输出完毕**；"
     "服务端不会发起第二轮工具回执，**绝对不要只调用 1 次 `final` 就停下来等待返回值**。\n"
-    f"3. 每个 `final` 调用提交一段连续正文：默认 {SEGMENT_SOFT_MIN}-{SEGMENT_SOFT_MAX} 字，"
-    f"硬上限 {SEGMENT_HARD_MAX} 字。\n"
-    "4. 段内禁止出现空行（不要出现两个连续换行）；需要分段时在同一轮连续追加下一个 `final` 调用。\n"
+    f"3. 每个 `final` 调用提交一段正文：默认 {SEGMENT_SOFT_MIN}-{SEGMENT_SOFT_MAX} 字，"
+    f"硬上限 {SEGMENT_HARD_MAX} 字，尽量在自然段边界切分，不要在句子中间硬切。\n"
+    "4. **必须完整保留正文原本的换行与空行格式**：自然段之间、对话之间、Markdown/标签块之间原本该有的空行（`\\n\\n`）与单换行（`\\n`）一律照常保留，绝对不要为了凑分段而删除或合并空行。\n"
     "5. `idx` 从 0 开始递增；同轮后续还有分段时 `more=true`，仅整篇回复的最后一段设 `more=false`。\n"
     "6. 客户端若还提供了其他工具，你可以正常使用；但最终回复仍要走 `final`。\n"
     "[Reply tool rules - Single-turn parallel calls] Output the ENTIRE final answer in THIS single turn "
     "by emitting ALL `final` tool calls consecutively in parallel (idx=0, 1, 2, ...). "
     "DO NOT stop after one `final` call to wait for a tool response (there is NO follow-up turn). "
-    f"Keep each segment {SEGMENT_SOFT_MIN}-{SEGMENT_SOFT_MAX} chars (hard limit {SEGMENT_HARD_MAX}) "
-    "with no blank lines, set more=true for earlier segments, and set more=false ONLY on the final segment."
+    f"Keep each segment {SEGMENT_SOFT_MIN}-{SEGMENT_SOFT_MAX} chars (hard limit {SEGMENT_HARD_MAX}), "
+    "split at paragraph boundaries, PRESERVE all original line breaks and blank lines (\\n\\n) inside content, "
+    "set more=true for earlier segments, and set more=false ONLY on the final segment."
 )
 
 TAIL_ANCHOR = (
     "（Depth-0 尾锚点）请现在开始，在**当前这一轮内一次性连续并行调用全部 `final` 工具**提交完整回复"
     "（不要发完第一段就停下等回执，服务端无第二轮）："
     f"每段 {SEGMENT_SOFT_MIN}-{SEGMENT_SOFT_MAX} 字，硬上限 {SEGMENT_HARD_MAX} 字，"
-    "段内不要空行；把所有段落全部发完，最后一段把 more 设为 false。"
+    "按自然段切分并完整保留原有空行（\\n\\n）与换行，不要吞掉空行；把所有段落全部发完，最后一段把 more 设为 false。"
 )
 
 
@@ -452,6 +454,44 @@ def _split_tool_calls(tool_calls: list[Any]) -> tuple[list[str], list[Any]]:
     return finals, others
 
 
+def _count_trailing_newlines(text: str) -> int:
+    count = 0
+    i = len(text) - 1
+    while i >= 0 and text[i] in ("\n", "\r"):
+        if text[i] == "\n":
+            count += 1
+        i -= 1
+    return count
+
+
+def _count_leading_newlines(text: str) -> int:
+    count = 0
+    i = 0
+    n = len(text)
+    while i < n and text[i] in ("\n", "\r"):
+        if text[i] == "\n":
+            count += 1
+        i += 1
+    return count
+
+
+def _join_segments(parts: list[str]) -> str:
+    """按自然段拼接多段正文：段间保证至少有空行（\\n\\n），但不重复叠加已有换行。"""
+    non_empty = [p for p in parts if p]
+    if not non_empty:
+        return ""
+    out = [non_empty[0]]
+    tail_nl = _count_trailing_newlines(non_empty[0])
+    for part in non_empty[1:]:
+        head_nl = _count_leading_newlines(part)
+        need = max(0, 2 - (tail_nl + head_nl))
+        if need:
+            out.append("\n" * need)
+        out.append(part)
+        tail_nl = _count_trailing_newlines(part)
+    return "".join(out)
+
+
 def unwrap_nonstream_response(raw: bytes, requested_model: str) -> bytes:
     """非流式：把 final 工具调用还原成 message.content。"""
     try:
@@ -482,7 +522,7 @@ def unwrap_nonstream_response(raw: bytes, requested_model: str) -> bytes:
         if isinstance(base, str) and base.strip():
             parts.append(base)
         parts.extend(finals)
-        message["content"] = "\n\n".join(parts)
+        message["content"] = _join_segments(parts)
 
     if others:
         message["tool_calls"] = others
@@ -504,6 +544,7 @@ class SseSegmentedUnwrapper:
         self._calls: dict[int, dict[str, Any]] = {}
         self._nonfinal_seq = 0
         self._segments = 0
+        self._tail_newlines = 0
         self._has_nonfinal = False
         self._finish_sent = False
         self._collected_parts: list[str] = []
@@ -611,6 +652,7 @@ class SseSegmentedUnwrapper:
                     new_delta[key] = delta[key]
             if isinstance(new_delta.get("content"), str) and new_delta["content"]:
                 self._collected_parts.append(new_delta["content"])
+                self._update_tail_newlines(new_delta["content"])
 
             tool_calls = delta.get("tool_calls")
             if isinstance(tool_calls, list) and tool_calls:
@@ -668,6 +710,14 @@ class SseSegmentedUnwrapper:
             "id": None,
         }
 
+    def _update_tail_newlines(self, text: str) -> None:
+        if not text:
+            return
+        if all(ch in ("\n", "\r") for ch in text):
+            self._tail_newlines += text.count("\n")
+        else:
+            self._tail_newlines = _count_trailing_newlines(text)
+
     def _feed_final(self, st: dict[str, Any], text: str) -> str:
         """喂给 extractor，返回本次新增的纯文本（不含 SSE 包装）。"""
         if not text or st["ext"] is None:
@@ -678,8 +728,12 @@ class SseSegmentedUnwrapper:
         if not st["started"]:
             st["started"] = True
             if self._segments > 0:
-                chunk = "\n\n" + chunk
+                head_nl = _count_leading_newlines(chunk)
+                need = max(0, 2 - (self._tail_newlines + head_nl))
+                if need:
+                    chunk = ("\n" * need) + chunk
             self._segments += 1
+        self._update_tail_newlines(chunk)
         return chunk
 
     def _process_tool_calls(
@@ -759,8 +813,13 @@ class SseSegmentedUnwrapper:
             if not st["started"]:
                 st["started"] = True
                 if self._segments > 0:
-                    text = "\n\n" + text
+                    head_nl = _count_leading_newlines(text)
+                    need = max(0, 2 - (self._tail_newlines + head_nl))
+                    if need:
+                        text = ("\n" * need) + text
                 self._segments += 1
+            self._update_tail_newlines(text)
+            self._collected_parts.append(text)
             frames.append(
                 self._emit(
                     self._content_frame(

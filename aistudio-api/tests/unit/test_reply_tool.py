@@ -32,8 +32,12 @@ def test_inject_reply_tool_enforces_single_turn_parallel_and_tool_choice():
     assert "一次性连续并行" in sys_msg
     assert "Single-turn parallel calls" in sys_msg
     assert "绝对不要只调用 1 次" in sys_msg
+    assert "禁止出现空行" not in sys_msg
+    assert "with no blank lines" not in sys_msg
+    assert "保留" in sys_msg
     tail_msg = data["messages"][-1]["content"]
     assert "一次性连续并行调用全部" in tail_msg
+    assert "不要空行" not in tail_msg
 
     # 客户端自带其他工具时保留原有工具且不强行覆写 tool_choice 为仅 final
     raw_with_tools = json.dumps(
@@ -224,3 +228,114 @@ def test_wrap_segmented_response_saves_unwrapped_text_to_response_cache(tmp_path
     assert cached_s is not None
     assert cached_s["text"] == "流式段一。\n\n流式段二。"
     assert cached_s["finish_reason"] == "stop"
+
+
+def test_segmented_unwrap_preserves_blank_lines_and_avoids_duplicate_newlines():
+    """段内空行必须完整保留；相邻分段自带换行时不重复叠加成多余空行。"""
+    # 非流式：段内含 \n\n，且段尾已带 \n 或 \n\n
+    payload = {
+        "id": "chatcmpl-nl",
+        "object": "chat.completion",
+        "created": 1700000002,
+        "model": "gemini-4-carbon",
+        "choices": [
+            {
+                "index": 0,
+                "message": {
+                    "role": "assistant",
+                    "content": None,
+                    "tool_calls": [
+                        {
+                            "id": "c0",
+                            "type": "function",
+                            "function": {
+                                "name": "final",
+                                "arguments": json.dumps(
+                                    {"idx": 0, "content": "第一段。\n\n第二段。\n", "more": True},
+                                    ensure_ascii=False,
+                                ),
+                            },
+                        },
+                        {
+                            "id": "c1",
+                            "type": "function",
+                            "function": {
+                                "name": "final",
+                                "arguments": json.dumps(
+                                    {"idx": 1, "content": "第三段。\n\n", "more": True},
+                                    ensure_ascii=False,
+                                ),
+                            },
+                        },
+                        {
+                            "id": "c2",
+                            "type": "function",
+                            "function": {
+                                "name": "final",
+                                "arguments": json.dumps(
+                                    {"idx": 2, "content": "\n第四段。\n\n第五段。", "more": False},
+                                    ensure_ascii=False,
+                                ),
+                            },
+                        },
+                    ],
+                },
+                "finish_reason": "tool_calls",
+            }
+        ],
+    }
+    unwrapped = json.loads(
+        reply_tool.unwrap_nonstream_response(
+            json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+            "流式扛截断-gemini-4-carbon",
+        ).decode("utf-8")
+    )
+    assert (
+        unwrapped["choices"][0]["message"]["content"]
+        == "第一段。\n\n第二段。\n\n第三段。\n\n\n第四段。\n\n第五段。"
+    )
+
+    # 流式：跨分片保留段内 \n\n，段间不重复叠加
+    u = reply_tool.SseSegmentedUnwrapper("流式扛截断-gemini-4-carbon")
+    for idx, content in enumerate(
+        ["第一段。\n\n第二段。\n", "第三段。\n\n", "第四段。\n\n第五段。"]
+    ):
+        frame = (
+            "data: "
+            + json.dumps(
+                {
+                    "id": "chatcmpl-s-nl",
+                    "object": "chat.completion.chunk",
+                    "created": 1700000002,
+                    "model": "gemini-4-carbon",
+                    "choices": [
+                        {
+                            "index": 0,
+                            "delta": {
+                                "tool_calls": [
+                                    {
+                                        "index": idx,
+                                        "id": f"call_{idx}",
+                                        "type": "function",
+                                        "function": {
+                                            "name": "final",
+                                            "arguments": json.dumps(
+                                                {"idx": idx, "content": content, "more": idx < 2},
+                                                ensure_ascii=False,
+                                            ),
+                                        },
+                                    }
+                                ]
+                            },
+                            "finish_reason": None,
+                        }
+                    ],
+                },
+                ensure_ascii=False,
+            )
+            + "\n\n"
+        )
+        u.feed(frame.encode("utf-8"))
+    u.feed(b"data: [DONE]\n\n")
+    u.finish()
+    assert u.collected_text == "第一段。\n\n第二段。\n\n第三段。\n\n第四段。\n\n第五段。"
