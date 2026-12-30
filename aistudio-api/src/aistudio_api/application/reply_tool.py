@@ -58,9 +58,10 @@ REPLY_TOOL_SPEC: dict[str, Any] = {
     "function": {
         "name": "final",
         "description": (
-            "提交最终回复的一段正文。每次只提交一段连续文本："
-            f"默认 {SEGMENT_SOFT_MIN}-{SEGMENT_SOFT_MAX} 字，硬上限 {SEGMENT_HARD_MAX} 字，"
-            "段内禁止出现空行（连续换行）。还有后续内容时 more=true，最后一段 more=false。"
+            "提交最终回复的一段正文。你必须在当前这一轮回复内一次性连续并行发出全部 "
+            "final 分段调用（idx=0, 1, 2, ...）直到整篇回复写完，绝不要调用一次就停下来等待工具回执。"
+            f"每段默认 {SEGMENT_SOFT_MIN}-{SEGMENT_SOFT_MAX} 字，硬上限 {SEGMENT_HARD_MAX} 字，"
+            "段内禁止出现空行（连续换行）。同轮未到最后一段时 more=true，整篇最后一段设 more=false。"
         ),
         "parameters": {
             "type": "object",
@@ -73,7 +74,10 @@ REPLY_TOOL_SPEC: dict[str, Any] = {
                         f"{SEGMENT_HARD_MAX} 字），不要包含空行"
                     ),
                 },
-                "more": {"type": "boolean", "description": "是否还有后续分段"},
+                "more": {
+                    "type": "boolean",
+                    "description": "同轮后续是否还有更多并行 final 分段；仅最后一段设为 false",
+                },
             },
             "required": ["idx", "content", "more"],
         },
@@ -81,22 +85,27 @@ REPLY_TOOL_SPEC: dict[str, Any] = {
 }
 
 SYSTEM_RULES = (
-    "【分段回复工具 · 必须遵守】\n"
+    "【分段回复工具 · 必须遵守（单轮并行全部发完）】\n"
     "1. 给用户的最终正文必须通过 `final` 工具分段提交，不要直接写在普通 assistant 消息里。\n"
-    f"2. 每次调用提交一段连续正文：默认 {SEGMENT_SOFT_MIN}-{SEGMENT_SOFT_MAX} 字，"
+    "2. **必须在当前这一轮回复内，一次性连续并行调用全部 `final`（idx=0, 1, 2, ...）把完整回复全部输出完毕**；"
+    "服务端不会发起第二轮工具回执，**绝对不要只调用 1 次 `final` 就停下来等待返回值**。\n"
+    f"3. 每个 `final` 调用提交一段连续正文：默认 {SEGMENT_SOFT_MIN}-{SEGMENT_SOFT_MAX} 字，"
     f"硬上限 {SEGMENT_HARD_MAX} 字。\n"
-    "3. 段内禁止出现空行（不要出现两个连续换行）；需要分段时就用多次 `final`。\n"
-    "4. `idx` 从 0 开始递增；还有后续段落时 `more=true`，最后一段 `more=false`。\n"
-    "5. 客户端若还提供了其他工具，你可以正常使用；但最终回复仍要走 `final`。\n"
-    "[Reply tool rules] Submit the final answer only through the `final` tool: "
-    f"{SEGMENT_SOFT_MIN}-{SEGMENT_SOFT_MAX} chars per call (hard limit {SEGMENT_HARD_MAX}), "
-    "never include blank lines, and set more=false only on the last segment."
+    "4. 段内禁止出现空行（不要出现两个连续换行）；需要分段时在同一轮连续追加下一个 `final` 调用。\n"
+    "5. `idx` 从 0 开始递增；同轮后续还有分段时 `more=true`，仅整篇回复的最后一段设 `more=false`。\n"
+    "6. 客户端若还提供了其他工具，你可以正常使用；但最终回复仍要走 `final`。\n"
+    "[Reply tool rules - Single-turn parallel calls] Output the ENTIRE final answer in THIS single turn "
+    "by emitting ALL `final` tool calls consecutively in parallel (idx=0, 1, 2, ...). "
+    "DO NOT stop after one `final` call to wait for a tool response (there is NO follow-up turn). "
+    f"Keep each segment {SEGMENT_SOFT_MIN}-{SEGMENT_SOFT_MAX} chars (hard limit {SEGMENT_HARD_MAX}) "
+    "with no blank lines, set more=true for earlier segments, and set more=false ONLY on the final segment."
 )
 
 TAIL_ANCHOR = (
-    "（Depth-0 尾锚点）请现在开始用 `final` 工具分段提交最终回复："
+    "（Depth-0 尾锚点）请现在开始，在**当前这一轮内一次性连续并行调用全部 `final` 工具**提交完整回复"
+    "（不要发完第一段就停下等回执，服务端无第二轮）："
     f"每段 {SEGMENT_SOFT_MIN}-{SEGMENT_SOFT_MAX} 字，硬上限 {SEGMENT_HARD_MAX} 字，"
-    "段内不要空行；没有后续内容时把 more 设为 false。"
+    "段内不要空行；把所有段落全部发完，最后一段把 more 设为 false。"
 )
 
 
@@ -176,15 +185,18 @@ def _append_tail_anchor(obj: dict[str, Any]) -> None:
 
 def _apply_injection(obj: dict[str, Any]) -> None:
     if _tool_choice_none(obj):
-        # 客户端明确说别用工具：清空旧工具后改为 auto，只留 final
+        # 客户端明确说别用工具：清空旧工具后改为强制 final
         obj["tools"] = []
         obj["tool_choice"] = "auto"
     tools = obj.get("tools")
     if not isinstance(tools, list):
         tools = []
-    tools = [t for t in tools if not is_reply_tool_name(_client_tool_name(t))]
-    tools.append(REPLY_TOOL_SPEC)
+    other_tools = [t for t in tools if not is_reply_tool_name(_client_tool_name(t))]
+    tools = [*other_tools, REPLY_TOOL_SPEC]
     obj["tools"] = tools
+    # 仅当请求中没有其他自定义工具时，强制走 final 工具，避免模型忽略规则直接输出普通文本
+    if not other_tools:
+        obj["tool_choice"] = {"type": "function", "function": {"name": "final"}}
     _append_system_rules(obj)
     _append_tail_anchor(obj)
 
@@ -494,6 +506,26 @@ class SseSegmentedUnwrapper:
         self._segments = 0
         self._has_nonfinal = False
         self._finish_sent = False
+        self._collected_parts: list[str] = []
+        self._last_finish_reason: str | None = None
+        self._last_usage: dict[str, Any] | None = None
+        self._saw_error = False
+
+    @property
+    def collected_text(self) -> str:
+        return "".join(self._collected_parts)
+
+    @property
+    def finish_reason(self) -> str | None:
+        return self._last_finish_reason
+
+    @property
+    def usage(self) -> dict[str, Any] | None:
+        return self._last_usage
+
+    @property
+    def saw_error(self) -> bool:
+        return self._saw_error
 
     # -------------------------------------------------- 对外
     def feed(self, chunk: bytes) -> bytes:
@@ -553,10 +585,16 @@ class SseSegmentedUnwrapper:
             return "data: " + payload + "\n"
 
         if "error" in obj or not obj.get("choices"):
+            if "error" in obj:
+                self._saw_error = True
+            if isinstance(obj.get("usage"), dict):
+                self._last_usage = obj["usage"]
             if "model" in obj:
                 obj["model"] = self.requested_model
             return self._emit(obj)
 
+        if isinstance(obj.get("usage"), dict):
+            self._last_usage = obj["usage"]
         obj["model"] = self.requested_model
 
         text_parts: list[str] = []
@@ -571,12 +609,16 @@ class SseSegmentedUnwrapper:
             for key in ("role", "content", "reasoning_content"):
                 if delta.get(key) is not None:
                     new_delta[key] = delta[key]
+            if isinstance(new_delta.get("content"), str) and new_delta["content"]:
+                self._collected_parts.append(new_delta["content"])
 
             tool_calls = delta.get("tool_calls")
             if isinstance(tool_calls, list) and tool_calls:
                 pieces, out_tools = self._process_tool_calls(tool_calls)
                 if pieces:
-                    text_parts.append("".join(pieces))
+                    joined = "".join(pieces)
+                    text_parts.append(joined)
+                    self._collected_parts.append(joined)
                 if out_tools:
                     new_delta["tool_calls"] = out_tools
 
@@ -607,8 +649,11 @@ class SseSegmentedUnwrapper:
         if any(c["delta"] or c.get("finish_reason") for c in new_choices):
             obj["choices"] = new_choices
             frames.append(self._emit(obj))
-            if any(c.get("finish_reason") for c in new_choices):
-                self._finish_sent = True
+            for c in new_choices:
+                fr = c.get("finish_reason")
+                if fr:
+                    self._finish_sent = True
+                    self._last_finish_reason = str(fr)
         return "".join(frames)
 
     # -------------------------------------------------- 工具调用

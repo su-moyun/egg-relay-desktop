@@ -291,6 +291,22 @@ async def _wrap_segmented_response(
         if not isinstance(raw, (bytes, bytearray)):
             return resp
         unwrapped = reply_tool.unwrap_nonstream_response(bytes(raw), requested_model=display_model)
+        try:
+            parsed = json.loads(unwrapped.decode("utf-8"))
+            if isinstance(parsed, dict) and not parsed.get("error"):
+                choices = parsed.get("choices") or []
+                if choices and isinstance(choices[0], dict):
+                    msg = choices[0].get("message") or {}
+                    text = msg.get("content") if isinstance(msg, dict) else None
+                    if isinstance(text, str) and text:
+                        response_cache.save(
+                            response_cache.normalize_model(display_model),
+                            text,
+                            finish_reason=str(choices[0].get("finish_reason") or "stop"),
+                            usage=parsed.get("usage") if isinstance(parsed.get("usage"), dict) else None,
+                        )
+        except Exception:  # noqa: BLE001
+            pass
         headers = {
             k: v for k, v in resp.headers.items()
             if k.lower() not in {"content-length", "content-encoding"}
@@ -321,6 +337,13 @@ async def _wrap_segmented_response(
             tail = unwrapper.finish()
             if tail:
                 yield tail
+            if not unwrapper.saw_error and unwrapper.collected_text:
+                response_cache.save(
+                    response_cache.normalize_model(display_model),
+                    unwrapper.collected_text,
+                    finish_reason=unwrapper.finish_reason or "stop",
+                    usage=unwrapper.usage,
+                )
         finally:
             if hasattr(body_iter, "aclose"):
                 await body_iter.aclose()
