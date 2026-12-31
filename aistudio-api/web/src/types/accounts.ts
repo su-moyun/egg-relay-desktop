@@ -128,6 +128,7 @@ export interface EmbeddedBrowserStatus {
   browser_name: string
   browser_path: string
   has_gui: boolean
+  desktop_managed?: boolean
   install_hint: string
   profile_dir: string
   profile_exists: boolean

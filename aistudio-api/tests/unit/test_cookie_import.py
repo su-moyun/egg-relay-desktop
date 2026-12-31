@@ -805,3 +805,86 @@ async def test_detect_tier_errors_on_401_or_network_failure_and_upgrades_on_ultr
     assert upgraded.tier == "Ultra"
     reloaded = svc.get_account(acc.id)
     assert reloaded is not None and reloaded.tier == "Ultra"
+
+
+def test_parse_raw_cookies_prefers_google_root_domain():
+    """子域同名 Cookie 不得覆盖 .google.com 根域核心凭据。"""
+    from aistudio_api.infrastructure.account.cookie_parser import parse_raw_cookies
+
+    items = [
+        {"name": "SAPISID", "value": "root_sapisid", "domain": ".google.com"},
+        {"name": "SAPISID", "value": "sub_sapisid", "domain": "accounts.google.com"},
+        {"name": "SID", "value": "sub_sid", "domain": "ogs.google.com"},
+        {"name": "SID", "value": "root_sid", "domain": ".google.com"},
+        {"name": "__Secure-1PSID", "value": "root_psid", "domain": ".google.com"},
+        {"name": "__Secure-1PSID", "value": "other_psid", "domain": ".googleusercontent.com"},
+    ]
+    parsed = parse_raw_cookies(items)
+    assert parsed["SAPISID"] == "root_sapisid"
+    assert parsed["SID"] == "root_sid"
+    assert parsed["__Secure-1PSID"] == "root_psid"
+
+
+def test_probe_google_accounts_uses_minimal_cookies_and_reports_diagnostics(monkeypatch):
+    """探活仅发送最小核心鉴权 Cookie，且失败时通过 diagnostics 透出真实中文原因。"""
+    import asyncio
+    import httpx
+    from aistudio_api.infrastructure.account.cookie_parser import (
+        format_probe_failure_detail,
+        probe_google_accounts_infinite,
+    )
+
+    real_async_client = httpx.AsyncClient
+    captured_cookie_headers: list[str] = []
+
+    def _patch(handler):
+        class _FakeAsyncClient:
+            def __init__(self, *args, **kwargs):
+                self._inner = real_async_client(transport=httpx.MockTransport(handler))
+
+            async def __aenter__(self):
+                return await self._inner.__aenter__()
+
+            async def __aexit__(self, *args):
+                return await self._inner.__aexit__(*args)
+
+        monkeypatch.setattr(httpx, "AsyncClient", _FakeAsyncClient)
+
+    cookies = [
+        {"name": "SID", "value": "sid_ok", "domain": ".google.com"},
+        {"name": "SAPISID", "value": "sap_ok", "domain": ".google.com"},
+        {"name": "LSID", "value": "acct_only_lsid", "domain": "accounts.google.com"},
+        {"name": "GAPS", "value": "gaps_noise", "domain": "accounts.google.com"},
+    ]
+
+    # 1) 401 诊断 + 最小 Cookie 过滤
+    def _handler_401(req: httpx.Request) -> httpx.Response:
+        if "ListModels" in str(req.url):
+            captured_cookie_headers.append(req.headers.get("cookie", ""))
+            return httpx.Response(401, text="Unauthorized")
+        return httpx.Response(200, text="")
+
+    _patch(_handler_401)
+    diag_401: dict[str, object] = {}
+    res_401 = asyncio.run(probe_google_accounts_infinite(cookies, diagnostics=diag_401))
+    assert res_401 == []
+    assert captured_cookie_headers
+    assert "SID=sid_ok" in captured_cookie_headers[0]
+    assert "SAPISID=sap_ok" in captured_cookie_headers[0]
+    assert "LSID=" not in captured_cookie_headers[0]
+    assert "GAPS=" not in captured_cookie_headers[0]
+    assert "HTTP 401" in format_probe_failure_detail(diag_401)
+
+    # 2) 网络超时诊断
+    def _handler_timeout(req: httpx.Request) -> httpx.Response:
+        if "ListModels" in str(req.url):
+            raise httpx.ConnectTimeout("timed out", request=req)
+        return httpx.Response(200, text="")
+
+    _patch(_handler_timeout)
+    diag_net: dict[str, object] = {}
+    res_net = asyncio.run(probe_google_accounts_infinite(cookies, diagnostics=diag_net))
+    assert res_net == []
+    detail_net = format_probe_failure_detail(diag_net)
+    assert "ConnectTimeout" in detail_net
+    assert "代理" in detail_net

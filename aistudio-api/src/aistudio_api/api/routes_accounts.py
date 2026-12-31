@@ -981,14 +981,19 @@ async def probe_and_import(
 ) -> ProbeAndImportResponse:
     """探测 Cookie 中的多个已登录账号并批量导入。"""
     from aistudio_api.infrastructure.account.cookie_parser import (
+        format_probe_failure_detail,
         parse_cookie_string,
         probe_google_accounts_infinite,
     )
 
     had_active_account = account_service.get_active_account() is not None
-    probed = await probe_google_accounts_infinite(req.cookies)
+    diag: dict[str, object] = {}
+    try:
+        probed = await probe_google_accounts_infinite(req.cookies, diagnostics=diag)
+    except TypeError:
+        probed = await probe_google_accounts_infinite(req.cookies)
     if not probed:
-        raise HTTPException(status_code=400, detail="未探测到有效已登录 Google 账号")
+        raise HTTPException(status_code=400, detail=format_probe_failure_detail(diag))
 
     storage_state = parse_cookie_string(req.cookies)
     prefix = req.name_prefix.strip() if req.name_prefix else "Google Account"

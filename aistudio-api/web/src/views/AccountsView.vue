@@ -367,6 +367,7 @@ async function handleDeletePreset(presetId: string, name: string) {
         </Button>
 
         <Button
+          v-if="!browserStatus?.desktop_managed"
           variant="secondary"
           size="md"
           title="一键拉起本机独立浏览器或无头 VPS 远程画面内嵌登录 Google AI Studio"
@@ -493,91 +494,125 @@ async function handleDeletePreset(presetId: string, name: string) {
 
     <!-- Embedded Browser Auto Login & Keepalive + Edge Extension Sync -->
     <div class="rounded-xl border border-sky-200/80 bg-white shadow-2xs overflow-hidden">
-      <!-- 顶部：双模式说明 + 状态标签 -->
-      <div class="flex flex-col sm:flex-row sm:items-start justify-between gap-3 px-3.5 py-3 bg-sky-50/70 border-b border-sky-100">
-        <div class="flex items-start gap-2.5 min-w-0">
-          <Monitor class="w-4 h-4 text-sky-600 shrink-0 mt-0.5" />
-          <div class="text-xs leading-relaxed text-sky-900 min-w-0">
-            <div class="flex items-center gap-2 flex-wrap">
-              <span class="font-semibold">内置浏览器自动登录与保活 + Edge 扩展同步</span>
-              <span
-                class="inline-flex items-center gap-1 px-2 py-0.5 rounded-full border text-[11px] font-medium"
-                :class="browserBadge.cls"
-              >
-                <span class="w-1.5 h-1.5 rounded-full" :class="browserBadge.dot" />
-                <span>{{ browserBadge.label }}</span>
-              </span>
-              <span
-                v-if="browserStatus?.running"
-                class="inline-flex items-center gap-1 px-2 py-0.5 rounded-full border border-sky-200 bg-white text-[11px] font-medium text-sky-700"
-              >
-                浏览器运行中
-              </span>
+      <!-- 桌面端托管模式：引导统一使用软件顶部菜单/快捷助手的「内嵌登录」，避免两套入口混淆 -->
+      <template v-if="browserStatus?.desktop_managed">
+        <div class="flex flex-col sm:flex-row sm:items-start justify-between gap-3 px-3.5 py-3 bg-sky-50/70 border-b border-sky-100">
+          <div class="flex items-start gap-2.5 min-w-0">
+            <Monitor class="w-4 h-4 text-sky-600 shrink-0 mt-0.5" />
+            <div class="text-xs leading-relaxed text-sky-900 min-w-0">
+              <div class="flex items-center gap-2 flex-wrap">
+                <span class="font-semibold">桌面端内嵌登录托管 + Edge 扩展同步</span>
+                <span class="inline-flex items-center gap-1 px-2 py-0.5 rounded-full border border-emerald-200 bg-emerald-50 text-[11px] font-medium text-emerald-700">
+                  <span class="w-1.5 h-1.5 rounded-full bg-emerald-500" />
+                  <span>桌面端统一保活</span>
+                </span>
+              </div>
+              <p class="mt-1 text-sky-800/90">
+                当前运行于 <strong>Egg Relay 桌面端</strong>，请直接使用软件<strong>左上角菜单 / 快捷助手 →「添加 Google 账号（内嵌登录）」</strong>完成登录并自动后台保活，无需在此处重复启动独立浏览器。
+              </p>
             </div>
-            <p class="mt-1 text-sky-800/90">
-              支持一键拉起<strong>本机独立浏览器</strong>，或无头 VPS 的<strong>远程画面内嵌登录</strong>
-              Google AI Studio，并基于<strong>同 IP + 持久化 Profile</strong> 后台自动保活重拉；无桌面服务器也无需安装 VNC。
-            </p>
           </div>
+          <Button
+            v-if="browserStatus?.profile_exists || browserStatus?.running"
+            variant="outline"
+            size="sm"
+            class="shrink-0"
+            title="检测到旧的独立浏览器会话，点击查看或停用"
+            @click="browserModalOpen = true"
+          >
+            <Monitor class="w-3.5 h-3.5" />
+            <span>管理旧会话</span>
+          </Button>
         </div>
-        <Button
-          variant="secondary"
-          size="sm"
-          class="shrink-0"
-          @click="browserModalOpen = true"
-        >
-          <Monitor class="w-3.5 h-3.5" />
-          <span>打开内置浏览器</span>
-        </Button>
-      </div>
+      </template>
 
-      <!-- 中部：保活开关 / 周期 / 同步状态 -->
-      <div class="flex flex-wrap items-center gap-2.5 px-3.5 py-2.5 border-b border-sky-100/70 text-xs text-gray-700">
-        <label class="inline-flex items-center gap-1.5 select-none cursor-pointer">
-          <input
-            type="checkbox"
-            class="rounded text-brand-600 focus:ring-brand-500 focus:ring-offset-0"
-            :checked="browserStatus?.keepalive_enabled === true"
+      <template v-else>
+        <!-- 顶部：双模式说明 + 状态标签 -->
+        <div class="flex flex-col sm:flex-row sm:items-start justify-between gap-3 px-3.5 py-3 bg-sky-50/70 border-b border-sky-100">
+          <div class="flex items-start gap-2.5 min-w-0">
+            <Monitor class="w-4 h-4 text-sky-600 shrink-0 mt-0.5" />
+            <div class="text-xs leading-relaxed text-sky-900 min-w-0">
+              <div class="flex items-center gap-2 flex-wrap">
+                <span class="font-semibold">内置浏览器自动登录与保活 + Edge 扩展同步</span>
+                <span
+                  class="inline-flex items-center gap-1 px-2 py-0.5 rounded-full border text-[11px] font-medium"
+                  :class="browserBadge.cls"
+                >
+                  <span class="w-1.5 h-1.5 rounded-full" :class="browserBadge.dot" />
+                  <span>{{ browserBadge.label }}</span>
+                </span>
+                <span
+                  v-if="browserStatus?.running"
+                  class="inline-flex items-center gap-1 px-2 py-0.5 rounded-full border border-sky-200 bg-white text-[11px] font-medium text-sky-700"
+                >
+                  浏览器运行中
+                </span>
+              </div>
+              <p class="mt-1 text-sky-800/90">
+                支持一键拉起<strong>本机独立浏览器</strong>，或无头 VPS 的<strong>远程画面内嵌登录</strong>
+                Google AI Studio，并基于<strong>同 IP + 持久化 Profile</strong> 后台自动保活重拉；无桌面服务器也无需安装 VNC。
+              </p>
+            </div>
+          </div>
+          <Button
+            variant="secondary"
+            size="sm"
+            class="shrink-0"
+            @click="browserModalOpen = true"
+          >
+            <Monitor class="w-3.5 h-3.5" />
+            <span>打开内置浏览器</span>
+          </Button>
+        </div>
+
+        <!-- 中部：保活开关 / 周期 / 同步状态 -->
+        <div class="flex flex-wrap items-center gap-2.5 px-3.5 py-2.5 border-b border-sky-100/70 text-xs text-gray-700">
+          <label class="inline-flex items-center gap-1.5 select-none cursor-pointer">
+            <input
+              type="checkbox"
+              class="rounded text-brand-600 focus:ring-brand-500 focus:ring-offset-0"
+              :checked="browserStatus?.keepalive_enabled === true"
+              :disabled="!browserStatus?.available || savingBrowserKeepalive"
+              @change="handleBrowserKeepaliveToggle"
+            >
+            <Timer class="w-3.5 h-3.5 text-gray-500" />
+            <span>后台自动保活</span>
+          </label>
+
+          <select
+            :value="browserStatus?.keepalive_interval_minutes || 90"
             :disabled="!browserStatus?.available || savingBrowserKeepalive"
-            @change="handleBrowserKeepaliveToggle"
+            class="px-2 py-1 text-xs bg-white border border-gray-200 rounded-lg outline-none focus:border-brand-500 focus:ring-2 focus:ring-brand-500/20 disabled:opacity-60"
+            title="保活周期"
+            @change="handleBrowserIntervalChange"
           >
-          <Timer class="w-3.5 h-3.5 text-gray-500" />
-          <span>后台自动保活</span>
-        </label>
+            <option
+              v-for="m in browserIntervalOptions"
+              :key="m"
+              :value="m"
+            >
+              每 {{ m }} 分钟
+            </option>
+          </select>
 
-        <select
-          :value="browserStatus?.keepalive_interval_minutes || 90"
-          :disabled="!browserStatus?.available || savingBrowserKeepalive"
-          class="px-2 py-1 text-xs bg-white border border-gray-200 rounded-lg outline-none focus:border-brand-500 focus:ring-2 focus:ring-brand-500/20 disabled:opacity-60"
-          title="保活周期"
-          @change="handleBrowserIntervalChange"
-        >
-          <option
-            v-for="m in browserIntervalOptions"
-            :key="m"
-            :value="m"
+          <span class="text-gray-400">
+            {{ browserStatus?.browser_name || '未检测到可用浏览器' }}
+          </span>
+          <span
+            v-if="browserStatus?.cookie_count"
+            class="text-gray-500"
           >
-            每 {{ m }} 分钟
-          </option>
-        </select>
-
-        <span class="text-gray-400">
-          {{ browserStatus?.browser_name || '未检测到可用浏览器' }}
-        </span>
-        <span
-          v-if="browserStatus?.cookie_count"
-          class="text-gray-500"
-        >
-          · 已采集 {{ browserStatus.cookie_count }} 个 Cookie
-        </span>
-        <span
-          v-if="browserStatus?.last_error"
-          class="text-rose-600 truncate max-w-full sm:max-w-xs"
-          :title="browserStatus.last_error"
-        >
-          · {{ browserStatus.last_error }}
-        </span>
-      </div>
+            · 已采集 {{ browserStatus.cookie_count }} 个 Cookie
+          </span>
+          <span
+            v-if="browserStatus?.last_error"
+            class="text-rose-600 truncate max-w-full sm:max-w-xs"
+            :title="browserStatus.last_error"
+          >
+            · {{ browserStatus.last_error }}
+          </span>
+        </div>
+      </template>
 
       <!-- 底部：保留 Edge 扩展提示 -->
       <div class="flex items-start gap-2.5 px-3.5 py-2.5 text-xs leading-relaxed text-sky-900">

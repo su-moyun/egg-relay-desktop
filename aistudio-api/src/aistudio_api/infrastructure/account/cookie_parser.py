@@ -326,6 +326,39 @@ def apply_set_cookies(
     return updated
 
 
+def _cookie_domain_priority(item: dict[str, object]) -> int:
+    """Cookie 域名优先级：根域 `.google.com` > `aistudio.google.com` > 其他子域。"""
+    dom = str(item.get("domain") or "").strip().lower().lstrip(".")
+    if not dom or dom == "google.com":
+        return 3
+    if dom == "aistudio.google.com":
+        return 2
+    if dom.endswith(".google.com"):
+        return 1
+    return 0
+
+
+def _populate_cookies_from_items(items: list[object]) -> dict[str, str]:
+    parsed: dict[str, str] = {}
+    priorities: dict[str, int] = {}
+    for item in items:
+        if not (
+            isinstance(item, dict)
+            and item.get("name")
+            and item.get("value") is not None
+        ):
+            continue
+        k = str(item["name"]).strip()
+        v = str(item["value"]).strip()
+        if not k or not v:
+            continue
+        prio = _cookie_domain_priority(item)
+        if k not in parsed or prio >= priorities.get(k, -1):
+            parsed[k] = v
+            priorities[k] = prio
+    return parsed
+
+
 def parse_raw_cookies(raw: object) -> dict[str, str]:
     """万能 Cookie 解析器，支持：
     1. JSON 数组（EditThisCookie / Cookie-Editor 导出：`[{"name": "...", "value": "..."}, ...]`）
@@ -347,16 +380,7 @@ def parse_raw_cookies(raw: object) -> dict[str, str]:
         try:
             obj = json.loads(text)
             if isinstance(obj, list):
-                for item in obj:
-                    if (
-                        isinstance(item, dict)
-                        and item.get("name")
-                        and item.get("value") is not None
-                    ):
-                        k = str(item["name"]).strip()
-                        v = str(item["value"]).strip()
-                        if k and v:
-                            parsed[k] = v
+                parsed = _populate_cookies_from_items(obj)
                 if parsed:
                     return parsed
             elif isinstance(obj, dict):
@@ -365,16 +389,7 @@ def parse_raw_cookies(raw: object) -> dict[str, str]:
                 elif isinstance(obj.get("cookies"), str):
                     text = obj["cookies"]
                 elif isinstance(obj.get("cookies"), list):
-                    for item in obj["cookies"]:
-                        if (
-                            isinstance(item, dict)
-                            and item.get("name")
-                            and item.get("value") is not None
-                        ):
-                            k = str(item["name"]).strip()
-                            v = str(item["value"]).strip()
-                            if k and v:
-                                parsed[k] = v
+                    parsed = _populate_cookies_from_items(obj["cookies"])
                     if parsed:
                         return parsed
                 elif isinstance(obj.get("cookies"), dict):
@@ -908,10 +923,42 @@ async def rotate_google_cookies(
         return {"ok": False, "status": 0, "updated": [], "error": str(e)}
 
 
+def format_probe_failure_detail(
+    diagnostics: dict[str, object] | None,
+    *,
+    default: str = "未探测到有效已登录 Google 账号",
+) -> str:
+    """将探活失败诊断转化为可直接展示给用户的中文原因与建议。"""
+    if not diagnostics:
+        return default
+    status_code = diagnostics.get("status_code")
+    error = str(diagnostics.get("error") or "").strip()
+    reason = str(diagnostics.get("reason") or "").strip()
+    proxy_used = bool(diagnostics.get("proxy_used"))
+    if reason == "empty_cookies":
+        return f"{default}：未解析到任何有效 Cookie（请确认已登录 AI Studio 后重试）"
+    if status_code == 401:
+        return (
+            f"{default}：上游鉴权返回 HTTP 401（Cookie 可能尚未生效、已过期，"
+            "或当前代理 IP/地区与登录时不一致；请刷新页面重试或重新登录）"
+        )
+    if error:
+        proxy_tip = (
+            "请检查当前代理节点是否可用（AISTUDIO_PROXY）"
+            if proxy_used
+            else "若本机通过 Clash/v2rayN 等系统代理访问 Google，请在设置中配置上游代理地址"
+        )
+        return f"{default}：后端探活请求异常（{error}），{proxy_tip}"
+    if isinstance(status_code, int) and status_code > 0:
+        return f"{default}：后端探活返回 HTTP {status_code}（请检查网络/代理或稍后重试）"
+    return default
+
+
 async def probe_google_accounts_infinite(
     raw_or_dict: object,
     *,
     max_fails_in_a_row: int = 1,
+    diagnostics: dict[str, object] | None = None,
 ) -> list[dict[str, object]]:
     """一路向下探测多账号登录索引（u/0, u/1, u/2...），直到探测失败为止。
 
@@ -920,11 +967,28 @@ async def probe_google_accounts_infinite(
     """
     cookie_dict = parse_raw_cookies(raw_or_dict)
     if not cookie_dict:
+        if diagnostics is not None:
+            diagnostics["reason"] = "empty_cookies"
         return []
 
     import httpx
 
     from aistudio_api.config import settings
+
+    # 使用最小核心鉴权 Cookie 发起探活，避免 accounts.google.com 等子域专属 Cookie 干扰请求；
+    # 若过滤后缺少核心凭据则回退原始字典。
+    minimal_cookies = filter_minimal_cookies(cookie_dict)
+    probe_cookies = (
+        minimal_cookies
+        if (
+            any(minimal_cookies.get(n) for n in _SESSION_COOKIE_NAMES)
+            and any(minimal_cookies.get(n) for n in _SIGNING_COOKIE_NAMES)
+        )
+        else cookie_dict
+    )
+    proxy_url = settings.proxy_url
+    if diagnostics is not None:
+        diagnostics["proxy_used"] = bool(proxy_url)
 
     valid_accounts: list[dict[str, object]] = []
 
@@ -932,8 +996,8 @@ async def probe_google_accounts_infinite(
     consecutive_failures = 0
     async with httpx.AsyncClient(
         timeout=10.0,
-        proxy=settings.proxy_url,
-        trust_env=not bool(settings.proxy_url),
+        proxy=proxy_url,
+        trust_env=not bool(proxy_url),
     ) as client:
         emails_map = await probe_account_emails_map(
             cookie_dict, auth_user="0", client=client
@@ -941,7 +1005,7 @@ async def probe_google_accounts_infinite(
         while True:
             u_index = str(auth_user_idx)
             headers = build_makersuite_headers(
-                cookie_dict,
+                probe_cookies,
                 auth_user=u_index,
                 include_visit_id=True,
             )
@@ -1010,15 +1074,21 @@ async def probe_google_accounts_infinite(
                     )
                 elif resp.status_code == 401:
                     consecutive_failures += 1
+                    if diagnostics is not None and not valid_accounts:
+                        diagnostics["status_code"] = 401
                     logger.debug("子账号 u/%s 未授权 (HTTP 401)", u_index)
                 else:
                     consecutive_failures += 1
+                    if diagnostics is not None and not valid_accounts:
+                        diagnostics["status_code"] = resp.status_code
                     logger.debug(
                         "子账号 u/%s 探活返回 HTTP %d", u_index, resp.status_code
                     )
             except Exception as e:
                 consecutive_failures += 1
-                logger.debug("子账号 u/%s 探活请求异常: %s", u_index, e)
+                if diagnostics is not None and not valid_accounts:
+                    diagnostics["error"] = f"{type(e).__name__}: {e}"
+                logger.warning("子账号 u/%s 探活请求异常: %s", u_index, e)
 
             if consecutive_failures >= max_fails_in_a_row:
                 break

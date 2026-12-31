@@ -515,6 +515,7 @@ class EmbeddedBrowserManager:
             "browser_name": bname,
             "browser_path": exe,
             "has_gui": has_gui,
+            "desktop_managed": os.getenv("EGG_RELAY_DESKTOP", "").strip() == "1",
             "install_hint": "" if exe else get_install_hint(),
             "profile_dir": str(self.profile_dir),
             "profile_exists": self.profile_exists(),
@@ -825,14 +826,19 @@ class EmbeddedBrowserManager:
             purge_existing_unusable_accounts,
         )
         from aistudio_api.infrastructure.account.cookie_parser import (
+            format_probe_failure_detail,
             parse_cookie_string,
             probe_google_accounts_infinite,
         )
 
         raw_json = json.dumps(cookies, ensure_ascii=False)
-        probed = await probe_google_accounts_infinite(raw_json)
+        diag: dict[str, object] = {}
+        try:
+            probed = await probe_google_accounts_infinite(raw_json, diagnostics=diag)
+        except TypeError:
+            probed = await probe_google_accounts_infinite(raw_json)
         if not probed:
-            raise RuntimeError("未探测到有效已登录 Google 账号")
+            raise RuntimeError(format_probe_failure_detail(diag))
 
         storage_state = parse_cookie_string(raw_json)
         had_active = account_service.get_active_account() is not None

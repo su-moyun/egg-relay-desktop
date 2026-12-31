@@ -754,6 +754,7 @@ def test_desktop_external_keepalive_skips_dbsc_rotate_and_defers_purge(tmp_path,
 
     manager = EmbeddedBrowserManager()
     assert manager.can_auto_recover() is False
+    assert manager.get_status()["desktop_managed"] is True
 
     store = AccountStore(accounts_dir=data_dir / "accounts")
     service = AccountService(store)

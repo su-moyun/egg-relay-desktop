@@ -69,8 +69,11 @@ SILENT_FLUSH_WAIT_SECONDS = 0.5
 ROTATE_COOKIES_PAGE_URL = (
     "https://accounts.google.com/RotateCookiesPage?origin=https://aistudio.google.com&yt_pid=1"
 )
+ADD_SESSION_URL = (
+    "https://accounts.google.com/AddSession?continue=https://aistudio.google.com/"
+)
 LOGIN_POLL_INTERVAL = 2.0
-LOGIN_WINDOW_TITLE = "登录 Google AI Studio（登录后将自动采集导入） - Egg Relay"
+LOGIN_WINDOW_TITLE = "登录 Google AI Studio（支持多账号） - Egg Relay"
 _WEBVIEW_PROXY_ENV = "WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS"
 _DIRECT_PROXY_TOKENS = frozenset({"", "direct", "none", "off"})
 
@@ -232,6 +235,7 @@ def build_login_params(
     name_prefix: str = DEFAULT_NAME_PREFIX,
     silent: bool = False,
     pre_refresh: bool = False,
+    auto_import: bool = False,
 ) -> dict[str, Any]:
     """Build the JSON-serializable startup parameter mapping."""
     is_silent = bool(silent)
@@ -251,6 +255,7 @@ def build_login_params(
         "name_prefix": str(name_prefix or DEFAULT_NAME_PREFIX),
         "silent": is_silent,
         "pre_refresh": bool(pre_refresh),
+        "auto_import": bool(auto_import),
     }
 
 
@@ -360,6 +365,7 @@ def launch_login_window(
     start_url: str = AI_STUDIO_URL,
     silent: bool = False,
     pre_refresh: bool = False,
+    auto_import: bool = False,
 ) -> dict[str, Any]:
     """Spawn the ``--login-window`` subprocess and wait for its result.
 
@@ -415,6 +421,7 @@ def launch_login_window(
         name_prefix=name_prefix,
         silent=is_silent,
         pre_refresh=bool(pre_refresh),
+        auto_import=bool(auto_import),
     )
     write_private_text(
         params_path, json.dumps(params, ensure_ascii=False, indent=2)
@@ -601,7 +608,30 @@ class _LoginApi:
 
     def sync_now(self) -> dict[str, Any]:
         self._controller.request_manual_sync()
-        return {"ok": True, "message": "正在提取 Cookie，请稍候..."}
+        return {
+            "ok": True,
+            "message": "正在提取全部账号 Cookie，请稍候...",
+            "state": self._controller.banner_state(),
+        }
+
+    def add_account(self) -> dict[str, Any]:
+        state = self._controller.request_add_account()
+        return {
+            "ok": True,
+            "message": "正在跳转到 Google 添加账号页面...",
+            "state": state,
+        }
+
+    def set_auto_import(self, enabled: bool) -> dict[str, Any]:
+        state = self._controller.set_auto_import(bool(enabled))
+        return {
+            "ok": True,
+            "auto_import": bool(state["auto_import"]),
+            "state": state,
+        }
+
+    def get_state(self) -> dict[str, Any]:
+        return self._controller.banner_state()
 
 
 class LoginWindowController:
@@ -616,12 +646,16 @@ class LoginWindowController:
         self.start_url = str(params.get("start_url") or AI_STUDIO_URL)
         self.silent = bool(params.get("silent", False))
         self.pre_refresh = bool(params.get("pre_refresh", False))
+        self._auto_import_enabled = bool(params.get("auto_import", False))
         default_timeout = (
             DEFAULT_SILENT_LOGIN_TIMEOUT if self.silent else DEFAULT_LOGIN_TIMEOUT
         )
         self.timeout = float(params.get("timeout") or default_timeout)
         self.name_prefix = str(
             params.get("name_prefix") or DEFAULT_NAME_PREFIX
+        )
+        self._poll_interval = float(
+            params.get("poll_interval") or LOGIN_POLL_INTERVAL
         )
         self._silent_load_wait = float(
             params.get("silent_load_wait") or SILENT_LOAD_WAIT_SECONDS
@@ -653,6 +687,9 @@ class LoginWindowController:
         self._last_attempt_fingerprint = ""
         self._last_attempt_at = 0.0
         self._last_message = ""
+        self._detected_logged_in = False
+        self._importing_now = False
+        self._last_error = ""
         self._result: dict[str, Any] = {
             "ok": False,
             "status": "cancelled",
@@ -673,11 +710,88 @@ class LoginWindowController:
     def window(self) -> Any:
         return self._window
 
+    def banner_state(self) -> dict[str, Any]:
+        """Return a JSON-serializable snapshot for the floating multi-account bar."""
+        with self._state_lock:
+            ready = bool(self._detected_logged_in)
+            cookie_count = int(self._last_cookie_count)
+            auto_import = bool(self._auto_import_enabled)
+            importing = bool(self._importing_now)
+            last_error = str(self._last_error or "")
+            last_message = str(self._last_message or "")
+
+        if importing:
+            status_text = "正在探测并提取全部已登录 Google 账号，请稍候..."
+        elif last_error:
+            status_text = last_error
+        elif ready:
+            if auto_import:
+                status_text = "已检测到登录！正在自动提取全部账号并导入..."
+            else:
+                status_text = (
+                    "已检测到登录！可继续点『+ 添加其他账号』添加更多账号，"
+                    "全部登完后点『提取全部账号并完成』"
+                )
+        elif last_message:
+            status_text = last_message
+        else:
+            status_text = (
+                "请在页面中登录 Google 账号，支持点『+ 添加其他账号』连续登录多个账号"
+            )
+        return {
+            "ready": ready,
+            "cookie_count": cookie_count,
+            "auto_import": auto_import,
+            "importing": importing,
+            "status_text": status_text,
+            "last_error": last_error,
+            "add_session_url": ADD_SESSION_URL,
+        }
+
     # ------------------------------------------------------------------ lifecycle
 
     def request_manual_sync(self) -> None:
         """Trigger an immediate cookie extraction (from JS bridge/menu)."""
         self._manual_sync_event.set()
+
+    def request_add_account(self) -> dict[str, Any]:
+        """Switch to Google AddSession so the user can add another account."""
+        with self._state_lock:
+            self._auto_import_enabled = False
+            self._last_attempt_fingerprint = ""
+            self._last_attempt_at = 0.0
+            self._last_error = ""
+            self._last_message = (
+                "已切换到 Google 添加账号页面，全部登完后点『提取全部账号并完成』"
+            )
+        window = self._window
+        if window is not None:
+            loader = getattr(window, "load_url", None)
+            if callable(loader):
+                with contextlib.suppress(Exception):
+                    loader(ADD_SESSION_URL)
+            else:
+                evaluator = getattr(window, "evaluate_js", None)
+                if callable(evaluator):
+                    target_js = json.dumps(ADD_SESSION_URL)
+                    with contextlib.suppress(Exception):
+                        evaluator(f"window.location.href = {target_js};")
+        self._refresh_login_banner()
+        return self.banner_state()
+
+    def set_auto_import(self, enabled: bool) -> dict[str, Any]:
+        """Enable or disable automatic import + window close upon login detection."""
+        with self._state_lock:
+            self._auto_import_enabled = bool(enabled)
+        self._refresh_login_banner()
+        return self.banner_state()
+
+    def toggle_auto_import(self) -> dict[str, Any]:
+        """Toggle automatic import + window close mode."""
+        with self._state_lock:
+            self._auto_import_enabled = not self._auto_import_enabled
+        self._refresh_login_banner()
+        return self.banner_state()
 
     def request_stop(self) -> None:
         self._stop_event.set()
@@ -716,11 +830,13 @@ class LoginWindowController:
             if classes is not None:
                 menu_cls, action_cls, separator_cls = classes
                 items: list[Any] = [
-                    action_cls("我已登录，立即提取 Cookie", self.request_manual_sync),
+                    action_cls("我已登录，立即提取全部账号", self.request_manual_sync),
+                    action_cls("+ 添加其他账号", self.request_add_account),
+                    action_cls("开启/关闭自动导入关窗", self.toggle_auto_import),
                     action_cls("取消登录并关闭窗口", self._request_cancel),
                 ]
                 if separator_cls is not None:
-                    items.insert(1, separator_cls())
+                    items.insert(3, separator_cls())
                 with contextlib.suppress(Exception):
                     menu = [menu_cls("工具", items)]
 
@@ -796,39 +912,165 @@ class LoginWindowController:
         self._loaded_event.set()
         if not self.silent:
             self._inject_login_banner()
+            self._refresh_login_banner()
 
     # ------------------------------------------------------------------ UI helpers
 
+    def _refresh_login_banner(self) -> None:
+        """Push current multi-account login bar state into the page."""
+        window = self._window
+        if window is None or self.silent:
+            return
+        evaluator = getattr(window, "evaluate_js", None)
+        if not callable(evaluator):
+            return
+        payload = json.dumps(self.banner_state(), ensure_ascii=False)
+        refresh_js = (
+            "(function(state){"
+            "try{if(typeof window.__eggUpdateLoginBar==='function'){"
+            "window.__eggUpdateLoginBar(state);}}catch(e){}"
+            f"}})({payload});"
+        )
+        with contextlib.suppress(Exception):
+            evaluator(refresh_js)
+
     def _inject_login_banner(self) -> None:
-        """Inject a non-intrusive floating bar with a manual extraction button."""
+        """Inject the floating multi-account login control bar."""
         window = self._window
         if window is None:
             return
-        banner_js = """
-(function() {
-  try {
-    if (document.getElementById('egg-relay-login-bar')) return;
+        evaluator = getattr(window, "evaluate_js", None)
+        if not callable(evaluator):
+            return
+        initial_state_js = json.dumps(self.banner_state(), ensure_ascii=False)
+        add_session_js = json.dumps(ADD_SESSION_URL, ensure_ascii=False)
+        banner_js = f"""
+(function(initialState, defaultAddSessionUrl) {{
+  try {{
+    var currentAddUrl = defaultAddSessionUrl;
+    window.__eggUpdateLoginBar = function(state) {{
+      try {{
+        var s = state || {{}};
+        if (s.add_session_url) currentAddUrl = s.add_session_url;
+        var statusEl = document.getElementById('egg-relay-login-status');
+        var syncBtn = document.getElementById('egg-relay-btn-sync');
+        var addBtn = document.getElementById('egg-relay-btn-add');
+        var autoChk = document.getElementById('egg-relay-chk-auto');
+        if (statusEl) {{
+          var text = s.status_text || (
+            s.ready
+              ? '已检测到登录！可继续点『+ 添加其他账号』添加更多账号，全部登完后点『提取全部账号并完成』'
+              : '请在页面中登录 Google 账号，支持点『+ 添加其他账号』连续登录多个账号'
+          );
+          statusEl.textContent = text;
+          statusEl.style.color = s.last_error ? '#fecaca' : (s.ready ? '#bbf7d0' : '#e2e8f0');
+        }}
+        if (syncBtn) {{
+          syncBtn.disabled = Boolean(s.importing);
+          if (s.importing) {{
+            syncBtn.textContent = '正在提取全部账号...';
+            syncBtn.style.background = '#475569';
+          }} else if (s.ready) {{
+            syncBtn.textContent = '提取全部账号并完成';
+            syncBtn.style.background = '#16a34a';
+          }} else {{
+            syncBtn.textContent = '我已登录，立即提取全部账号';
+            syncBtn.style.background = '#1d4ed8';
+          }}
+        }}
+        if (addBtn) {{
+          addBtn.disabled = Boolean(s.importing);
+        }}
+        if (autoChk) {{
+          autoChk.checked = Boolean(s.auto_import);
+        }}
+      }} catch (e) {{}}
+    }};
+
+    var existing = document.getElementById('egg-relay-login-bar');
+    if (existing) {{
+      window.__eggUpdateLoginBar(initialState);
+      return;
+    }}
+
     var bar = document.createElement('div');
     bar.id = 'egg-relay-login-bar';
-    bar.textContent = '登录 AI Studio 后将自动采集导入';
-    bar.onclick = function() {
-      try {
-        if (window.pywebview && window.pywebview.api && window.pywebview.api.sync_now) {
+    bar.style.cssText = 'position:fixed;z-index:2147483647;left:50%;bottom:16px;' +
+      'transform:translateX(-50%);max-width:94vw;padding:10px 14px;border-radius:14px;' +
+      'background:rgba(15,23,42,0.95);color:#fff;font:13px/1.4 system-ui,sans-serif;' +
+      'box-shadow:0 8px 28px rgba(0,0,0,.35);display:flex;flex-wrap:wrap;' +
+      'align-items:center;gap:10px;border:1px solid rgba(148,163,184,0.35);';
+
+    var statusEl = document.createElement('span');
+    statusEl.id = 'egg-relay-login-status';
+    statusEl.style.cssText = 'flex:1 1 260px;min-width:220px;color:#e2e8f0;';
+
+    var syncBtn = document.createElement('button');
+    syncBtn.id = 'egg-relay-btn-sync';
+    syncBtn.type = 'button';
+    syncBtn.textContent = '我已登录，立即提取全部账号';
+    syncBtn.style.cssText = 'border:none;border-radius:999px;padding:7px 14px;' +
+      'background:#1d4ed8;color:#fff;font:600 13px/1.2 system-ui,sans-serif;' +
+      'cursor:pointer;white-space:nowrap;';
+    syncBtn.onclick = function() {{
+      try {{
+        if (window.pywebview && window.pywebview.api && window.pywebview.api.sync_now) {{
+          syncBtn.disabled = true;
+          syncBtn.textContent = '正在提取全部账号...';
           window.pywebview.api.sync_now();
-          bar.textContent = '正在提取 Cookie...';
-        }
-      } catch (e) {}
-    };
-    bar.style.cssText = 'position:fixed;z-index:2147483647;left:50%;bottom:18px;' +
-      'transform:translateX(-50%);padding:10px 18px;border-radius:999px;' +
-      'background:#1d4ed8;color:#fff;font:14px/1.4 system-ui,sans-serif;' +
-      'box-shadow:0 6px 24px rgba(0,0,0,.25);cursor:pointer;user-select:none;';
+        }}
+      }} catch (e) {{}}
+    }};
+
+    var addBtn = document.createElement('button');
+    addBtn.id = 'egg-relay-btn-add';
+    addBtn.type = 'button';
+    addBtn.textContent = '+ 添加其他账号';
+    addBtn.style.cssText = 'border:1px solid rgba(148,163,184,0.55);border-radius:999px;' +
+      'padding:7px 12px;background:#334155;color:#fff;font:500 13px/1.2 system-ui,sans-serif;' +
+      'cursor:pointer;white-space:nowrap;';
+    addBtn.onclick = function() {{
+      try {{
+        if (window.pywebview && window.pywebview.api && window.pywebview.api.add_account) {{
+          window.pywebview.api.add_account();
+        }} else {{
+          window.location.href = currentAddUrl;
+        }}
+      }} catch (e) {{
+        window.location.href = currentAddUrl;
+      }}
+    }};
+
+    var autoLabel = document.createElement('label');
+    autoLabel.style.cssText = 'display:inline-flex;align-items:center;gap:5px;' +
+      'color:#cbd5e1;font-size:12px;cursor:pointer;user-select:none;white-space:nowrap;';
+    var autoChk = document.createElement('input');
+    autoChk.id = 'egg-relay-chk-auto';
+    autoChk.type = 'checkbox';
+    autoChk.checked = false;
+    autoChk.onchange = function() {{
+      try {{
+        if (window.pywebview && window.pywebview.api && window.pywebview.api.set_auto_import) {{
+          window.pywebview.api.set_auto_import(Boolean(autoChk.checked));
+        }}
+      }} catch (e) {{}}
+    }};
+    var autoText = document.createElement('span');
+    autoText.textContent = '自动提取关窗';
+    autoLabel.appendChild(autoChk);
+    autoLabel.appendChild(autoText);
+
+    bar.appendChild(statusEl);
+    bar.appendChild(syncBtn);
+    bar.appendChild(addBtn);
+    bar.appendChild(autoLabel);
     (document.body || document.documentElement).appendChild(bar);
-  } catch (e) {}
-})();
+    window.__eggUpdateLoginBar(initialState);
+  }} catch (e) {{}}
+}})({initial_state_js}, {add_session_js});
 """
         with contextlib.suppress(Exception):
-            window.evaluate_js(banner_js)
+            evaluator(banner_js)
 
     def _current_url(self) -> str:
         window = self._window
@@ -1023,6 +1265,10 @@ class LoginWindowController:
     # ------------------------------------------------------------------ polling / import
 
     def _do_import(self, cookies: Sequence[Mapping[str, Any]]) -> bool:
+        with self._state_lock:
+            self._importing_now = True
+            self._last_error = ""
+        self._refresh_login_banner()
         try:
             accounts = import_cookies_to_aistudio(
                 self.ai_url,
@@ -1034,6 +1280,8 @@ class LoginWindowController:
             message = str(exc)
             _LOGGER.warning("内嵌登录窗口导入失败: %s", message)
             with self._state_lock:
+                self._importing_now = False
+                self._last_error = message
                 self._last_message = message
                 self._result = {
                     "ok": False,
@@ -1043,10 +1291,13 @@ class LoginWindowController:
                     "imported_count": 0,
                     "cookie_count": len(cookies),
                 }
+            self._refresh_login_banner()
             return False
         imported_count = len(accounts)
         message = f"成功导入 {imported_count} 个 Google 账号"
         with self._state_lock:
+            self._importing_now = False
+            self._last_error = ""
             self._last_message = message
             self._result = {
                 "ok": True,
@@ -1056,6 +1307,7 @@ class LoginWindowController:
                 "imported_count": imported_count,
                 "cookie_count": len(cookies),
             }
+        self._refresh_login_banner()
         self._stop_event.set()
         self._done_event.set()
         with contextlib.suppress(Exception):
@@ -1083,6 +1335,19 @@ class LoginWindowController:
                 "cookie_count": cookie_count,
             }
 
+    def _wait_for_next_poll(self) -> bool:
+        """Wait up to ``_poll_interval``; return True if stopped, wake early on manual sync."""
+        deadline = time.monotonic() + max(0.001, self._poll_interval)
+        while not self._stop_event.is_set():
+            if self._manual_sync_event.is_set():
+                return False
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return False
+            if self._stop_event.wait(min(0.1, remaining)):
+                return True
+        return True
+
     def _poll_loop(self) -> None:
         deadline = time.monotonic() + max(30.0, self.timeout)
         while not self._stop_event.is_set():
@@ -1107,9 +1372,23 @@ class LoginWindowController:
             if not manual:
                 current_url = self._current_url()
                 if not is_aistudio_logged_in_url(current_url):
-                    message = "请在窗口中完成 Google 登录（停留在 AI Studio 后自动采集）"
+                    with self._state_lock:
+                        detected = self._detected_logged_in
+                        auto_import = self._auto_import_enabled
+                    if detected:
+                        message = (
+                            "正在添加其他账号，登录完成后点底部『提取全部账号并完成』"
+                        )
+                    elif auto_import:
+                        message = "请在窗口中完成 Google 登录（停留在 AI Studio 后自动采集）"
+                    else:
+                        message = (
+                            "请在窗口中完成 Google 登录（支持点『+ 添加其他账号』添加多个账号，"
+                            "全部登完后点『提取全部账号并完成』）"
+                        )
                     self._set_waiting_result(message, self._last_cookie_count)
-                    if self._stop_event.wait(LOGIN_POLL_INTERVAL):
+                    self._refresh_login_banner()
+                    if self._wait_for_next_poll():
                         return
                     continue
 
@@ -1117,22 +1396,42 @@ class LoginWindowController:
                 cookies = self.collect_cookies()
             except Exception as exc:  # noqa: BLE001
                 _LOGGER.warning("登录窗口采集 Cookie 失败: %s", exc)
-                self._set_waiting_result(
-                    f"读取 Cookie 失败: {exc}", self._last_cookie_count
-                )
-                if self._stop_event.wait(LOGIN_POLL_INTERVAL):
+                err_msg = f"读取 Cookie 失败: {exc}"
+                with self._state_lock:
+                    self._last_error = err_msg
+                self._set_waiting_result(err_msg, self._last_cookie_count)
+                self._refresh_login_banner()
+                if self._wait_for_next_poll():
                     return
                 continue
 
             self._last_cookie_count = len(cookies)
             if not has_login_credentials(cookies):
+                with self._state_lock:
+                    self._detected_logged_in = False
                 self._set_waiting_result(
                     "已检测到页面，但尚未拿到完整登录 Cookie，请确认已登录 Google 账号"
                     if manual
                     else "等待 Google 登录凭据...",
                     self._last_cookie_count,
                 )
-                if self._stop_event.wait(LOGIN_POLL_INTERVAL):
+                self._refresh_login_banner()
+                if self._wait_for_next_poll():
+                    return
+                continue
+
+            with self._state_lock:
+                self._detected_logged_in = True
+                auto_import_enabled = bool(self._auto_import_enabled)
+
+            if not manual and not auto_import_enabled:
+                ready_message = (
+                    "已检测到登录！可继续点『+ 添加其他账号』添加更多账号，"
+                    "全部登完后点『提取全部账号并完成』"
+                )
+                self._set_waiting_result(ready_message, self._last_cookie_count)
+                self._refresh_login_banner()
+                if self._wait_for_next_poll():
                     return
                 continue
 
@@ -1143,14 +1442,14 @@ class LoginWindowController:
                 and fingerprint == self._last_attempt_fingerprint
                 and now - self._last_attempt_at < 15.0
             ):
-                if self._stop_event.wait(LOGIN_POLL_INTERVAL):
+                if self._wait_for_next_poll():
                     return
                 continue
             self._last_attempt_fingerprint = fingerprint
             self._last_attempt_at = now
             if self._do_import(cookies):
                 return
-            if self._stop_event.wait(LOGIN_POLL_INTERVAL):
+            if self._wait_for_next_poll():
                 return
 
     def _navigate_and_wait(self, url: str, *, wait_sec: float) -> bool:

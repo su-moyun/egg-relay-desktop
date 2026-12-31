@@ -1300,7 +1300,7 @@ class HubServer:
             "ok": True,
             "started": True,
             "mode": "webview",
-            "message": "内嵌登录窗口已启动，请在弹出的窗口中登录 Google AI Studio",
+            "message": "内嵌登录窗口已启动，支持点底部「+ 添加其他账号」登录多个账号后点击「提取全部账号并完成」",
             "state": self.login_status(),
         }
 
@@ -3151,12 +3151,13 @@ window.__INITIAL_APPEARANCE__ = /*__INITIAL_APPEARANCE__*/{};
     </section>
 
     <section class="card span2">
-      <div class="card-head"><h2>Google 账号</h2><span class="hint">登录后自动导入 AI Studio 账号池</span></div>
+      <div class="card-head"><h2>Google 账号</h2><span class="hint">内嵌登录支持点底部「+ 添加其他账号」登录多个账号后再提取全部账号</span></div>
       <div id="accounts-body"></div>
       <div class="row-actions">
         <button class="btn primary" id="btn-login-webview" onclick="startLogin('webview')">添加 Google 账号（内嵌登录）</button>
         <button class="btn" id="btn-login-edge" onclick="startLogin('edge')">添加 Google 账号（Edge 自动导入）</button>
       </div>
+      <div class="hint" style="margin-top:6px">提示：内嵌登录默认不自动关窗，可点底部「+ 添加其他账号」连续登录多个账号，全部登完后点「提取全部账号并完成」。</div>
       <div id="login-progress" class="progress hidden"></div>
       <div id="keepalive-panel" class="keepalive-box">
         <div class="keepalive-head">

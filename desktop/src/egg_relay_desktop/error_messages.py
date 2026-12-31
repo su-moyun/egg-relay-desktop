@@ -389,7 +389,7 @@ def _match_specific_rule(
             "请使用 Cookie-Editor 或配套浏览器扩展在 aistudio.google.com 导出 JSON 后完整粘贴",
             False,
         )
-    if "未探测到有效已登录 google 账号" in low:
+    if "未探测到有效已登录" in low:
         return (
             "未探测到有效已登录 Google 账号",
             "请确认已在浏览器完成 Google AI Studio 登录且会话未过期，同时检查桌面代理能否正常访问 Google 后重试",
