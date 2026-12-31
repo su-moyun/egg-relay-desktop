@@ -31,6 +31,7 @@ import {
   Keyboard,
   Info,
   Loader2,
+  UserPlus,
 } from 'lucide-vue-next'
 
 const props = defineProps<{
@@ -191,15 +192,25 @@ async function tickScreenshot() {
   }
 }
 
+function handleVisibilityChange() {
+  if (typeof document !== 'undefined' && !document.hidden) {
+    void refreshStatus(true)
+  }
+}
+
 function startTimers() {
   stopTimers()
   void refreshStatus(false)
   statusTimer = window.setInterval(() => {
+    if (typeof document !== 'undefined' && document.hidden) return
     void refreshStatus(true)
   }, 1500)
   shotTimer = window.setInterval(() => {
     void tickScreenshot()
   }, 500)
+  if (typeof document !== 'undefined') {
+    document.addEventListener('visibilitychange', handleVisibilityChange)
+  }
 }
 
 function stopTimers() {
@@ -210,6 +221,9 @@ function stopTimers() {
   if (shotTimer !== null) {
     window.clearInterval(shotTimer)
     shotTimer = null
+  }
+  if (typeof document !== 'undefined') {
+    document.removeEventListener('visibilitychange', handleVisibilityChange)
   }
 }
 
@@ -341,13 +355,33 @@ function handleIntervalChange(ev: Event) {
 }
 
 // ===== 远程画面输入 =====
-async function sendInput(payload: EmbeddedBrowserInput) {
-  if (!isRemoteRunning.value) return
+async function sendInput(payload: EmbeddedBrowserInput): Promise<boolean> {
+  if (payload.type === 'goto' ? !isRunning.value : !isRemoteRunning.value) return false
   try {
     await accountsApi.sendEmbeddedBrowserInput(payload)
     inputError.value = ''
+    return true
   } catch (err) {
     inputError.value = err instanceof Error ? err.message : '输入发送失败'
+    return false
+  }
+}
+
+async function handleAddAccount() {
+  if (!isRunning.value) return
+  actionError.value = ''
+  const ok = await sendInput({
+    type: 'goto',
+    url: 'https://accounts.google.com/AddSession?continue=https://aistudio.google.com/',
+  })
+  if (ok) {
+    toast.info(
+      '已打开 Google 添加账号页面，登录后点击「立即抓取同步 Cookie」即可全部导入',
+      5000,
+    )
+  } else if (inputError.value) {
+    actionError.value = inputError.value
+    toast.error(inputError.value)
   }
 }
 
@@ -564,6 +598,17 @@ function formatSyncTime(ts: number | undefined | null): string {
           >
             <RefreshCw class="w-3.5 h-3.5" />
             <span>立即抓取同步 Cookie</span>
+          </Button>
+
+          <Button
+            v-if="isRunning"
+            variant="secondary"
+            size="sm"
+            title="打开 Google 添加账号页面以登录更多账号"
+            @click="handleAddAccount"
+          >
+            <UserPlus class="w-3.5 h-3.5" />
+            <span>+ 添加其他账号</span>
           </Button>
 
           <label class="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border border-gray-200 bg-white text-xs text-gray-700 select-none cursor-pointer">

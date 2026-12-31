@@ -18,6 +18,7 @@
 
 from __future__ import annotations
 
+import atexit
 import json
 import os
 import threading
@@ -31,12 +32,17 @@ from aistudio_api.infrastructure.utils.logger import get_logger
 
 logger = get_logger("response_cache")
 
+SAVE_DELAY = 1.0
+
 _lock = threading.Lock()
+_write_lock = threading.Lock()
 CACHE_SUFFIX = "-缓存"
 # {model: {"text": str, "finish_reason": str|None, "usage": dict|None,
 #          "entry_id": int|None, "saved_at": float, "armed_at": float|None}}
 _cache: dict[str, dict[str, Any]] = {}
 _loaded = False
+_dirty = False
+_save_timer: threading.Timer | None = None
 
 
 def split_cache_model(model: str) -> tuple[str, bool]:
@@ -81,13 +87,70 @@ def storage_path() -> Path:
     return resolve_data_dir() / "response_cache.json"
 
 
-def _persist() -> None:
+def _snapshot_locked() -> dict[str, dict[str, Any]]:
+    snap: dict[str, dict[str, Any]] = {}
+    for model, item in _cache.items():
+        copied = dict(item)
+        if isinstance(copied.get("usage"), dict):
+            copied["usage"] = dict(copied["usage"])
+        snap[model] = copied
+    return snap
+
+
+def _cancel_timer_locked() -> None:
+    global _save_timer
+    if _save_timer is not None:
+        _save_timer.cancel()
+        _save_timer = None
+
+
+def _persist(snapshot_data: dict[str, dict[str, Any]] | None = None) -> None:
+    global _dirty
     if not enabled():
         return
-    try:
-        atomic_write_json(storage_path(), _cache, compact=True)
-    except Exception as exc:  # noqa: BLE001
-        logger.warning("保存响应缓存失败 (%s): %s", storage_path(), exc)
+    if snapshot_data is None:
+        with _lock:
+            _cancel_timer_locked()
+            snapshot_data = _snapshot_locked()
+            _dirty = False
+    with _write_lock:
+        try:
+            atomic_write_json(storage_path(), snapshot_data, compact=True)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("保存响应缓存失败 (%s): %s", storage_path(), exc)
+
+
+def _schedule_persist() -> None:
+    """防抖落盘：SAVE_DELAY 秒内多次写入合并为一次，到期后在锁外写盘。"""
+    global _save_timer
+    if not enabled():
+        return
+    with _lock:
+        if _save_timer is not None:
+            _save_timer.cancel()
+        timer = threading.Timer(SAVE_DELAY, flush)
+        timer.daemon = True
+        _save_timer = timer
+        timer.start()
+
+
+def flush() -> None:
+    """取消挂起的防抖定时器，并在锁外对当前缓存快照立即落盘。"""
+    global _dirty
+    with _lock:
+        had_timer = _save_timer is not None
+        _cancel_timer_locked()
+        if not enabled():
+            _dirty = False
+            return
+        if not _loaded and not _dirty and not had_timer and not _cache:
+            return
+        snap = _snapshot_locked()
+        _dirty = False
+    _persist(snap)
+
+
+atexit.register(flush)
 
 
 def load() -> int:
@@ -125,6 +188,7 @@ def save(
     entry_id: int | None = None,
 ) -> None:
     """记录某模型最近一次成功响应的正文。"""
+    global _dirty
     if not enabled() or not text:
         return
     key = model or "-"
@@ -139,7 +203,8 @@ def save(
             # 覆盖缓存时保留已有的 arm（用户可能先 arm 再被新响应刷新）
             "armed_at": prev.get("armed_at"),
         }
-        _persist()
+        _dirty = True
+    _schedule_persist()
 
 
 def arm(model: str, entry_id: int | None = None) -> dict[str, Any] | None:
@@ -147,6 +212,7 @@ def arm(model: str, entry_id: int | None = None) -> dict[str, Any] | None:
 
     ``entry_id`` 不为空时，用该记录对应的缓存（仅当它就是这个模型的最新一条）。
     """
+    global _dirty
     key = model or "-"
     with _lock:
         item = _cache.get(key)
@@ -156,28 +222,34 @@ def arm(model: str, entry_id: int | None = None) -> dict[str, Any] | None:
             # 请求的不是最新那条，拒绝（避免误用旧内容）
             return None
         item["armed_at"] = time.time()
-        _persist()
-        return dict(item)
+        _dirty = True
+        out = dict(item)
+    flush()
+    return out
 
 
 def disarm(model: str) -> bool:
+    global _dirty
     key = model or "-"
     with _lock:
         item = _cache.get(key)
         if not item:
             return False
         item["armed_at"] = None
-        _persist()
-        return True
+        _dirty = True
+    flush()
+    return True
 
 
 def clear(model: str | None = None) -> None:
+    global _dirty
     with _lock:
         if model:
             _cache.pop(model, None)
         else:
             _cache.clear()
-        _persist()
+        _dirty = True
+    flush()
 
 
 def _armed(item: dict[str, Any]) -> bool:
@@ -204,6 +276,7 @@ def peek(model: str) -> dict[str, Any] | None:
 
 def take(model: str) -> dict[str, Any] | None:
     """若已 arm 且未过期，返回缓存内容并**解除 arm**（一次性）。"""
+    global _dirty
     if not enabled():
         return None
     key = model or "-"
@@ -212,10 +285,11 @@ def take(model: str) -> dict[str, Any] | None:
         if not item or not _armed(item):
             return None
         item["armed_at"] = None
-        _persist()
+        _dirty = True
         out = dict(item)
         out["armed"] = False
-        return out
+    flush()
+    return out
 
 
 def snapshot() -> list[dict[str, Any]]:

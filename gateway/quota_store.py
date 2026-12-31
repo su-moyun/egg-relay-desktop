@@ -23,6 +23,7 @@
 
 from __future__ import annotations
 
+import atexit
 import hashlib
 import json
 import os
@@ -32,9 +33,14 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
+SAVE_DELAY = 1.0
+
 _LOCK = threading.Lock()
+_WRITE_LOCK = threading.Lock()
 _DATA: dict[str, Any] = {}
 _LOADED = False
+_DIRTY = False
+_SAVE_TIMER: threading.Timer | None = None
 
 UNLIMITED = -1
 _CONFIG_KEY = "__config__"
@@ -384,26 +390,82 @@ def _config() -> dict[str, Any]:
     return cfg
 
 
-def _persist() -> None:
+def _mark_dirty_locked() -> None:
+    global _DIRTY
+    _DIRTY = True
+
+
+def _serialize_locked() -> bytes:
+    return json.dumps(_DATA, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+
+
+def _cancel_timer_locked() -> None:
+    global _SAVE_TIMER
+    if _SAVE_TIMER is not None:
+        _SAVE_TIMER.cancel()
+        _SAVE_TIMER = None
+
+
+def _persist(raw: bytes | None = None) -> None:
+    """将快照原子写入磁盘；未传 raw 时先在锁内准备字节，再在锁外执行磁盘 I/O。"""
+    global _DIRTY
     if not enabled():
         return
-    try:
-        path = storage_path()
-        path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = path.with_suffix(path.suffix + ".tmp")
-        raw = json.dumps(_DATA, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-        fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    if raw is None:
+        with _LOCK:
+            _cancel_timer_locked()
+            raw = _serialize_locked()
+            _DIRTY = False
+    with _WRITE_LOCK:
         try:
-            os.write(fd, raw)
-        finally:
-            os.close(fd)
-        try:
-            os.chmod(tmp, 0o600)
-        except OSError:
+            path = storage_path()
+            path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = path.with_suffix(path.suffix + ".tmp")
+            fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            try:
+                os.write(fd, raw)
+            finally:
+                os.close(fd)
+            try:
+                os.chmod(tmp, 0o600)
+            except OSError:
+                pass
+            os.replace(tmp, path)
+        except Exception:
             pass
-        os.replace(tmp, path)
-    except Exception:
-        pass
+
+
+def _schedule_persist() -> None:
+    """防抖落盘：SAVE_DELAY 秒内多次写入合并为一次，到期后在锁外落盘。"""
+    global _SAVE_TIMER
+    if not enabled():
+        return
+    with _LOCK:
+        if _SAVE_TIMER is not None:
+            _SAVE_TIMER.cancel()
+        timer = threading.Timer(SAVE_DELAY, flush)
+        timer.daemon = True
+        _SAVE_TIMER = timer
+        timer.start()
+
+
+def flush() -> None:
+    """取消挂起的防抖定时器并立即在锁外快照写盘。"""
+    global _DIRTY
+    with _LOCK:
+        had_timer = _SAVE_TIMER is not None
+        _cancel_timer_locked()
+        if not enabled():
+            _DIRTY = False
+            return
+        if not _LOADED and not _DIRTY and not had_timer and not _DATA:
+            return
+        raw = _serialize_locked()
+        _DIRTY = False
+    _persist(raw)
+
+
+atexit.register(flush)
 
 
 def _resolve_effective(
@@ -544,8 +606,10 @@ def set_fixed_domain(patch: dict[str, Any]) -> dict[str, Any]:
         norm = _normalize_fixed_domain(cur)
         cfg["fixed_domain"] = norm
         cfg["updated_at"] = time.time()
-        _persist()
-        return _format_fixed_domain(norm, include_secret=False)
+        _mark_dirty_locked()
+        result = _format_fixed_domain(norm, include_secret=False)
+    flush()
+    return result
 
 
 def clear_fixed_domain() -> dict[str, Any]:
@@ -554,8 +618,10 @@ def clear_fixed_domain() -> dict[str, Any]:
         cfg = _config()
         cfg["fixed_domain"] = _default_fixed_domain()
         cfg["updated_at"] = time.time()
-        _persist()
-        return _format_fixed_domain(cfg["fixed_domain"], include_secret=False)
+        _mark_dirty_locked()
+        result = _format_fixed_domain(cfg["fixed_domain"], include_secret=False)
+    flush()
+    return result
 
 
 def update_fixed_domain_check(check_result: dict[str, Any]) -> dict[str, Any]:
@@ -566,8 +632,10 @@ def update_fixed_domain_check(check_result: dict[str, Any]) -> dict[str, Any]:
         cur["last_check"] = dict(check_result) if isinstance(check_result, dict) else None
         cfg["fixed_domain"] = _normalize_fixed_domain(cur)
         cfg["updated_at"] = time.time()
-        _persist()
-        return _format_fixed_domain(cfg["fixed_domain"], include_secret=False)
+        _mark_dirty_locked()
+        result = _format_fixed_domain(cfg["fixed_domain"], include_secret=False)
+    flush()
+    return result
 
 
 def set_instabox_scheduler(patch: dict[str, Any]) -> dict[str, Any]:
@@ -600,8 +668,10 @@ def set_instabox_scheduler(patch: dict[str, Any]) -> dict[str, Any]:
         cur = _normalize_instabox_scheduler(cur)
         cfg["instabox_scheduler"] = cur
         cfg["updated_at"] = time.time()
-        _persist()
-        return dict(cur)
+        _mark_dirty_locked()
+        result = dict(cur)
+    flush()
+    return result
 
 
 def set_key_rate_defaults(
@@ -622,8 +692,10 @@ def set_key_rate_defaults(
             cur["rate_limit_window"] = max(1, int(rate_limit_window))
         cfg["key_rate_defaults"] = cur
         cfg["updated_at"] = time.time()
-        _persist()
-        return dict(cur)
+        _mark_dirty_locked()
+        result = dict(cur)
+    flush()
+    return result
 
 
 def resolve_key_rate_limits(tok: dict[str, Any] | None) -> dict[str, Any]:
@@ -668,11 +740,13 @@ def set_model_default(model: str, n: int | None) -> dict[str, Any]:
         else:
             cfg["model_defaults"][base] = int(n)
         cfg["updated_at"] = time.time()
-        _persist()
-        return {
+        _mark_dirty_locked()
+        result = {
             "model_defaults": dict(cfg["model_defaults"]),
             "fallback_default": int(cfg["fallback_default"]),
         }
+    flush()
+    return result
 
 
 def _describe_refresh_locked(
@@ -711,14 +785,19 @@ def describe_refresh_state(
     """返回全局或指定密钥当前的配额自动刷新规则与下次刷新时间。"""
     now_ts = time.time() if now is None else float(now)
     kid = key_id(api_key) if api_key else ""
+    dirty = False
     with _LOCK:
         cfg = _config()
         item = None
         if kid:
             item = _slot(kid, key_preview(api_key or ""), now_ts=now_ts)
             if _refresh_slot_if_due(item, cfg, now_ts)[0]:
-                _persist()
-        return _describe_refresh_locked(item, cfg, now_ts)
+                _mark_dirty_locked()
+                dirty = True
+        result = _describe_refresh_locked(item, cfg, now_ts)
+    if dirty:
+        flush()
+    return result
 
 
 def set_refresh_config(
@@ -740,8 +819,10 @@ def set_refresh_config(
                     continue
                 if slot.get("refresh") is None:
                     slot["last_refresh_at"] = now_ts
-        _persist()
-        return _describe_refresh_locked(None, cfg, now_ts)
+        _mark_dirty_locked()
+        result = _describe_refresh_locked(None, cfg, now_ts)
+    flush()
+    return result
 
 
 def set_key_refresh_config(
@@ -764,8 +845,10 @@ def set_key_refresh_config(
                 item["last_refresh_at"] = now_ts
         item["updated_at"] = now_ts
         _refresh_slot_if_due(item, cfg, now_ts)
-        _persist()
-        return _describe_refresh_locked(item, cfg, now_ts)
+        _mark_dirty_locked()
+        result = _describe_refresh_locked(item, cfg, now_ts)
+    flush()
+    return result
 
 
 def sweep_due_refreshes(*, now: float | None = None) -> int:
@@ -781,7 +864,9 @@ def sweep_due_refreshes(*, now: float | None = None) -> int:
             if dirty:
                 reset_count += 1
         if reset_count > 0:
-            _persist()
+            _mark_dirty_locked()
+    if reset_count > 0:
+        flush()
     return reset_count
 
 
@@ -790,11 +875,13 @@ def set_fallback_default(n: int) -> dict[str, Any]:
         cfg = _config()
         cfg["fallback_default"] = int(n)
         cfg["updated_at"] = time.time()
-        _persist()
-        return {
+        _mark_dirty_locked()
+        result = {
             "model_defaults": dict(cfg["model_defaults"]),
             "fallback_default": int(cfg["fallback_default"]),
         }
+    flush()
+    return result
 
 
 # ---------------------------------------------------------------- 单 key 操作
@@ -803,17 +890,19 @@ def set_fallback_default(n: int) -> dict[str, Any]:
 def get(api_key: str, *, now: float | None = None) -> dict[str, Any]:
     kid = key_id(api_key)
     now_ts = time.time() if now is None else float(now)
+    dirty = False
     with _LOCK:
         item = _slot(kid, key_preview(api_key), now_ts=now_ts)
         cfg = _config()
         if _refresh_slot_if_due(item, cfg, now_ts)[0]:
-            _persist()
+            _mark_dirty_locked()
+            dirty = True
         eff_default = (
             int(item["default"])
             if item.get("default") is not None
             else int(cfg["fallback_default"])
         )
-        return {
+        result = {
             "key_id": kid,
             "preview": item.get("preview") or "",
             "default": eff_default,
@@ -821,6 +910,9 @@ def get(api_key: str, *, now: float | None = None) -> dict[str, Any]:
             "used": dict(item["used"]),
             "refresh": _describe_refresh_locked(item, cfg, now_ts),
         }
+    if dirty:
+        flush()
+    return result
 
 
 def set_default(api_key: str, n: int | None, *, now: float | None = None) -> dict[str, Any]:
@@ -831,7 +923,8 @@ def set_default(api_key: str, n: int | None, *, now: float | None = None) -> dic
         item = _slot(kid, key_preview(api_key), now_ts=now_ts)
         item["default"] = None if n is None else int(n)
         item["updated_at"] = now_ts
-        _persist()
+        _mark_dirty_locked()
+    flush()
     return get(api_key, now=now_ts)
 
 
@@ -843,7 +936,8 @@ def set_model(api_key: str, model: str, n: int, *, now: float | None = None) -> 
         item = _slot(kid, key_preview(api_key), now_ts=now_ts)
         item["models"][base] = int(n)
         item["updated_at"] = now_ts
-        _persist()
+        _mark_dirty_locked()
+    flush()
     return get(api_key, now=now_ts)
 
 
@@ -855,7 +949,8 @@ def remove_model(api_key: str, model: str, *, now: float | None = None) -> dict[
         item = _slot(kid, key_preview(api_key), now_ts=now_ts)
         item["models"].pop(base, None)
         item["updated_at"] = now_ts
-        _persist()
+        _mark_dirty_locked()
+    flush()
     return get(api_key, now=now_ts)
 
 
@@ -880,16 +975,20 @@ def check(api_key: str, model: str, *, now: float | None = None) -> tuple[bool, 
     base = _base_model(model)
     kid = key_id(api_key)
     now_ts = time.time() if now is None else float(now)
+    dirty = False
     with _LOCK:
         item = _DATA.get(kid)
         cfg = _config()
         if isinstance(item, dict):
             if _refresh_slot_if_due(item, cfg, now_ts)[0]:
-                _persist()
+                _mark_dirty_locked()
+                dirty = True
             used = int(item.get("used", {}).get(base, 0))
         else:
             used = 0
         q, _ = _resolve_effective(item if isinstance(item, dict) else None, base, cfg)
+    if dirty:
+        flush()
     if q == UNLIMITED:
         return True, used, q
     return used < q, used, q
@@ -907,7 +1006,8 @@ def consume(api_key: str, model: str, *, now: float | None = None) -> None:
         _refresh_slot_if_due(item, cfg, now_ts)
         item["used"][base] = int(item["used"].get(base, 0)) + 1
         item["updated_at"] = now_ts
-        _persist()
+        _mark_dirty_locked()
+    _schedule_persist()
 
 
 def reset(api_key: str, model: str | None = None, *, now: float | None = None) -> dict[str, Any]:
@@ -921,7 +1021,8 @@ def reset(api_key: str, model: str | None = None, *, now: float | None = None) -
             item["used"].clear()
             item["last_refresh_at"] = now_ts
         item["updated_at"] = now_ts
-        _persist()
+        _mark_dirty_locked()
+    flush()
     return get(api_key, now=now_ts)
 
 
@@ -934,6 +1035,7 @@ def migrate_key(
     if not old_kid or not new_kid or old_kid == new_kid:
         return False
     now_ts = time.time()
+    migrated = False
     with _LOCK:
         old_item = _DATA.pop(old_kid, None)
         if isinstance(old_item, dict):
@@ -946,8 +1048,11 @@ def migrate_key(
                 "preview": key_preview(new_api_key),
                 "updated_at": now_ts,
             }
-            _persist()
-            return True
+            _mark_dirty_locked()
+            migrated = True
+    if migrated:
+        flush()
+        return True
     return False
 
 
@@ -956,11 +1061,15 @@ def delete_key(api_key: str) -> bool:
     kid = key_id(api_key)
     if not kid or kid == _CONFIG_KEY:
         return False
+    deleted = False
     with _LOCK:
         removed = _DATA.pop(kid, None)
         if removed is not None:
-            _persist()
-            return True
+            _mark_dirty_locked()
+            deleted = True
+    if deleted:
+        flush()
+        return True
     return False
 
 
@@ -970,11 +1079,13 @@ def summary(
     """给管理界面用：每个模型一行（有效配额 + 来源 + 已用 + 剩余 + 自动刷新规则）。"""
     kid = key_id(api_key)
     now_ts = time.time() if now is None else float(now)
+    dirty = False
     with _LOCK:
         item = _slot(kid, key_preview(api_key), now_ts=now_ts)
         cfg = _config()
         if _refresh_slot_if_due(item, cfg, now_ts)[0]:
-            _persist()
+            _mark_dirty_locked()
+            dirty = True
         refresh_info = _describe_refresh_locked(item, cfg, now_ts)
         item_snap = {
             "default": item.get("default"),
@@ -986,6 +1097,8 @@ def summary(
             "model_defaults": dict(cfg["model_defaults"]),
             "fallback_default": int(cfg["fallback_default"]),
         }
+    if dirty:
+        flush()
 
     models: set[str] = set()
     for m in list(item_snap["models"].keys()) + list(item_snap["used"].keys()):
@@ -1056,6 +1169,8 @@ def list_all_keys(*, now: float | None = None) -> list[dict[str, Any]]:
                 }
             )
         if any_dirty:
-            _persist()
+            _mark_dirty_locked()
+    if any_dirty:
+        flush()
     out.sort(key=lambda x: x["updated_at"], reverse=True)
     return out

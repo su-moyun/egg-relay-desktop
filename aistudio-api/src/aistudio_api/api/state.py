@@ -93,7 +93,9 @@ class RuntimeState:
             return
         stats_path = resolve_stats_file()
         try:
-            payload = {model: asdict(item) for model, item in self.model_stats.items()}
+            payload = {
+                model: asdict(item) for model, item in list(self.model_stats.items())
+            }
             atomic_write_json(stats_path, payload)
             import time
 
@@ -124,7 +126,7 @@ class RuntimeState:
 
         async def _delayed():
             await asyncio.sleep(delay)
-            self.save_stats()
+            await asyncio.to_thread(self.save_stats)
 
         self._save_task = loop.create_task(_delayed())
 

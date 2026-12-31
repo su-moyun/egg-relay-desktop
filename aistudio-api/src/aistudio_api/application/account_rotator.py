@@ -490,7 +490,7 @@ class AccountStats:
             "last_session_expired": self.last_session_expired,
             "daily_date_la": self.daily_date_la,
             "daily_models": {
-                m: m_stats.to_dict() for m, m_stats in self.daily_models.items()
+                m: m_stats.to_dict() for m, m_stats in list(self.daily_models.items())
             },
         }
 
@@ -637,10 +637,10 @@ class AccountRotator:
         state_file = resolve_rotator_state_file()
         try:
             payload: dict[str, object] = {
-                acc_id: stats.to_dict() for acc_id, stats in self._stats.items()
+                acc_id: stats.to_dict() for acc_id, stats in list(self._stats.items())
             }
             # 分模型指针单独存一个保留键，避免和账号 id 混淆
-            payload[CURSOR_STATE_KEY] = dict(self._model_cursor)
+            payload[CURSOR_STATE_KEY] = dict(list(self._model_cursor.items()))
             atomic_write_json(state_file, payload)
             self._last_saved_time = time.time()
         except Exception as e:
@@ -665,7 +665,7 @@ class AccountRotator:
 
         async def _delayed():
             await asyncio.sleep(delay)
-            self.save_state()
+            await asyncio.to_thread(self.save_state)
 
         self._save_task = loop.create_task(_delayed())
 

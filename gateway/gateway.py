@@ -4417,7 +4417,13 @@ function toggleErr(){
   document.getElementById('keySel').onchange = load;
   document.getElementById('modelSel').onchange = load;
   await load();
-  setInterval(load, 5000);
+  setInterval(function(){
+    if (document.hidden) return;
+    load();
+  }, 5000);
+  document.addEventListener('visibilitychange', () => {
+    if (!document.hidden) load();
+  });
 })();
 </script>
 </body>
@@ -6208,6 +6214,7 @@ async def api_token_delete(request: Request, token_id: int) -> Any:
 _MODEL_ERR_THRESHOLD = max(1, int(os.getenv("GATEWAY_MODEL_ERR_THRESHOLD", "3")))
 _MODEL_ERR_WINDOW = max(10.0, float(os.getenv("GATEWAY_MODEL_ERR_WINDOW", "120")))
 _MODEL_COOLDOWN_SEC = max(10.0, float(os.getenv("GATEWAY_MODEL_COOLDOWN_SEC", "300")))
+_MODEL_CIRCUIT_MAX = 256
 _MODEL_CIRCUIT: dict[str, dict[str, Any]] = {}
 
 
@@ -6242,15 +6249,35 @@ def _record_model_error(model: str, status_code: int = 502) -> int:
     if not slot:
         return 0
     now = time.time()
-    st = _MODEL_CIRCUIT.setdefault(slot, {"fails": [], "cooldown_until": 0.0})
+    expired = [
+        k
+        for k, v in _MODEL_CIRCUIT.items()
+        if k != slot
+        and float(v.get("cooldown_until") or 0) <= now
+        and not any(now - t <= _MODEL_ERR_WINDOW for t in (v.get("fails") or ()))
+    ]
+    for k in expired:
+        _MODEL_CIRCUIT.pop(k, None)
+
+    st = _MODEL_CIRCUIT.pop(slot, None) or {"fails": [], "cooldown_until": 0.0}
     fails = [t for t in st.get("fails", []) if now - t <= _MODEL_ERR_WINDOW]
     fails.append(now)
     if len(fails) >= _MODEL_ERR_THRESHOLD:
         st["fails"] = []
         st["cooldown_until"] = now + _MODEL_COOLDOWN_SEC
-        return int(_MODEL_COOLDOWN_SEC)
-    st["fails"] = fails
-    return 0
+        result = int(_MODEL_COOLDOWN_SEC)
+    else:
+        st["fails"] = fails
+        result = 0
+    _MODEL_CIRCUIT[slot] = st
+
+    limit = max(1, int(_MODEL_CIRCUIT_MAX))
+    while len(_MODEL_CIRCUIT) > limit:
+        oldest = next((k for k in _MODEL_CIRCUIT if k != slot), None)
+        if oldest is None:
+            break
+        _MODEL_CIRCUIT.pop(oldest, None)
+    return result
 
 
 def _record_model_success(model: str) -> None:

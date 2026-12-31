@@ -4584,6 +4584,7 @@ class TestUnifiedChineseErrorMessages(unittest.TestCase):
                 ("admin_ui", gateway.admin_ui.ADMIN_HTML),
                 ("login_html", gateway.LOGIN_HTML),
                 ("my_quota_html", gateway.MY_QUOTA_HTML),
+                ("logs_html", gateway.LOGS_HTML),
             ):
                 scripts = _re.findall(r"<script[^>]*>([\s\S]*?)</script>", page_html, _re.IGNORECASE)
                 for idx, script in enumerate(scripts):
@@ -4600,6 +4601,125 @@ class TestUnifiedChineseErrorMessages(unittest.TestCase):
                         0,
                         f"node --check failed for {label}[{idx}]: {proc.stderr or proc.stdout}",
                     )
+
+
+class TestCircuitBoundAndQuotaFlush(unittest.TestCase):
+    """验证 _MODEL_CIRCUIT 过期清理与容量上限、quota_store 防抖落盘与 flush()，以及日志页切后台停轮询。"""
+
+    def test_model_circuit_prunes_expired_and_enforces_max_capacity(self):
+        orig_circuit = dict(gateway._MODEL_CIRCUIT)
+        orig_max = gateway._MODEL_CIRCUIT_MAX
+        try:
+            self.assertEqual(orig_max, 256)
+            gateway._MODEL_CIRCUIT.clear()
+            now = time.time()
+            gateway._MODEL_CIRCUIT["expired-cooldown"] = {
+                "fails": [],
+                "cooldown_until": now - 5.0,
+            }
+            gateway._MODEL_CIRCUIT["expired-fails"] = {
+                "fails": [now - gateway._MODEL_ERR_WINDOW - 10.0],
+                "cooldown_until": 0.0,
+            }
+            gateway._MODEL_CIRCUIT["active-cooldown"] = {
+                "fails": [],
+                "cooldown_until": now + 120.0,
+            }
+            gateway._MODEL_CIRCUIT["active-fail"] = {
+                "fails": [now],
+                "cooldown_until": 0.0,
+            }
+
+            gateway._record_model_error("fresh-model", 502)
+            self.assertNotIn("expired-cooldown", gateway._MODEL_CIRCUIT)
+            self.assertNotIn("expired-fails", gateway._MODEL_CIRCUIT)
+            self.assertIn("active-cooldown", gateway._MODEL_CIRCUIT)
+            self.assertIn("active-fail", gateway._MODEL_CIRCUIT)
+            self.assertIn("fresh-model", gateway._MODEL_CIRCUIT)
+
+            # 容量上限淘汰最旧槽位
+            gateway._MODEL_CIRCUIT.clear()
+            gateway._MODEL_CIRCUIT_MAX = 4
+            for i in range(7):
+                gateway._record_model_error(f"cap-model-{i}", 502)
+            self.assertEqual(len(gateway._MODEL_CIRCUIT), 4)
+            self.assertEqual(
+                list(gateway._MODEL_CIRCUIT.keys()),
+                ["cap-model-3", "cap-model-4", "cap-model-5", "cap-model-6"],
+            )
+        finally:
+            gateway._MODEL_CIRCUIT_MAX = orig_max
+            gateway._MODEL_CIRCUIT.clear()
+            gateway._MODEL_CIRCUIT.update(orig_circuit)
+
+    def test_quota_store_consume_debounced_and_flush_persists(self):
+        qs = gateway.quota_store
+        orig_env_quota = os.environ.get("GATEWAY_QUOTA")
+        orig_env_file = os.environ.get("GATEWAY_QUOTA_FILE")
+        orig_delay = qs.SAVE_DELAY
+        with qs._LOCK:
+            orig_data = json.loads(json.dumps(qs._DATA))
+            orig_loaded = qs._LOADED
+            orig_dirty = qs._DIRTY
+            qs._cancel_timer_locked()
+
+        qfile = _tmp_path("quota_debounce_flush.json")
+        if qfile.exists():
+            qfile.unlink()
+        try:
+            os.environ["GATEWAY_QUOTA"] = "1"
+            os.environ["GATEWAY_QUOTA_FILE"] = str(qfile)
+            qs.SAVE_DELAY = 60.0
+            with qs._LOCK:
+                qs._DATA.clear()
+                qs._LOADED = True
+                qs._DIRTY = False
+
+            test_key = "sk-flush-persist-test-9999"
+            qs.consume(test_key, "gemini-4-argon")
+            qs.consume(test_key, "gemini-4-argon")
+
+            # 防抖期间尚未写盘，但内存计数已生效且挂起 timer
+            self.assertEqual(qs.check(test_key, "gemini-4-argon")[1], 2)
+            self.assertIsNotNone(qs._SAVE_TIMER)
+            self.assertFalse(qfile.exists())
+
+            # flush() 立即取消 timer 并锁外快照写盘
+            qs.flush()
+            self.assertIsNone(qs._SAVE_TIMER)
+            self.assertTrue(qfile.is_file())
+            disk = json.loads(qfile.read_text(encoding="utf-8"))
+            self.assertEqual(disk[qs.key_id(test_key)]["used"]["gemini-4-argon"], 2)
+
+            # 模拟重启重新加载
+            with qs._LOCK:
+                qs._DATA.clear()
+                qs._LOADED = False
+                qs._DIRTY = False
+            self.assertGreaterEqual(qs.load(), 1)
+            self.assertEqual(qs.check(test_key, "gemini-4-argon")[1], 2)
+        finally:
+            qs.SAVE_DELAY = orig_delay
+            with qs._LOCK:
+                qs._cancel_timer_locked()
+                qs._DATA.clear()
+                qs._DATA.update(orig_data)
+                qs._LOADED = orig_loaded
+                qs._DIRTY = orig_dirty
+            if orig_env_quota is None:
+                os.environ.pop("GATEWAY_QUOTA", None)
+            else:
+                os.environ["GATEWAY_QUOTA"] = orig_env_quota
+            if orig_env_file is None:
+                os.environ.pop("GATEWAY_QUOTA_FILE", None)
+            else:
+                os.environ["GATEWAY_QUOTA_FILE"] = orig_env_file
+            if qfile.exists():
+                qfile.unlink()
+
+    def test_logs_html_pauses_polling_when_hidden(self):
+        self.assertIn("if (document.hidden) return;", gateway.LOGS_HTML)
+        self.assertIn("visibilitychange", gateway.LOGS_HTML)
 
 
 if __name__ == "__main__":
