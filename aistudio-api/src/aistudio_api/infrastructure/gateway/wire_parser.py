@@ -13,6 +13,7 @@ import struct
 
 from aistudio_api.domain.errors import TransportError
 from aistudio_api.domain.models import Candidate, GeneratedImage, ModelOutput
+from aistudio_api.infrastructure.gateway.grounding import GroundingAccumulator
 from aistudio_api.infrastructure.gateway.wire_spec import (
     DECISION_USAGE_MODALITY_NAMES,
     WIRE_FINISH_REASON_CONTINUING,
@@ -68,6 +69,7 @@ WIRE_CANDIDATE_CONTENT = 0  # Field 1 [parts, role]
 WIRE_CANDIDATE_FINISH_REASON = 1  # Field 2 finish reason enum code
 WIRE_CANDIDATE_FINISH_MESSAGE = 3  # Field 4 finish message string
 WIRE_CANDIDATE_SAFETY_RATINGS = 4  # Field 5 safety ratings array
+WIRE_CANDIDATE_GROUNDING_METADATA = 7  # Field 8 grounding metadata wire array
 
 # BlockReason -> FinishReason mapping from AI Studio frontend (dOb):
 # 0: UNSPECIFIED -> 0, 1: SAFETY -> 3, 2: OTHER -> 5, 3: BLOCKLIST -> 7, 4: PROHIBITED_CONTENT -> 8, 5: IMAGE_SAFETY -> 11
@@ -819,6 +821,16 @@ def parse_response_chunk(chunk: object) -> Candidate:
             else None
         )
         candidate.safety_ratings = raw_ratings if isinstance(raw_ratings, list) else []
+        raw_grounding = (
+            raw_candidate[WIRE_CANDIDATE_GROUNDING_METADATA]
+            if len(raw_candidate) > WIRE_CANDIDATE_GROUNDING_METADATA
+            else None
+        )
+        if isinstance(raw_grounding, list) and raw_grounding:
+            candidate.raw_grounding = raw_grounding
+            grounding_acc = GroundingAccumulator()
+            grounding_acc.add(raw_grounding)
+            candidate.grounding_metadata = grounding_acc.to_dict()
 
     # Parse PromptFeedback (chunk[1]: [blockReason, safetyRatings, blockReasonMessage])
     if len(chunk) > WIRE_CHUNK_PROMPT_FEEDBACK_INDEX:
@@ -854,6 +866,7 @@ def parse_text_output(raw: str) -> ModelOutput:
         return output
 
     merged = Candidate()
+    grounding_acc = GroundingAccumulator()
     for chunk in chunks:
         usage = parse_chunk_usage(chunk)
         if usage:
@@ -863,6 +876,8 @@ def parse_text_output(raw: str) -> ModelOutput:
             if isinstance(raw_rid, str) and raw_rid:
                 output.response_id = raw_rid
         parsed = parse_response_chunk(chunk)
+        if parsed.raw_grounding:
+            grounding_acc.add(parsed.raw_grounding)
         if parsed.text:
             merged.text += parsed.text
         if parsed.thinking:
@@ -907,6 +922,7 @@ def parse_text_output(raw: str) -> ModelOutput:
             merged.text = cleaned_text
     merged.images = merge_audio_images(merged.images)
     merged.reasoning_images = merge_audio_images(merged.reasoning_images)
+    merged.grounding_metadata = grounding_acc.to_dict()
     output.candidates = [merged]
     return output
 
@@ -1092,6 +1108,7 @@ __all__ = [
     "WIRE_CANDIDATE_CONTENT",
     "WIRE_CANDIDATE_FINISH_MESSAGE",
     "WIRE_CANDIDATE_FINISH_REASON",
+    "WIRE_CANDIDATE_GROUNDING_METADATA",
     "WIRE_CANDIDATE_SAFETY_RATINGS",
     "WIRE_CHUNK_CANDIDATES_INDEX",
     "WIRE_CHUNK_PROMPT_FEEDBACK_INDEX",

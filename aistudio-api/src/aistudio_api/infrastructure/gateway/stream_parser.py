@@ -273,6 +273,8 @@ class IncrementalJSONStreamParser:
                 or candidate.finish_reason is not None
                 or candidate.finish_message
                 or candidate.safety_ratings
+                or candidate.raw_grounding
+                or candidate.grounding_metadata
             ):
                 yield repaired
 

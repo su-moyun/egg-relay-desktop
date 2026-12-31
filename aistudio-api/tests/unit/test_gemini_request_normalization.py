@@ -10,6 +10,13 @@ from aistudio_api.application.chat_service import normalize_gemini_request
 from aistudio_api.infrastructure.gateway.wire_types import AistudioImageOutputMode
 
 
+@pytest.fixture(autouse=True)
+def _disable_panel_thinking_default(monkeypatch):
+    from aistudio_api.application import thinking_settings
+
+    monkeypatch.setattr(thinking_settings, "level_for", lambda _model: "")
+
+
 def test_normalize_gemini_request_exposes_generation_config_overrides():
     req = GeminiGenerateContentRequest(
         contents=[GeminiContent(role="user", parts=[GeminiPart(text="hello")])],
@@ -220,14 +227,8 @@ def test_normalize_gemini_request_thinking_and_reasoning_effort():
     norm_plain = normalize_gemini_request(req_plain, "models/gemini-3.8-flash")
     assert norm_plain.generation_config_overrides == {"temperature": 0.7}
 
-    # 2. Empty thinkingConfig or includeThoughts=False or thinkingBudget=0 -> never forces HIGH
-    for empty_tc in (
-        {},
-        {"includeThoughts": True},
-        {"includeThoughts": False},
-        {"thinkingBudget": 0},
-        {"thinkingLevel": "NONE"},
-    ):
+    # 2. Empty thinkingConfig / includeThoughts=True alone -> nothing injected
+    for empty_tc in ({}, {"includeThoughts": True}):
         req_tc = GeminiGenerateContentRequest.model_validate(
             {
                 "contents": [{"role": "user", "parts": [{"text": "hello"}]}],
@@ -236,6 +237,22 @@ def test_normalize_gemini_request_thinking_and_reasoning_effort():
         )
         norm_tc = normalize_gemini_request(req_tc, "models/gemini-3.8-flash")
         assert norm_tc.generation_config_overrides is None
+
+    # 2b. Explicit disable variants -> [0, 0] / [0] wire encodings
+    expected_wire = {
+        "includeThoughtsFalse": ({"includeThoughts": False}, [0]),
+        "budgetZero": ({"thinkingBudget": 0}, [0, 0]),
+        "levelNone": ({"thinkingLevel": "NONE"}, [0, 0]),
+    }
+    for key, (thinking_cfg, wire) in expected_wire.items():
+        req_tc = GeminiGenerateContentRequest.model_validate(
+            {
+                "contents": [{"role": "user", "parts": [{"text": "hello"}]}],
+                "generationConfig": {"thinkingConfig": thinking_cfg},
+            }
+        )
+        norm_tc = normalize_gemini_request(req_tc, "models/gemini-3.8-flash")
+        assert norm_tc.generation_config_overrides == {"thinking_config": wire}, key
 
     # 3. Positive thinkingBudget -> [1, budget]
     req_budget = GeminiGenerateContentRequest.model_validate(

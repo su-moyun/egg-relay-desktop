@@ -50,6 +50,7 @@ class GeminiCandidateResponse(BaseModel):
     content: GeminiContentResponse
     finishReason: str | None = None
     index: int = 0
+    groundingMetadata: dict[str, object] | None = None
 
 
 class GeminiGenerateContentResponse(BaseModel):

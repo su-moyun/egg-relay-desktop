@@ -5572,6 +5572,9 @@ _SEARCH_TOOL_TYPES = frozenset(
         "google_search",
         "google_search_retrieval",
         "web_search",
+        "web_search_preview",
+        "web_search_preview_2025_03_11",
+        "web_search_20250305",
         "google_search_and_image_search",
         "image_search",
     }

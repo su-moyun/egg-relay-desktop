@@ -29,6 +29,10 @@ from pathlib import Path
 from typing import Any
 
 from aistudio_api.config import DEFAULT_TEXT_MODEL, resolve_data_dir
+from aistudio_api.infrastructure.gateway.grounding import (
+    build_openai_annotations,
+    merge_grounding_metadata,
+)
 from aistudio_api.infrastructure.utils.common import atomic_write_json
 from aistudio_api.infrastructure.utils.logger import get_logger
 
@@ -54,6 +58,9 @@ _BUILTIN_TOOL_TYPES: dict[str, dict[str, Any]] = {
     "web_search": {"googleSearch": {}},
     "google_search_and_image_search": {"googleSearch": {"searchTypes": {"webSearch": {}, "imageSearch": {}}}},
     "image_search": {"googleSearch": {"searchTypes": {"imageSearch": {}}}},
+    "web_search_preview": {"googleSearch": {}},
+    "web_search_preview_2025_03_11": {"googleSearch": {}},
+    "web_search_20250305": {"googleSearch": {}},
     "google_maps": {"googleMaps": {}},
     "url_context": {"urlContext": {}},
     "code_execution": {"codeExecution": {}},
@@ -427,6 +434,185 @@ def _build_gemini_fc_part(
     return part, turn_has_signed_fc
 
 
+_THINKING_LEVEL_MAP: dict[str, str] = {
+    "minimal": "low",
+    "low": "low",
+    "medium": "medium",
+    "high": "high",
+}
+_THINKING_DISABLE_VALUES = frozenset({"none", "off", "disable", "disabled"})
+
+
+def _first_bool(sources: tuple[object, ...], keys: tuple[str, ...]) -> bool | None:
+    for source in sources:
+        if not isinstance(source, dict):
+            continue
+        for key in keys:
+            value = source.get(key)
+            if isinstance(value, bool):
+                return value
+    return None
+
+
+def _first_str(sources: tuple[object, ...], keys: tuple[str, ...]) -> str | None:
+    for source in sources:
+        if not isinstance(source, dict):
+            continue
+        for key in keys:
+            value = source.get(key)
+            if isinstance(value, str) and value.strip():
+                return value
+    return None
+
+
+def _first_int(sources: tuple[object, ...], keys: tuple[str, ...]) -> int | None:
+    for source in sources:
+        if not isinstance(source, dict):
+            continue
+        for key in keys:
+            value = source.get(key)
+            if isinstance(value, int) and not isinstance(value, bool):
+                return value
+    return None
+
+
+def _map_thinking_level(raw: str | None) -> str | None:
+    if not raw:
+        return None
+    return _THINKING_LEVEL_MAP.get(raw.strip().lower())
+
+
+def _extract_openai_thinking_config(
+    body: dict[str, Any],
+) -> tuple[dict[str, Any] | None, bool]:
+    """从 OpenAI 兼容请求中提取思考配置，返回 (Gemini thinkingConfig, 是否隐藏思考)。"""
+    raw_extra = body.get("extra_body")
+    extra: dict[str, Any] = raw_extra if isinstance(raw_extra, dict) else {}
+    raw_google = extra.get("google")
+    google: dict[str, Any] = raw_google if isinstance(raw_google, dict) else {}
+    raw_google_tc = google.get("thinking_config") or google.get("thinkingConfig")
+    google_tc: dict[str, Any] = (
+        raw_google_tc if isinstance(raw_google_tc, dict) else {}
+    )
+
+    raw_thinking_obj = body.get("thinking")
+    if not isinstance(raw_thinking_obj, dict):
+        raw_thinking_obj = extra.get("thinking")
+    thinking_obj: dict[str, Any] = (
+        raw_thinking_obj if isinstance(raw_thinking_obj, dict) else {}
+    )
+
+    raw_type = str(thinking_obj.get("type") or "").strip().lower() if thinking_obj else ""
+
+    sources: tuple[object, ...] = (thinking_obj, body, extra, google_tc)
+    raw_include = _first_bool(
+        sources, ("include_thoughts", "includeThoughts")
+    )
+    raw_level = _first_str(sources, ("thinking_level", "thinkingLevel"))
+    raw_budget = _first_int(
+        sources,
+        ("thinking_budget", "thinkingBudget", "budget_tokens", "budgetTokens"),
+    )
+
+    raw_effort: str | None = None
+    for value in (
+        body.get("reasoning_effort"),
+        extra.get("reasoning_effort"),
+        body.get("reasoning", {}).get("effort")
+        if isinstance(body.get("reasoning"), dict)
+        else None,
+        extra.get("reasoning", {}).get("effort")
+        if isinstance(extra.get("reasoning"), dict)
+        else None,
+        thinking_obj.get("reasoning_effort"),
+        thinking_obj.get("effort"),
+    ):
+        if isinstance(value, str) and value.strip():
+            raw_effort = value.strip()
+            break
+
+    def _explicit_disable() -> tuple[dict[str, Any] | None, bool]:
+        effective_include = raw_include if isinstance(raw_include, bool) else False
+        return (
+            {"includeThoughts": effective_include, "thinkingBudget": 0},
+            not effective_include,
+        )
+
+    if (
+        raw_type == "disabled"
+        or (raw_effort is not None and raw_effort.lower() in _THINKING_DISABLE_VALUES)
+        or (raw_level is not None and raw_level.lower() in _THINKING_DISABLE_VALUES)
+        or (raw_budget == 0 and raw_type != "adaptive")
+    ):
+        return _explicit_disable()
+
+    if raw_type == "enabled":
+        raw_tokens = thinking_obj.get("budget_tokens")
+        if raw_tokens is None:
+            raw_tokens = thinking_obj.get("budgetTokens")
+        tokens = (
+            raw_tokens
+            if isinstance(raw_tokens, int) and not isinstance(raw_tokens, bool)
+            else None
+        )
+        if tokens == 0:
+            return _explicit_disable()
+        if tokens is not None:
+            effective_include = (
+                raw_include if isinstance(raw_include, bool) else True
+            )
+            return (
+                {
+                    "includeThoughts": effective_include,
+                    "thinkingBudget": int(tokens),
+                },
+                not effective_include,
+            )
+        mapped = _map_thinking_level(raw_level) or _map_thinking_level(raw_effort)
+        if mapped is None:
+            mapped = "high"
+        effective_include = raw_include if isinstance(raw_include, bool) else True
+        return (
+            {"includeThoughts": effective_include, "thinkingLevel": mapped},
+            not effective_include,
+        )
+
+    if raw_type == "adaptive":
+        mapped = _map_thinking_level(raw_effort) or "high"
+        effective_include = raw_include if isinstance(raw_include, bool) else True
+        return (
+            {"includeThoughts": effective_include, "thinkingLevel": mapped},
+            not effective_include,
+        )
+
+    if raw_level is not None:
+        mapped = _map_thinking_level(raw_level)
+        if mapped is not None:
+            cfg: dict[str, Any] = {"thinkingLevel": mapped}
+            if isinstance(raw_include, bool):
+                cfg["includeThoughts"] = raw_include
+            return cfg, raw_include is False
+
+    if raw_budget is not None and raw_budget != 0:
+        cfg = {"thinkingBudget": int(raw_budget)}
+        if isinstance(raw_include, bool):
+            cfg["includeThoughts"] = raw_include
+        return cfg, raw_include is False
+
+    if raw_effort is not None:
+        mapped = _map_thinking_level(raw_effort)
+        if mapped is not None:
+            cfg = {"thinkingLevel": mapped}
+            if isinstance(raw_include, bool):
+                cfg["includeThoughts"] = raw_include
+            return cfg, raw_include is False
+
+    if raw_include is False:
+        return {"includeThoughts": False}, True
+
+    return None, False
+
+
 def openai_to_gemini_request(
     body: dict[str, Any],
     *,
@@ -536,16 +722,9 @@ def openai_to_gemini_request(
     elif isinstance(stop, list) and stop:
         gen_config["stopSequences"] = [str(s) for s in stop if str(s)]
 
-    effort = body.get("reasoning_effort")
-    if isinstance(effort, str) and effort.strip():
-        eff = effort.strip().lower()
-        if eff in {"none", "off", "disable", "disabled"}:
-            gen_config["thinkingConfig"] = {"thinkingBudget": 0}
-        else:
-            level = {"minimal": "low", "low": "low", "medium": "medium", "high": "high"}
-            mapped = level.get(eff)
-            if mapped:
-                gen_config["thinkingConfig"] = {"thinkingLevel": mapped}
+    thinking_config, suppress_reasoning = _extract_openai_thinking_config(body)
+    if thinking_config is not None:
+        gen_config["thinkingConfig"] = thinking_config
 
     response_format = body.get("response_format")
     if isinstance(response_format, dict) and response_format.get("type") in {
@@ -563,11 +742,12 @@ def openai_to_gemini_request(
     from aistudio_api.application import search_settings
 
     body = search_settings.strip_search_tools_openai(body, api_key=api_key)
+    has_web_search_options = isinstance(body.get("web_search_options"), dict)
     tools = body.get("tools")
     declared: list[str] = []
-    if isinstance(tools, list) and tools:
-        declarations: list[dict[str, Any]] = []
-        builtin_tools: list[dict[str, Any]] = []
+    declarations: list[dict[str, Any]] = []
+    builtin_tools: list[dict[str, Any]] = []
+    if isinstance(tools, list):
         for tool in tools:
             if not isinstance(tool, dict):
                 continue
@@ -576,7 +756,9 @@ def openai_to_gemini_request(
             # 客户端以为开了搜索，上游根本没收到 tools。
             _t = tool.get("type")
             if isinstance(_t, str) and _t.lower() in _BUILTIN_TOOL_TYPES:
-                builtin_tools.append(_BUILTIN_TOOL_TYPES[_t.lower()])
+                mapped_builtin = _BUILTIN_TOOL_TYPES[_t.lower()]
+                if mapped_builtin not in builtin_tools:
+                    builtin_tools.append(mapped_builtin)
                 continue
             # 也容忍直接把 Gemini 原生结构塞进 OpenAI 请求（有些客户端这么干）
             if any(
@@ -606,7 +788,8 @@ def openai_to_gemini_request(
                 if "googleSearchRetrieval" in _native:
                     _native["googleSearch"] = _native.pop("googleSearchRetrieval")
                 if _native:
-                    builtin_tools.append(_native)
+                    if _native not in builtin_tools:
+                        builtin_tools.append(_native)
                     continue
             fn = tool.get("function") if tool.get("type") == "function" else tool
             if not isinstance(fn, dict) or not isinstance(fn.get("name"), str):
@@ -619,37 +802,46 @@ def openai_to_gemini_request(
                 decl["parameters"] = params
             declarations.append(decl)
             declared.append(fn["name"])
-        merged_tools: list[dict[str, Any]] = []
-        if declarations:
-            merged_tools.append({"functionDeclarations": declarations})
-        merged_tools.extend(builtin_tools)
-        if merged_tools:
-            gemini["tools"] = merged_tools
-            choice = body.get("tool_choice")
+    if has_web_search_options and not any(
+        "googleSearch" in item for item in builtin_tools
+    ):
+        builtin_tools.append({"googleSearch": {}})
+
+    merged_tools: list[dict[str, Any]] = []
+    if declarations:
+        merged_tools.append({"functionDeclarations": declarations})
+    merged_tools.extend(builtin_tools)
+    if merged_tools:
+        gemini["tools"] = merged_tools
+        tool_cfg: dict[str, Any] = {}
+        choice = body.get("tool_choice")
+        if declarations or choice is not None:
             if choice == "none":
-                gemini["toolConfig"] = {
-                    "functionCallingConfig": {"mode": "NONE"}
-                }
+                tool_cfg["functionCallingConfig"] = {"mode": "NONE"}
             elif choice == "required":
-                gemini["toolConfig"] = {"functionCallingConfig": {"mode": "ANY"}}
+                tool_cfg["functionCallingConfig"] = {"mode": "ANY"}
             elif isinstance(choice, dict):
                 fn = choice.get("function") if "function" in choice else choice
                 name = fn.get("name") if isinstance(fn, dict) else None
                 if isinstance(name, str) and name:
-                    gemini["toolConfig"] = {
-                        "functionCallingConfig": {
-                            "mode": "ANY",
-                            "allowedFunctionNames": [name],
-                        }
+                    tool_cfg["functionCallingConfig"] = {
+                        "mode": "ANY",
+                        "allowedFunctionNames": [name],
                     }
                 else:
-                    gemini["toolConfig"] = {
-                        "functionCallingConfig": {"mode": "ANY"}
-                    }
+                    tool_cfg["functionCallingConfig"] = {"mode": "ANY"}
             else:
-                gemini["toolConfig"] = {"functionCallingConfig": {"mode": "AUTO"}}
+                tool_cfg["functionCallingConfig"] = {"mode": "AUTO"}
+        if declarations and builtin_tools:
+            tool_cfg["includeServerSideToolInvocations"] = True
+        if tool_cfg:
+            gemini["toolConfig"] = tool_cfg
 
-    meta = {"declared_tools": declared, "model": model}
+    meta = {
+        "declared_tools": declared,
+        "model": model,
+        "suppress_reasoning": suppress_reasoning,
+    }
     return model, gemini, meta
 
 
@@ -770,8 +962,15 @@ def _block_reason(payload: dict[str, Any]) -> str | None:
     return None
 
 
-def gemini_to_openai(payload: dict[str, Any], model: str) -> dict[str, Any]:
+def gemini_to_openai(
+    payload: dict[str, Any],
+    model: str,
+    *,
+    suppress_reasoning: bool = False,
+) -> dict[str, Any]:
     text, reasoning, calls = _split_parts(payload)
+    if suppress_reasoning:
+        reasoning = ""
     candidates = payload.get("candidates") or [{}]
     finish_raw = candidates[0].get("finishReason") if candidates else None
     finish = "tool_calls" if calls else _FINISH_MAP.get(str(finish_raw or "STOP"), "stop")
@@ -795,6 +994,14 @@ def gemini_to_openai(payload: dict[str, Any], model: str) -> dict[str, Any]:
     if calls:
         message["tool_calls"] = calls
         message["content"] = text or ""
+    candidate0 = candidates[0] if candidates and isinstance(candidates[0], dict) else {}
+    grounding = candidate0.get("groundingMetadata")
+    annotations = build_openai_annotations(
+        grounding if isinstance(grounding, dict) else None,
+        _gemini_parts(payload),
+    )
+    if annotations:
+        message["annotations"] = annotations
     return {
         "id": "chatcmpl-" + uuid.uuid4().hex[:24],
         "object": "chat.completion",
@@ -849,6 +1056,8 @@ def _parse_gemini_sse(raw: str) -> dict[str, Any] | None:
 async def openai_stream(
     gemini_sse: Iterable[str] | AsyncGenerator[str, None],
     model: str,
+    *,
+    suppress_reasoning: bool = False,
 ) -> AsyncGenerator[str, None]:
     """把 Gemini SSE 文本流转成 OpenAI chat.completion.chunk 流。
 
@@ -860,6 +1069,8 @@ async def openai_stream(
     unsigned_tools: list[tuple[str, str]] = []
     pending_stream_sig: str | None = None
     reasoning_buf: list[str] = []
+    visible_text_buf: list[str] = []
+    merged_grounding: dict[str, object] | None = None
     emitted_finish = False
     usage_sent = False
     saw_error = False
@@ -902,13 +1113,22 @@ async def openai_stream(
 
         text, reasoning, calls, call_sigs, trailing_sig = _split_parts_with_signatures(payload)
         if reasoning:
-            reasoning_buf.append(reasoning)
             pending_stream_sig = None
-            yield sse(_chunk(model, {"reasoning_content": reasoning}))
+            if not suppress_reasoning:
+                reasoning_buf.append(reasoning)
+                yield sse(_chunk(model, {"reasoning_content": reasoning}))
         if text:
             produced = True
+            visible_text_buf.append(text)
             pending_stream_sig = None
             yield sse(_chunk(model, {"content": text}))
+        payload_candidates = payload.get("candidates") or []
+        if payload_candidates and isinstance(payload_candidates[0], dict):
+            chunk_grounding = payload_candidates[0].get("groundingMetadata")
+            if isinstance(chunk_grounding, dict):
+                merged_grounding = merge_grounding_metadata(
+                    merged_grounding, chunk_grounding
+                )
         if calls:
             produced = True
             base_idx = len(tool_buffer)
@@ -967,7 +1187,7 @@ async def openai_stream(
 
     if not produced:
         if reasoning_buf:
-            if _thinking_as_content():
+            if not suppress_reasoning and _thinking_as_content():
                 fallback_text = "".join(reasoning_buf)
                 logger.info(
                     "OpenAI 流式仅收到思考内容，按兜底策略转正文输出: model=%s, %d 字",
@@ -995,6 +1215,13 @@ async def openai_stream(
             yield "data: [DONE]\n\n"
             return
 
+    if merged_grounding and visible_text_buf:
+        annotations = build_openai_annotations(
+            merged_grounding,
+            [{"text": "".join(visible_text_buf)}],
+        )
+        if annotations:
+            yield sse(_chunk(model, {"annotations": annotations}))
     if tool_buffer:
         yield sse(_chunk(model, {}, "tool_calls"))
         emitted_finish = True
@@ -1011,4 +1238,3 @@ def _as_text(item: object) -> str:
     if isinstance(item, bytearray):
         return bytes(item).decode("utf-8", "replace")
     return str(item)
-

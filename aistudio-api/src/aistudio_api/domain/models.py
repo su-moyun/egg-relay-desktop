@@ -30,6 +30,8 @@ class Candidate:
     finish_reason: int | None = None
     finish_message: str = ""
     safety_ratings: list[dict[str, object]] = field(default_factory=list)
+    raw_grounding: list[object] | None = None
+    grounding_metadata: dict[str, object] | None = None
 
     @property
     def has_content(self) -> bool:
@@ -77,6 +79,10 @@ class ModelOutput:
     @property
     def sources(self) -> list[dict[str, object]]:
         return self.candidates[0].sources if self.candidates else []
+
+    @property
+    def grounding_metadata(self) -> dict[str, object] | None:
+        return self.candidates[0].grounding_metadata if self.candidates else None
 
     @property
     def code_output(self) -> str:

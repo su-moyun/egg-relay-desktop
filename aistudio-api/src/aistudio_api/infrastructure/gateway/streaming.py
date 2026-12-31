@@ -16,6 +16,7 @@ from aistudio_api.domain.errors import (
     is_login_redirect_payload,
 )
 from aistudio_api.infrastructure.gateway.client import PreparedRequest
+from aistudio_api.infrastructure.gateway.grounding import GroundingAccumulator
 from aistudio_api.infrastructure.gateway.session import GatewaySession
 from aistudio_api.infrastructure.gateway.stream_parser import (
     IncrementalJSONStreamParser,
@@ -69,6 +70,7 @@ class StreamingGateway:
         request_body = request.body
         logger.debug("开始流式解析: model=%s, body_len=%d", model, len(request_body))
         parser = IncrementalJSONStreamParser()
+        grounding_acc = GroundingAccumulator()
         utf8_decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
         latest_usage: dict[str, object] | None = None
         latest_finish_reason: int | None = None
@@ -165,6 +167,10 @@ class StreamingGateway:
                 events.append(("thought_signature", candidate.text_signature))
             if candidate.standalone_signature:
                 events.append(("thought_signature", candidate.standalone_signature))
+            if candidate.raw_grounding:
+                delta = grounding_acc.add(candidate.raw_grounding)
+                if delta:
+                    events.append(("grounding", delta))
             return events
 
         async with aclosing(

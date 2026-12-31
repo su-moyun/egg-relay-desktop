@@ -480,37 +480,47 @@ def _normalize_gemini_thinking_config(
     raw_mode = value.get("mode")
     raw_include = value.get("includeThoughts", value.get("include_thoughts"))
 
+    mode: int | None = None
+    if raw_mode is not None and not isinstance(raw_mode, bool):
+        raw_mode_text = str(raw_mode).strip()
+        if raw_mode_text.lstrip("+-").isdigit():
+            mode = int(raw_mode_text)
+    if mode is None:
+        if raw_include is False:
+            mode = 0
+        elif raw_include is True:
+            mode = 1
+
     if isinstance(raw_level, str) and raw_level.strip().upper() in (
         "NONE",
         "OFF",
         "DISABLE",
         "DISABLED",
     ):
-        return None
-    if (
-        raw_include is False
-        and raw_level is None
-        and raw_budget is None
-        and raw_mode is None
-    ):
-        return None
+        return AistudioThinkingConfig(
+            mode=0 if mode is None else mode, budget=0
+        ).to_wire()
 
     level = _parse_thinking_level(raw_level)
     budget: int | None = None
     if raw_budget is not None and not isinstance(raw_budget, bool):
         budget = int(str(raw_budget))
-        if budget == 0 and level is None and raw_mode is None:
-            return None
 
-    if level is None and budget is None and raw_mode is None:
-        return None
-
-    mode = (
-        int(str(raw_mode))
-        if raw_mode is not None and not isinstance(raw_mode, bool)
-        else 1
-    )
-    return AistudioThinkingConfig(level=level, mode=mode, budget=budget).to_wire()
+    if level is None and budget == 0:
+        return AistudioThinkingConfig(
+            mode=0 if mode is None else mode, budget=0
+        ).to_wire()
+    if level is not None:
+        return AistudioThinkingConfig(
+            level=level, mode=1 if mode is None else mode, budget=None
+        ).to_wire()
+    if budget is not None:
+        return AistudioThinkingConfig(
+            mode=1 if mode is None else mode, budget=budget
+        ).to_wire()
+    if mode == 0:
+        return AistudioThinkingConfig(mode=0).to_wire()
+    return None
 
 
 def _normalize_gemini_image_config(
@@ -1052,8 +1062,11 @@ def normalize_gemini_request(
     effective_effort = (
         generation_config.reasoningEffort if generation_config else None
     ) or req.reasoningEffort
+    has_client_thinking_config = (
+        generation_config is not None and generation_config.thinkingConfig is not None
+    )
     # 客户端没指定时，用面板上配置的全局默认思考强度
-    if effective_effort is None:
+    if effective_effort is None and not has_client_thinking_config:
         try:
             from aistudio_api.application import thinking_settings
 
@@ -1064,15 +1077,13 @@ def normalize_gemini_request(
                 if generation_config_overrides is None:
                     generation_config_overrides = {}
                 generation_config_overrides["thinking_config"] = (
-                    AistudioThinkingConfig(budget=0).to_wire()
+                    AistudioThinkingConfig(mode=0, budget=0).to_wire()
                 )
             elif _lv:
                 effective_effort = _lv
         except Exception:  # noqa: BLE001
             pass
-    if effective_effort is not None and (
-        generation_config is None or generation_config.thinkingConfig is None
-    ):
+    if effective_effort is not None and not has_client_thinking_config:
         level = _parse_thinking_level(effective_effort)
         # MINIMAL 只有部分模型支持，实测 gemini-4-neon 会直接 400
         # （"Thinking level MINIMAL is not supported"）。统一降级到 LOW，
@@ -1084,6 +1095,18 @@ def normalize_gemini_request(
                 generation_config_overrides = {}
             generation_config_overrides["thinking_config"] = AistudioThinkingConfig(
                 level=level, mode=1
+            ).to_wire()
+        elif str(effective_effort).strip().upper() in (
+            "NONE",
+            "OFF",
+            "DISABLE",
+            "DISABLED",
+            "0",
+        ):
+            if generation_config_overrides is None:
+                generation_config_overrides = {}
+            generation_config_overrides["thinking_config"] = AistudioThinkingConfig(
+                mode=0, budget=0
             ).to_wire()
         elif (
             generation_config_overrides is not None

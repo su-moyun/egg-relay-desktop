@@ -528,7 +528,11 @@ async def chat_completions(
                 "上游返回了空回复（没有正文也没有工具调用）。请重试或更换模型。",
                 "empty_response",
             )
-        result = gemini_to_openai(payload, model)
+        result = gemini_to_openai(
+            payload,
+            model,
+            suppress_reasoning=bool(_meta.get("suppress_reasoning")),
+        )
         _content = (result["choices"][0]["message"].get("content") or "")
         _vis, _think, _calls = _split_parts(payload)
         logger.info(
@@ -564,7 +568,11 @@ async def chat_completions(
     if mode == "transport_tool" and transport_name:
         gemini_stream = stream_with_transport_tool(body_iterator, transport_name)
 
-    chunks_gen = openai_stream(gemini_stream, model)
+    chunks_gen = openai_stream(
+        gemini_stream,
+        model,
+        suppress_reasoning=bool(_meta.get("suppress_reasoning")),
+    )
     first_chunk: str | None = None
     pending_first: asyncio.Task[str] | None = None
     preflight_sec = _stream_preflight_seconds()

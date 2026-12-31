@@ -1002,6 +1002,9 @@ async def _do_generate_content(
                             ),
                             finishReason=final_fr,
                             index=0,
+                            groundingMetadata=(
+                                getattr(cand, "grounding_metadata", None)
+                            ),
                         )
                     ],
                     usageMetadata=to_gemini_usage_metadata(output.usage),
@@ -1193,6 +1196,7 @@ def format_sse_event(
         return None
 
     parts: list[dict[str, object]] = []
+    grounding_metadata: dict[str, object] | None = None
     if event_type == "body":
         p: dict[str, object] = {"text": str(text)}
         if thought_signature:
@@ -1223,6 +1227,10 @@ def format_sse_event(
         ]
     elif event_type == "thought_signature":
         parts = [{"thoughtSignature": str(text)}]
+    elif event_type == "grounding":
+        if not isinstance(text, dict) or not text:
+            return None
+        grounding_metadata = text
     else:
         return None
 
@@ -1237,9 +1245,13 @@ def format_sse_event(
         elif existing_signature != thought_signature:
             # 独立签名不能覆盖工具或图片自己的签名，按原顺序保留独立 Part。
             parts.insert(0, {"thoughtSignature": thought_signature})
-    payload: dict[str, object] = {
-        "candidates": [{"content": {"role": "model", "parts": parts}, "index": 0}]
+    candidate: dict[str, object] = {
+        "content": {"role": "model", "parts": parts},
+        "index": 0,
     }
+    if grounding_metadata:
+        candidate["groundingMetadata"] = grounding_metadata
+    payload: dict[str, object] = {"candidates": [candidate]}
     if model_version:
         payload["modelVersion"] = model_version
     if response_id:
