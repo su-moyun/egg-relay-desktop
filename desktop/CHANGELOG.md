@@ -1,5 +1,13 @@
 # Egg Relay Desktop 更新日志
 
+## v1.1.45.15
+
+- **OpenAI 思考控制与禁用思维链兼容**：
+  - 完整支持 `thinking`、`includeThoughts` 与 `reasoning_effort` 参数解析、底层 wire 编码（`[0, 0]` / `[0]`）以及关闭思考时的响应思维链抑制，兼容更多主流 OpenAI 客户端的思考开关配置。
+- **OpenAI 联网搜索与 Grounding 引用解码**：
+  - 支持 OpenAI 协议 `web_search_options` 与 `web_search_preview*` 搜索工具名透传（网关与上游搜索配置同步补齐）；
+  - 新增 `groundingMetadata` → OpenAI `url_citation` `annotations` 解码模块与流式透传支持，联网回答可正确返回来源引用链接。
+
 ## v1.1.45.14
 
 - **内嵌登录支持连续添加多个 Google 账号**：

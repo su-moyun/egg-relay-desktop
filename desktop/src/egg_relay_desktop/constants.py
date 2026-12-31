@@ -11,7 +11,7 @@ from typing import Final
 
 APP_NAME: Final = "Egg Relay"
 APP_SLUG: Final = "egg-relay"
-APP_VERSION: Final = "1.1.45.14"
+APP_VERSION: Final = "1.1.45.15"
 
 # In-app updater defaults (public GitHub Releases)
 UPDATE_REPO: Final = "su-moyun/egg-relay-desktop"
