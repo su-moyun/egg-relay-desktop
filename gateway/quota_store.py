@@ -111,6 +111,7 @@ def _default_key_rate_defaults() -> dict[str, int]:
         "max_concurrency": _env_nonneg_int("GATEWAY_KEY_MAX_CONCURRENCY", 0),
         "rate_limit_count": _env_nonneg_int("GATEWAY_KEY_RATE_LIMIT_COUNT", 0),
         "rate_limit_window": max(1, _env_nonneg_int("GATEWAY_KEY_RATE_LIMIT_WINDOW", 60)),
+        "max_input_tokens": _env_nonneg_int("GATEWAY_KEY_MAX_INPUT_TOKENS", 0),
     }
 
 
@@ -118,7 +119,7 @@ def _normalize_key_rate_defaults(raw: object) -> dict[str, int]:
     base = _default_key_rate_defaults()
     if not isinstance(raw, dict):
         return base
-    for k in ("max_concurrency", "rate_limit_count"):
+    for k in ("max_concurrency", "rate_limit_count", "max_input_tokens"):
         v = raw.get(k)
         if v is not None and not isinstance(v, bool):
             try:
@@ -132,6 +133,48 @@ def _normalize_key_rate_defaults(raw: object) -> dict[str, int]:
         except (ValueError, TypeError):
             pass
     return base
+
+
+_ALIAS_PREFIXES = ("流式扛截断-", "抗截断-")
+_ALIAS_SUFFIXES = ("-缓存", "-cache")
+
+
+def _split_model_affixes(model_name: str) -> tuple[str, str, str]:
+    """拆分模型前缀（抗截断-/流式扛截断-）与后缀（-缓存/-cache），返回 (prefix, base, suffix)。"""
+    raw = str(model_name or "").strip()
+    if not raw or raw == "查询额度":
+        return "", raw, ""
+    prefix = ""
+    rest = raw
+    for p in _ALIAS_PREFIXES:
+        if rest.startswith(p):
+            prefix = p
+            rest = rest[len(p):]
+            break
+    suffix = ""
+    for s in _ALIAS_SUFFIXES:
+        if rest.endswith(s) and len(rest) > len(s):
+            suffix = s
+            rest = rest[:-len(s)]
+            break
+    return prefix, rest, suffix
+
+
+def _normalize_model_aliases(raw: object) -> dict[str, str]:
+    if not isinstance(raw, dict):
+        return {}
+    out: dict[str, str] = {}
+    seen_targets: set[str] = set()
+    for k, v in raw.items():
+        base = _base_model(str(k or "").strip())
+        alias = str(v or "").strip()
+        if not base or not alias or base == "查询额度" or alias == "查询额度" or alias == base:
+            continue
+        if alias in seen_targets:
+            continue
+        seen_targets.add(alias)
+        out[base] = alias
+    return out
 
 
 def _default_instabox_scheduler() -> dict[str, Any]:
@@ -378,6 +421,7 @@ def _config() -> dict[str, Any]:
             "instabox_scheduler": _default_instabox_scheduler(),
             "quota_refresh": _default_quota_refresh(),
             "fixed_domain": _default_fixed_domain(),
+            "model_aliases": {},
             "updated_at": 0,
         }
         _DATA[_CONFIG_KEY] = cfg
@@ -387,6 +431,7 @@ def _config() -> dict[str, Any]:
     cfg["instabox_scheduler"] = _normalize_instabox_scheduler(cfg.get("instabox_scheduler"))
     cfg["quota_refresh"] = _normalize_quota_refresh(cfg.get("quota_refresh"))
     cfg["fixed_domain"] = _normalize_fixed_domain(cfg.get("fixed_domain"))
+    cfg["model_aliases"] = _normalize_model_aliases(cfg.get("model_aliases"))
     return cfg
 
 
@@ -679,8 +724,9 @@ def set_key_rate_defaults(
     max_concurrency: int | None = None,
     rate_limit_count: int | None = None,
     rate_limit_window: int | None = None,
+    max_input_tokens: int | None = None,
 ) -> dict[str, int]:
-    """保存全局默认单 Key 并发与时间窗请求限制。"""
+    """保存全局默认单 Key 并发、时间窗请求频率与单次最大输入 Token 限制。"""
     with _LOCK:
         cfg = _config()
         cur = dict(cfg["key_rate_defaults"])
@@ -690,6 +736,8 @@ def set_key_rate_defaults(
             cur["rate_limit_count"] = max(0, int(rate_limit_count))
         if rate_limit_window is not None:
             cur["rate_limit_window"] = max(1, int(rate_limit_window))
+        if max_input_tokens is not None:
+            cur["max_input_tokens"] = max(0, int(max_input_tokens))
         cfg["key_rate_defaults"] = cur
         cfg["updated_at"] = time.time()
         _mark_dirty_locked()
@@ -704,6 +752,7 @@ def resolve_key_rate_limits(tok: dict[str, Any] | None) -> dict[str, Any]:
     t_conc = tok.get("max_concurrency") if isinstance(tok, dict) else None
     t_cnt = tok.get("rate_limit_count") if isinstance(tok, dict) else None
     t_win = tok.get("rate_limit_window") if isinstance(tok, dict) else None
+    t_in_tok = tok.get("max_input_tokens") if isinstance(tok, dict) else None
 
     if t_conc == -1:
         eff_conc = 0
@@ -719,15 +768,94 @@ def resolve_key_rate_limits(tok: dict[str, Any] | None) -> dict[str, Any]:
     else:
         eff_cnt = int(g["rate_limit_count"])
 
+    if t_in_tok == -1:
+        eff_in_tok = 0
+    elif isinstance(t_in_tok, int) and t_in_tok > 0:
+        eff_in_tok = t_in_tok
+    else:
+        eff_in_tok = int(g.get("max_input_tokens", 0))
+
     eff_win = int(t_win) if isinstance(t_win, int) and t_win > 0 else int(g["rate_limit_window"])
     return {
         "max_concurrency": eff_conc,
         "rate_limit_count": eff_cnt,
         "rate_limit_window": max(1, eff_win),
+        "max_input_tokens": eff_in_tok,
         "custom_max_concurrency": t_conc,
         "custom_rate_limit_count": t_cnt,
         "custom_rate_limit_window": t_win,
+        "custom_max_input_tokens": t_in_tok,
     }
+
+
+def get_model_aliases() -> dict[str, str]:
+    with _LOCK:
+        return dict(_config().get("model_aliases") or {})
+
+
+def set_model_aliases(aliases: dict[str, Any], *, merge: bool = False) -> dict[str, str]:
+    """保存自定义模型显示名映射（真实基础模型名 -> 自定义名）；禁止重名或保留字。"""
+    if not isinstance(aliases, dict):
+        raise ValueError("model_aliases 必须是对象")
+    with _LOCK:
+        cfg = _config()
+        base_map = dict(cfg.get("model_aliases") or {}) if merge else {}
+        for k, v in aliases.items():
+            real_base = _base_model(str(k or "").strip())
+            if not real_base or real_base == "查询额度":
+                continue
+            alias = str(v or "").strip() if v is not None else ""
+            if not alias or alias == real_base:
+                base_map.pop(real_base, None)
+                continue
+            if alias == "查询额度":
+                raise ValueError("不能将模型重命名为系统保留名「查询额度」")
+            if alias.startswith(_ALIAS_PREFIXES) or alias.endswith(_ALIAS_SUFFIXES):
+                raise ValueError(f"自定义名称「{alias}」不能以抗截断-/流式扛截断-开头或以-缓存结尾")
+            base_map[real_base] = alias
+
+        seen: dict[str, str] = {}
+        for real_base, alias in base_map.items():
+            if alias in seen and seen[alias] != real_base:
+                raise ValueError(f"自定义名称「{alias}」重复（与 {seen[alias]} 冲突）")
+            seen[alias] = real_base
+
+        cfg["model_aliases"] = base_map
+        cfg["updated_at"] = time.time()
+        _mark_dirty_locked()
+        result = dict(base_map)
+    flush()
+    return result
+
+
+def apply_model_alias(model_name: str, aliases: dict[str, str] | None = None) -> str:
+    """将真实模型名（含抗截断-/流式扛截断-/-缓存变体）映射为自定义显示名。"""
+    raw = str(model_name or "").strip()
+    if not raw or raw == "查询额度":
+        return raw
+    amap = get_model_aliases() if aliases is None else aliases
+    if not amap:
+        return raw
+    prefix, base, suffix = _split_model_affixes(raw)
+    mapped = amap.get(base)
+    if not mapped:
+        return raw
+    return f"{prefix}{mapped}{suffix}"
+
+
+def resolve_model_alias(model_name: str, aliases: dict[str, str] | None = None) -> str:
+    """将客户端传入的自定义显示名（含前缀/后缀变体）反向还原为真实上游模型名。"""
+    raw = str(model_name or "").strip()
+    if not raw or raw == "查询额度":
+        return raw
+    amap = get_model_aliases() if aliases is None else aliases
+    if not amap:
+        return raw
+    prefix, base, suffix = _split_model_affixes(raw)
+    for real_base, alias in amap.items():
+        if alias == base:
+            return f"{prefix}{real_base}{suffix}"
+    return raw
 
 
 def set_model_default(model: str, n: int | None) -> dict[str, Any]:

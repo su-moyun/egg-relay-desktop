@@ -1224,7 +1224,32 @@ async def list_models(request: Request) -> Response:
             }
         )
 
-    data["data"] = items + extra
+    aliases = quota_store.get_model_aliases()
+    combined = items + extra
+    if aliases:
+        mapped_list: list[dict[str, Any]] = []
+        seen_out: set[str] = set()
+        for m in combined:
+            if not isinstance(m, dict):
+                continue
+            mid = str(m.get("id") or "")
+            disp = quota_store.apply_model_alias(mid, aliases)
+            if disp in seen_out:
+                continue
+            seen_out.add(disp)
+            if disp != mid:
+                nm = dict(m)
+                nm["id"] = disp
+                if nm.get("root"):
+                    nm["root"] = quota_store.apply_model_alias(str(nm["root"]), aliases)
+                if nm.get("parent"):
+                    nm["parent"] = quota_store.apply_model_alias(str(nm["parent"]), aliases)
+                mapped_list.append(nm)
+            else:
+                mapped_list.append(m)
+        combined = mapped_list
+
+    data["data"] = combined
     body = json.dumps(data, ensure_ascii=False).encode("utf-8")
     out_headers = _back_headers(resp)
     out_headers.pop("content-length", None)
@@ -3632,12 +3657,14 @@ async def quota_model_defaults_get(request: Request) -> Response:
     if deny is not None:
         return deny
     cfg = quota_store.get_model_defaults()
+    aliases = quota_store.get_model_aliases()
     rows = []
     for m in await _fetch_known_models():
         custom = cfg["model_defaults"].get(m)
         rows.append(
             {
                 "model": m,
+                "alias": aliases.get(m, ""),
                 "custom": custom,
                 "effective": (custom if custom is not None else cfg["fallback_default"]),
             }
@@ -3646,10 +3673,44 @@ async def quota_model_defaults_get(request: Request) -> Response:
         {
             "success": True,
             "rows": rows,
+            "model_aliases": aliases,
             "fallback_default": cfg["fallback_default"],
             "quota_refresh": quota_store.describe_refresh_state(None),
         }
     )
+
+
+@app.get("/api/model-aliases")
+@app.get("/__gateway/model-aliases")
+async def api_model_aliases_get(request: Request) -> Response:
+    deny = _require_admin_api(request)
+    if deny is not None:
+        return deny
+    return JSONResponse({"success": True, "model_aliases": quota_store.get_model_aliases()})
+
+
+@app.put("/api/model-aliases")
+@app.post("/api/model-aliases")
+@app.post("/__gateway/model-aliases")
+async def api_model_aliases_set(request: Request) -> Response:
+    deny = _require_admin_api(request)
+    if deny is not None:
+        return deny
+    try:
+        body = await request.json()
+    except Exception:
+        return JSONResponse({"success": False, "message": "请求格式错误"}, status_code=400)
+    if not isinstance(body, dict):
+        return JSONResponse({"success": False, "message": "请求格式错误"}, status_code=400)
+    raw_map = body.get("model_aliases") if "model_aliases" in body else body.get("aliases")
+    merge = bool(body.get("merge", False))
+    if raw_map is None:
+        raw_map = {k: v for k, v in body.items() if k not in ("merge",)}
+    try:
+        saved = quota_store.set_model_aliases(raw_map, merge=merge)
+    except ValueError as exc:
+        return JSONResponse({"success": False, "message": str(exc)}, status_code=400)
+    return JSONResponse({"success": True, "model_aliases": saved})
 
 
 @app.post("/__gateway/quota/model-defaults")
@@ -5435,6 +5496,7 @@ async def api_token_create(request: Request) -> Any:
         max_concurrency=body_dict.get("max_concurrency"),
         rate_limit_count=body_dict.get("rate_limit_count"),
         rate_limit_window=body_dict.get("rate_limit_window"),
+        max_input_tokens=body_dict.get("max_input_tokens"),
         model_mode=body_dict.get("model_mode", "all"),
         allowed_models=body_dict.get("allowed_models"),
     )
@@ -5471,6 +5533,8 @@ def _apply_token_settings(token_id: int, body: dict[str, Any]) -> dict[str, Any]
         kwargs["rate_limit_count"] = body.get("rate_limit_count")
     if "rate_limit_window" in body:
         kwargs["rate_limit_window"] = body.get("rate_limit_window")
+    if "max_input_tokens" in body:
+        kwargs["max_input_tokens"] = body.get("max_input_tokens")
     if "model_mode" in body:
         kwargs["model_mode"] = body.get("model_mode")
     if "allowed_models" in body:
@@ -5782,14 +5846,144 @@ async def gateway_token_rate_defaults_set(request: Request) -> Response:
         conc = int(body.get("max_concurrency", 0) or 0) if "max_concurrency" in body else None
         cnt = int(body.get("rate_limit_count", 0) or 0) if "rate_limit_count" in body else None
         win = int(body.get("rate_limit_window", 60) or 60) if "rate_limit_window" in body else None
+        in_tok = int(body.get("max_input_tokens", 0) or 0) if "max_input_tokens" in body else None
     except (ValueError, TypeError):
-        return JSONResponse({"success": False, "message": "并发与限流参数必须是整数"}, status_code=400)
+        return JSONResponse({"success": False, "message": "并发、限流与输入 Token 上限参数必须是整数"}, status_code=400)
     saved = quota_store.set_key_rate_defaults(
         max_concurrency=conc,
         rate_limit_count=cnt,
         rate_limit_window=win,
+        max_input_tokens=in_tok,
     )
     return JSONResponse({"success": True, **saved})
+
+
+def _estimate_text_tokens(text: str) -> float:
+    if not text:
+        return 0.0
+    cjk = 0
+    for ch in text:
+        o = ord(ch)
+        if 0x4E00 <= o <= 0x9FFF or 0x3400 <= o <= 0x4DBF or 0x3000 <= o <= 0x303F or 0xFF00 <= o <= 0xFFEF:
+            cjk += 1
+    other = len(text) - cjk
+    return cjk * 0.7 + other * 0.28
+
+
+def _estimate_value_tokens(val: Any) -> float:
+    if val is None:
+        return 0.0
+    if isinstance(val, str):
+        return _estimate_text_tokens(val)
+    if isinstance(val, list):
+        total = 0.0
+        for item in val:
+            if isinstance(item, dict):
+                t = str(item.get("type") or "").lower()
+                if t in ("image_url", "input_image", "image") or "inlineData" in item or "inline_data" in item:
+                    total += 258.0
+                    continue
+                if isinstance(item.get("text"), str):
+                    total += _estimate_text_tokens(item["text"])
+                    continue
+            total += _estimate_value_tokens(item)
+        return total
+    if isinstance(val, dict):
+        total = 0.0
+        for k, v in val.items():
+            if k in ("data", "b64_json") and isinstance(v, str) and len(v) > 256:
+                total += 258.0
+            else:
+                total += _estimate_value_tokens(v)
+        return total
+    return _estimate_text_tokens(str(val))
+
+
+def _estimate_request_input_tokens(body: bytes) -> int:
+    """毫秒级零依赖估算 OpenAI/Gemini 请求输入 Token 数。"""
+    if not body:
+        return 0
+    try:
+        obj = json.loads(body.decode("utf-8", "ignore"))
+    except Exception:
+        return 0
+    if not isinstance(obj, dict):
+        return 0
+    total = 0.0
+    messages = obj.get("messages")
+    if isinstance(messages, list):
+        for m in messages:
+            total += 4.0
+            if isinstance(m, dict):
+                total += _estimate_value_tokens(m.get("content"))
+                if m.get("tool_calls"):
+                    total += _estimate_value_tokens(m.get("tool_calls"))
+                if m.get("name"):
+                    total += _estimate_text_tokens(str(m.get("name")))
+    contents = obj.get("contents")
+    if isinstance(contents, list):
+        for c in contents:
+            total += 4.0
+            if isinstance(c, dict):
+                total += _estimate_value_tokens(c.get("parts"))
+    for extra_k in ("system", "systemInstruction", "system_instruction", "prompt", "input", "tools"):
+        if extra_k in obj and obj[extra_k]:
+            total += _estimate_value_tokens(obj[extra_k])
+    return int(round(total))
+
+
+def _rewrite_model_in_body(body: bytes, new_model: str) -> bytes:
+    if not body or not new_model:
+        return body
+    try:
+        obj = json.loads(body.decode("utf-8"))
+    except Exception:
+        return body
+    if not isinstance(obj, dict) or obj.get("model") == new_model:
+        return body
+    obj["model"] = new_model
+    return json.dumps(obj, ensure_ascii=False).encode("utf-8")
+
+
+def _rewrite_response_model_json(raw: bytes, display_model: str) -> bytes:
+    if not raw or not display_model:
+        return raw
+    try:
+        obj = json.loads(raw.decode("utf-8"))
+    except Exception:
+        return raw
+    if not isinstance(obj, dict) or "model" not in obj or obj.get("model") == display_model:
+        return raw
+    obj["model"] = display_model
+    return json.dumps(obj, ensure_ascii=False).encode("utf-8")
+
+
+def _rewrite_sse_model_chunk(chunk: bytes, display_model: str) -> bytes:
+    if not chunk or not display_model or b'"model"' not in chunk:
+        return chunk
+    try:
+        text = chunk.decode("utf-8")
+    except Exception:
+        return chunk
+    lines = text.splitlines(keepends=True)
+    changed = False
+    out_lines: list[str] = []
+    for line in lines:
+        if line.startswith("data:"):
+            payload = line[5:].strip()
+            if payload and payload != "[DONE]" and '"model"' in payload:
+                try:
+                    obj = json.loads(payload)
+                    if isinstance(obj, dict) and obj.get("model") and obj.get("model") != display_model:
+                        obj["model"] = display_model
+                        eol = "\r\n" if line.endswith("\r\n") else ("\n" if line.endswith("\n") else "")
+                        out_lines.append("data: " + json.dumps(obj, ensure_ascii=False) + eol)
+                        changed = True
+                        continue
+                except Exception:
+                    pass
+        out_lines.append(line)
+    return "".join(out_lines).encode("utf-8") if changed else chunk
 
 
 _INSTABOX_PROC: subprocess.Popen[bytes] | None = None
@@ -6411,6 +6605,7 @@ $('f').addEventListener('submit', async (e) => {
     const rlParts = [];
     rlParts.push(rl.max_concurrency > 0 ? `并发 ${rl.inflight ?? 0}/${rl.max_concurrency}` : '并发不限');
     if (rl.rate_limit_count > 0) rlParts.push(`${rl.rate_limit_window || 60}s 内限 ${rl.rate_limit_count} 次 (近窗已用 ${rl.recent_requests ?? 0})`);
+    if (rl.max_input_tokens > 0) rlParts.push(`单次输入上限 ${rl.max_input_tokens} tokens`);
     const rf = d.refresh || {};
     const rfText = rf.effective_mode === 'never'
       ? '不自动刷新'
@@ -6431,8 +6626,9 @@ $('f').addEventListener('submit', async (e) => {
             const qText = m.quota === -1 ? '不限' : esc(m.quota ?? 0);
             const rText = m.remaining === -1 ? '不限' : esc(m.remaining ?? 0);
             const avail = m.remaining === -1 || (m.remaining ?? 0) > 0;
+            const dispModel = m.display_model || m.model;
             return `<tr>
-            <td class="mono">${esc(m.model)}</td>
+            <td class="mono">${esc(dispModel)}</td>
             <td>${esc(m.used ?? 0)}</td>
             <td>${qText}</td>
             <td><b>${rText}</b></td>
@@ -6499,9 +6695,12 @@ async def my_quota_api(request: Request) -> Response:
             r for r in (summary.get("rows") or []) if token_store.is_model_allowed(tok, str(r.get("model") or ""))
         ]
     cooldown_enabled = _key_error_cooldown_enabled(tok)
+    aliases = quota_store.get_model_aliases()
     for m in summary.get("rows") or []:
+        mname = str(m.get("model") or "")
+        m["display_model"] = quota_store.apply_model_alias(mname, aliases)
         m["cooldown_remaining"] = (
-            _model_cooldown_remaining(str(m.get("model") or ""))
+            _model_cooldown_remaining(mname)
             if cooldown_enabled
             else 0
         )
@@ -6576,6 +6775,11 @@ async def _serve_quota_query_model(
         if eff_rl["rate_limit_count"] > 0
         else "时间窗频率不限"
     )
+    in_tok_txt = (
+        f" · 单次输入上限 {eff_rl['max_input_tokens']} tokens"
+        if int(eff_rl.get("max_input_tokens") or 0) > 0
+        else ""
+    )
     def_q = summary.get("default", 0)
     def_text = "不限" if def_q == quota_store.UNLIMITED else f"{def_q} 次"
     rf = summary.get("refresh") or {}
@@ -6594,7 +6798,7 @@ async def _serve_quota_query_model(
         f"- 错误过多冷却：{cooldown_flag}",
         f"- 有效期：{exp_line}",
         f"- 额度刷新：{rf_line}",
-        f"- 并发与频率限制：{conc_txt} · {win_txt}",
+        f"- 并发与频率限制：{conc_txt} · {win_txt}{in_tok_txt}",
         f"- 默认每模型上限：{def_text}",
         f"- 累计调用：{st.get('total', 0)} 次（成功 {st.get('ok', 0)} 次，总 Token {st.get('total_tokens', 0)}）",
         "",
@@ -6602,8 +6806,10 @@ async def _serve_quota_query_model(
         "|---|---:|---:|---:|---|",
     ]
     rows = summary.get("rows") or []
+    aliases = quota_store.get_model_aliases()
     for m in rows:
         mname = str(m.get("model") or "")
+        disp_name = quota_store.apply_model_alias(mname, aliases)
         cd = _model_cooldown_remaining(mname) if cooldown_enabled else 0
         q_val = m.get("quota", 0)
         rem_val = m.get("remaining", 0)
@@ -6615,7 +6821,7 @@ async def _serve_quota_query_model(
             status = "可用"
         else:
             status = "已耗尽"
-        lines.append(f"| {mname} | {m.get('used', 0)} | {q_text} | {rem_text} | {status} |")
+        lines.append(f"| {disp_name} | {m.get('used', 0)} | {q_text} | {rem_text} | {status} |")
     if not rows:
         lines.append("| 暂无模型记录 | - | - | - | - |")
     text = "\n".join(lines)
@@ -6861,8 +7067,18 @@ async def proxy(request: Request, path: str) -> Response:
         body = _strip_search_tools_from_body(body)
 
     headers = _upstream_headers(headers)
-    model = _model_of(body) if is_chat else ""
-    req_model = _request_model(normalized, body)
+    requested_model = _model_of(body) if is_chat else ""
+    requested_req_model = _request_model(normalized, body)
+    aliases = quota_store.get_model_aliases()
+    model = quota_store.resolve_model_alias(requested_model, aliases) if requested_model else ""
+    req_model = quota_store.resolve_model_alias(requested_req_model, aliases) if requested_req_model else ""
+    if is_chat and model and model != requested_model:
+        body = _rewrite_model_in_body(body, model)
+    elif not is_chat and req_model and req_model != requested_req_model:
+        if requested_req_model in url:
+            url = url.replace(requested_req_model, req_model, 1)
+        if body:
+            body = _rewrite_model_in_body(body, req_model)
     _t0 = time.time()
     _kid, _kname = _key_label(api_key) if api_key else ("anonymous", "")
 
@@ -6888,6 +7104,34 @@ async def proxy(request: Request, path: str) -> Response:
             error_message=deny_msg,
         )
         return _oa_error(403, deny_msg, "permission_error")
+
+    # ---------- 单次最大输入 Token 限制（拦截在配额与并发占用之前，不消耗上游额度） ----------
+    if (
+        method == "POST"
+        and _verified_tok is not None
+        and body
+        and (is_chat or ":generateContent" in normalized or ":streamGenerateContent" in normalized)
+        and req_model != "查询额度"
+        and _cache_base_model(model or req_model) is None
+    ):
+        eff_in_limit = int(quota_store.resolve_key_rate_limits(_verified_tok).get("max_input_tokens") or 0)
+        if eff_in_limit > 0:
+            est_in = _estimate_request_input_tokens(body)
+            if est_in > eff_in_limit:
+                in_msg = (
+                    f"本次请求输入约 {est_in} tokens，已超过单次上限 {eff_in_limit} tokens，"
+                    "请精简上下文或开启摘要后再试。"
+                )
+                log_store.record(
+                    key_id=_kid,
+                    key_name=_kname,
+                    model=model or req_model,
+                    status=400,
+                    duration_ms=(time.time() - _t0) * 1000,
+                    error_type="input_token_limit_exceeded",
+                    error_message=in_msg,
+                )
+                return _oa_error(400, in_msg, "input_token_limit_exceeded")
 
     # ---------- 非 chat 路径：纯透传（POST 类生成路径同样受单 Key 并发/频率限制保护） ----------
     if not is_chat:
@@ -7030,6 +7274,7 @@ async def proxy(request: Request, path: str) -> Response:
                     method, url, headers, body, api_key, model, _kid, _kname, _t0,
                     error_cooldown=cooldown_enabled,
                     on_finish=key_release,
+                    display_model=(requested_model if requested_model and requested_model != model else ""),
                 ),
                 on_finish=key_release,
                 media_type="text/event-stream",
@@ -7111,6 +7356,8 @@ async def proxy(request: Request, path: str) -> Response:
 
     out_body = resp.content
     usage = _save_from_response(api_key, model, resp, body, is_stream=False, content=out_body)
+    if is_chat and resp.status_code < 400 and requested_model and requested_model != model:
+        out_body = _rewrite_response_model_json(out_body, requested_model)
     if is_chat and resp.status_code >= 400:
         localized = _localize_error(out_body, resp.status_code)
         if localized is not None:
@@ -7302,6 +7549,7 @@ async def _sse_with_ping(
     unwrapper: Any | None = None,
     error_cooldown: bool = True,
     on_finish: Callable[[], None] | None = None,
+    display_model: str = "",
 ):
     """透传上游 SSE，等待期间插心跳；结束后把累计正文存进缓存。
 
@@ -7332,6 +7580,8 @@ async def _sse_with_ping(
                         out = unwrapper.feed(chunk) if unwrapper else chunk
                         if out:
                             collected.extend(out)
+                            if display_model:
+                                out = _rewrite_sse_model_chunk(out, display_model)
                             await queue.put(("data", out))
                 if unwrapper:
                     tail = unwrapper.finish()

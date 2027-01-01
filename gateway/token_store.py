@@ -211,6 +211,7 @@ def _format_token(it: dict[str, Any]) -> dict[str, Any]:
     out["max_concurrency"] = _as_optional_limit(out.get("max_concurrency"))
     out["rate_limit_count"] = _as_optional_limit(out.get("rate_limit_count"))
     out["rate_limit_window"] = _as_optional_int(out.get("rate_limit_window"))
+    out["max_input_tokens"] = _as_optional_limit(out.get("max_input_tokens"))
     out["model_mode"] = normalize_model_mode(out.get("model_mode"))
     out["allowed_models"] = normalize_allowed_models(out.get("allowed_models"))
     last_ref = _as_optional_int(out.get("last_refreshed_at"))
@@ -456,6 +457,7 @@ def create(
     max_concurrency: object = None,
     rate_limit_count: object = None,
     rate_limit_window: object = None,
+    max_input_tokens: object = None,
     model_mode: object = "all",
     allowed_models: object = None,
     now: float | None = None,
@@ -485,6 +487,7 @@ def create(
             "max_concurrency": _as_optional_limit(max_concurrency),
             "rate_limit_count": _as_optional_limit(rate_limit_count),
             "rate_limit_window": _as_optional_int(rate_limit_window),
+            "max_input_tokens": _as_optional_limit(max_input_tokens),
             "model_mode": normalize_model_mode(model_mode),
             "allowed_models": normalize_allowed_models(allowed_models),
         }
@@ -507,6 +510,7 @@ def update(
     max_concurrency: object = _UNSET,
     rate_limit_count: object = _UNSET,
     rate_limit_window: object = _UNSET,
+    max_input_tokens: object = _UNSET,
     model_mode: object = _UNSET,
     allowed_models: object = _UNSET,
     reset_timer: bool = False,
@@ -542,6 +546,8 @@ def update(
                 it["rate_limit_count"] = _as_optional_limit(rate_limit_count)
             if rate_limit_window is not _UNSET:
                 it["rate_limit_window"] = _as_optional_int(rate_limit_window)
+            if max_input_tokens is not _UNSET:
+                it["max_input_tokens"] = _as_optional_limit(max_input_tokens)
             if model_mode is not _UNSET:
                 it["model_mode"] = normalize_model_mode(model_mode)
             if allowed_models is not _UNSET:
@@ -630,6 +636,7 @@ def seed_for_test(
     max_concurrency: int | None = None,
     rate_limit_count: int | None = None,
     rate_limit_window: int | None = None,
+    max_input_tokens: int | None = None,
     model_mode: str = "all",
     allowed_models: list[str] | None = None,
     error_cooldown: bool = True,
@@ -654,6 +661,7 @@ def seed_for_test(
                 it["max_concurrency"] = _as_optional_limit(max_concurrency)
                 it["rate_limit_count"] = _as_optional_limit(rate_limit_count)
                 it["rate_limit_window"] = _as_optional_int(rate_limit_window)
+                it["max_input_tokens"] = _as_optional_limit(max_input_tokens)
                 it["model_mode"] = normalize_model_mode(model_mode)
                 it["allowed_models"] = normalize_allowed_models(allowed_models)
                 it["error_cooldown"] = normalize_error_cooldown(error_cooldown, default=True)
@@ -677,6 +685,7 @@ def seed_for_test(
             "max_concurrency": _as_optional_limit(max_concurrency),
             "rate_limit_count": _as_optional_limit(rate_limit_count),
             "rate_limit_window": _as_optional_int(rate_limit_window),
+            "max_input_tokens": _as_optional_limit(max_input_tokens),
             "model_mode": normalize_model_mode(model_mode),
             "allowed_models": normalize_allowed_models(allowed_models),
         }

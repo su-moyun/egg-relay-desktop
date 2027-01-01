@@ -432,7 +432,7 @@ ADMIN_HTML = r"""<!doctype html>
       </select>
     </div>
     <div class="field-row">
-      <label class="field-lbl">单密钥并发与时间窗限流（留空=跟随全局默认，-1=明确不限）</label>
+      <label class="field-lbl">单密钥并发、频率与单次输入上限（留空=跟随全局默认，-1=明确不限）</label>
       <div class="row" style="gap:8px">
         <div style="flex:1">
           <input id="set-tok-max-conc" type="number" min="-1" placeholder="并发上限（空=全局默认）" style="width:100%" />
@@ -442,6 +442,9 @@ ADMIN_HTML = r"""<!doctype html>
           <span style="font-size:12px;color:var(--muted)">次/</span>
           <input id="set-tok-rate-win" type="number" min="1" placeholder="秒(60)" style="width:50%" />
         </div>
+      </div>
+      <div class="row" style="gap:8px;margin-top:8px">
+        <input id="set-tok-max-in-tok" type="number" min="-1" placeholder="单次输入上限 tokens（空=全局默认，-1=明确不限）" style="width:100%" />
       </div>
     </div>
     <div class="field-row row" style="justify-content:space-between;padding:8px 10px;border:1px solid var(--border);border-radius:10px;background:var(--surface-subtle)">
@@ -563,9 +566,9 @@ ADMIN_HTML = r"""<!doctype html>
   </div>
 </div>
 <div id="quota-defaults-modal" class="modal-mask hidden" role="dialog" aria-modal="true">
-  <div class="modal-box" style="width:min(760px,100%)">
+  <div class="modal-box" style="width:min(880px,100%)">
     <div class="modal-hd">
-      <strong>全局默认配额、自动刷新与流控</strong>
+      <strong>全局默认配额、自动刷新、流控与模型别名</strong>
       <button type="button" class="btn" id="btn-qd-modal-close" style="padding:4px 10px;font-size:12px">关闭</button>
     </div>
     <div class="field-row" style="padding:10px 12px;border:1px solid var(--border);border-radius:10px;background:var(--surface-subtle)">
@@ -596,19 +599,22 @@ ADMIN_HTML = r"""<!doctype html>
       </div>
     </div>
     <div class="field-row" style="padding:10px 12px;border:1px solid var(--border);border-radius:10px;background:var(--surface-subtle)">
-      <div class="row" style="justify-content:space-between">
+      <div class="row" style="justify-content:space-between;gap:8px;flex-wrap:wrap">
         <div>
-          <strong style="font-size:13px">全局新密钥默认并发与时间窗限流</strong>
-          <div style="font-size:12px;color:var(--muted)">单密钥未单独覆盖时生效（0=不限，超限快速 429）</div>
+          <strong style="font-size:13px">全局新密钥默认并发、频率与单次输入上限</strong>
+          <div style="font-size:12px;color:var(--muted)">单密钥未单独覆盖时生效（0=不限；并发/频率超限返回 429，单次输入 token 超限返回 400）</div>
         </div>
-        <div class="row" style="gap:6px">
+        <div class="row" style="gap:6px;flex-wrap:wrap">
           <span style="font-size:12px;color:var(--muted)">并发</span>
-          <input id="def-key-max-conc" type="number" min="0" value="0" style="width:68px" />
+          <input id="def-key-max-conc" type="number" min="0" value="0" style="width:64px" />
           <span style="font-size:12px;color:var(--muted)">窗限</span>
-          <input id="def-key-rate-cnt" type="number" min="0" value="0" style="width:68px" />
+          <input id="def-key-rate-cnt" type="number" min="0" value="0" style="width:64px" />
           <span style="font-size:12px;color:var(--muted)">次/</span>
-          <input id="def-key-rate-win" type="number" min="1" value="60" style="width:68px" />
+          <input id="def-key-rate-win" type="number" min="1" value="60" style="width:64px" />
           <span style="font-size:12px;color:var(--muted)">秒</span>
+          <span style="font-size:12px;color:var(--muted)">输入≤</span>
+          <input id="def-key-max-in-tok" type="number" min="0" value="0" style="width:86px" placeholder="0=不限" title="单次请求最大输入 token 数（0 表示不限）" />
+          <span style="font-size:12px;color:var(--muted)">tokens</span>
           <button type="button" class="btn primary" id="btn-def-key-rates">保存流控</button>
         </div>
       </div>
@@ -1938,6 +1944,9 @@ async function loadTokens() {
     const winTag = eff.rate_limit_count > 0
       ? ` <span class="tag badge-warn">${esc(eff.rate_limit_window || 60)}s内限${esc(eff.rate_limit_count)}次</span>`
       : '';
+    const inTokTag = eff.max_input_tokens > 0
+      ? ` <span class="tag badge-warn" title="单次请求输入 token 上限（超限直接返回 400）">输入≤${esc(eff.max_input_tokens)}</span>`
+      : '';
     const allowedCnt = Array.isArray(t.allowed_models) ? t.allowed_models.length : 0;
     const modelTag = t.model_mode === 'whitelist'
       ? ` <span class="tag ${allowedCnt > 0 ? 'warn' : 'err'}">仅限 ${esc(allowedCnt)} 个模型</span>`
@@ -1952,7 +1961,7 @@ async function loadTokens() {
     <tr>
       <td><b>${esc(t.name)}</b>${purposeHtml}</td>
       <td class="mono">${esc(fullKey)}</td>
-      <td>${expHtml}<div style="margin-top:4px">${concTag}${winTag}${modelTag}${cooldownTag}</div></td>
+      <td>${expHtml}<div style="margin-top:4px">${concTag}${winTag}${inTokTag}${modelTag}${cooldownTag}</div></td>
       <td><span class="tag ${t.status === 1 ? 'ok' : 'err'}">${t.status === 1 ? '启用' : '禁用'}</span></td>
       <td class="row">
         <button class="btn js-copy" data-id="${esc(t.id)}" data-key="${esc(fullKey)}">复制</button>
@@ -2032,10 +2041,11 @@ function buildCopyText() {
     const eff = token.effective_limits || {};
     const concPart = eff.max_concurrency > 0 ? ` · 最大并发: ${eff.max_concurrency}` : '';
     const winPart = eff.rate_limit_count > 0 ? ` · 频率限制: ${eff.rate_limit_window || 60}秒内${eff.rate_limit_count}次` : '';
+    const inTokPart = eff.max_input_tokens > 0 ? ` · 单次输入上限: ${eff.max_input_tokens} tokens` : '';
     const modelPart = token.model_mode === 'whitelist'
       ? ` · 可用模型: 仅限 ${(token.allowed_models || []).length} 个`
       : ' · 可用模型: 全放开';
-    lines.push(`权限与有效期: ${searchStr} · ${cooldownStr}${modelPart} · 有效期: ${expStr}${concPart}${winPart}`);
+    lines.push(`权限与有效期: ${searchStr} · ${cooldownStr}${modelPart} · 有效期: ${expStr}${concPart}${winPart}${inTokPart}`);
   }
   if (includeQuota && quotaSummary) {
     const defVal = quotaSummary.default;
@@ -2164,6 +2174,7 @@ function openTokenSettingsModal(tokenId) {
   if ($('set-tok-max-conc')) $('set-tok-max-conc').value = t.max_concurrency != null ? String(t.max_concurrency) : '';
   if ($('set-tok-rate-cnt')) $('set-tok-rate-cnt').value = t.rate_limit_count != null ? String(t.rate_limit_count) : '';
   if ($('set-tok-rate-win')) $('set-tok-rate-win').value = t.rate_limit_window != null ? String(t.rate_limit_window) : '';
+  if ($('set-tok-max-in-tok')) $('set-tok-max-in-tok').value = t.max_input_tokens != null ? String(t.max_input_tokens) : '';
   if ($('set-tok-models-desc')) {
     const cnt = Array.isArray(t.allowed_models) ? t.allowed_models.length : 0;
     $('set-tok-models-desc').textContent = t.model_mode === 'whitelist' ? `仅限 ${cnt} 个已勾选模型` : '全放开（所有模型均可用）';
@@ -2218,6 +2229,7 @@ $('btn-set-save').addEventListener('click', run(async () => {
     max_concurrency: parseOptLimit('set-tok-max-conc'),
     rate_limit_count: parseOptLimit('set-tok-rate-cnt'),
     rate_limit_window: parseOptLimit('set-tok-rate-win'),
+    max_input_tokens: parseOptLimit('set-tok-max-in-tok'),
   };
   if (!ttlInfo.keep) {
     payload.ttl_seconds = ttlInfo.ttlSeconds;
@@ -2599,29 +2611,35 @@ async function loadModelDefaults() {
     $('def-key-max-conc').value = kr.max_concurrency ?? 0;
     $('def-key-rate-cnt').value = kr.rate_limit_count ?? 0;
     $('def-key-rate-win').value = kr.rate_limit_window ?? 60;
+    if ($('def-key-max-in-tok')) $('def-key-max-in-tok').value = kr.max_input_tokens ?? 0;
   }
   const rows = d.rows || [];
   const fbLabel = d.fallback_default === -1 ? '不限' : esc(d.fallback_default ?? 0);
-  $('qd-models-box').innerHTML = `<table><thead><tr><th>模型</th><th>新密钥默认上限（留空用兜底）</th><th>当前生效</th><th>操作</th></tr></thead><tbody>` +
+  $('qd-models-box').innerHTML = `<table><thead><tr><th>原模型名</th><th>自定义显示名（别名，留空用原名）</th><th>新密钥默认上限</th><th>当前生效</th><th>操作</th></tr></thead><tbody>` +
     (rows.map((r, i) => `
       <tr>
         <td class="mono">${esc(r.model)}</td>
-        <td><input type="number" min="-1" class="js-qd-val" data-idx="${i}" value="${r.custom !== null && r.custom !== undefined ? esc(r.custom) : ''}" placeholder="兜底(${fbLabel})" style="width:120px" /></td>
+        <td><input type="text" class="js-qd-alias" data-idx="${i}" value="${esc(r.alias || '')}" placeholder="留空用原名（同步缓存/抗截断）" style="width:205px" /></td>
+        <td><input type="number" min="-1" class="js-qd-val" data-idx="${i}" value="${r.custom !== null && r.custom !== undefined ? esc(r.custom) : ''}" placeholder="兜底(${fbLabel})" style="width:105px" /></td>
         <td><b>${r.effective === -1 ? '不限' : esc(r.effective ?? 0)}</b></td>
         <td class="row">
           <button class="btn primary js-qd-save" data-idx="${i}">保存</button>
           <button class="btn js-qd-clear" data-idx="${i}">用兜底</button>
         </td>
-      </tr>`).join('') || '<tr><td colspan="4">暂无模型（拉取上游模型后显示）</td></tr>') +
+      </tr>`).join('') || '<tr><td colspan="5">暂无模型（拉取上游模型后显示）</td></tr>') +
     `</tbody></table>`;
   $('qd-models-box').querySelectorAll('.js-qd-save').forEach(btn => {
     const r = rows[Number(btn.dataset.idx)];
     const inp = $('qd-models-box').querySelector(`.js-qd-val[data-idx="${btn.dataset.idx}"]`);
+    const aliasInp = $('qd-models-box').querySelector(`.js-qd-alias[data-idx="${btn.dataset.idx}"]`);
     btn.addEventListener('click', run(async () => {
       const val = inp.value.trim();
+      const aliasVal = aliasInp ? aliasInp.value.trim() : '';
       await api('/__gateway/quota/model-defaults', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({models: {[r.model]: val === '' ? null : Number(val)}})});
+      await api('/__gateway/model-aliases', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({model_aliases: {[r.model]: aliasVal}, merge: true})});
       await loadModelDefaults();
       if ($('quota-modal') && !$('quota-modal').classList.contains('hidden')) await loadQuotaDetail();
+      toast(`已保存 ${r.model} 的默认配额与显示名`, 'ok');
     }));
   });
   $('qd-models-box').querySelectorAll('.js-qd-clear').forEach(btn => {
@@ -2657,16 +2675,17 @@ if ($('btn-def-key-rates')) {
     const conc = Number($('def-key-max-conc').value.trim() || '0');
     const cnt = Number($('def-key-rate-cnt').value.trim() || '0');
     const win = Number($('def-key-rate-win').value.trim() || '60');
-    if (!Number.isInteger(conc) || conc < 0 || !Number.isInteger(cnt) || cnt < 0 || !Number.isInteger(win) || win < 1) {
-      throw new Error('默认并发与次数必须是非负整数，时间窗至少 1 秒');
+    const maxIn = Number(($('def-key-max-in-tok') ? $('def-key-max-in-tok').value.trim() : '') || '0');
+    if (!Number.isInteger(conc) || conc < 0 || !Number.isInteger(cnt) || cnt < 0 || !Number.isInteger(win) || win < 1 || !Number.isInteger(maxIn) || maxIn < 0) {
+      throw new Error('默认并发、次数与单次输入上限必须是非负整数，时间窗至少 1 秒');
     }
     await api('/__gateway/token-rate-defaults', {
       method: 'POST',
       headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify({ max_concurrency: conc, rate_limit_count: cnt, rate_limit_window: win }),
+      body: JSON.stringify({ max_concurrency: conc, rate_limit_count: cnt, rate_limit_window: win, max_input_tokens: maxIn }),
     });
     await Promise.all([loadTokens(), loadModelDefaults()]);
-    toast('已保存全局默认并发与频率限制', 'ok');
+    toast('已保存全局默认流控与单次输入上限', 'ok');
   }));
 }
 

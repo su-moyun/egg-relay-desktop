@@ -4722,5 +4722,313 @@ class TestCircuitBoundAndQuotaFlush(unittest.TestCase):
         self.assertIn("visibilitychange", gateway.LOGS_HTML)
 
 
+class TestMaxInputTokensAndModelAliases(unittest.TestCase):
+    """验证最大单次输入 token 限制与自定义模型显示名（别名）全链路。"""
+
+    def setUp(self):
+        self._orig_client = gateway._client
+        self._orig_models_cache = dict(gateway._MODELS_CACHE)
+        self._orig_circuit = dict(gateway._MODEL_CIRCUIT)
+        self._orig_env_quota = os.environ.get("GATEWAY_QUOTA")
+        self._tok_file = _tmp_path("alias-intok-tokens.json")
+        self._quota_file = _tmp_path("alias-intok-quotas.json")
+        for f in (self._tok_file, self._quota_file):
+            if f.exists():
+                f.unlink()
+        os.environ["GATEWAY_TOKENS_FILE"] = str(self._tok_file)
+        os.environ["GATEWAY_QUOTA_FILE"] = str(self._quota_file)
+        os.environ["GATEWAY_QUOTA"] = "1"
+        gateway.token_store.clear()
+        with gateway.quota_store._LOCK:
+            gateway.quota_store._DATA.clear()
+            gateway.quota_store._LOADED = True
+        gateway._reset_key_limits_for_test()
+        gateway._ADMIN_SESSIONS.clear()
+        gateway._MODEL_CIRCUIT.clear()
+
+    def tearDown(self):
+        gateway.token_store.clear()
+        gateway._reset_key_limits_for_test()
+        gateway._client = self._orig_client
+        gateway._MODELS_CACHE.clear()
+        gateway._MODELS_CACHE.update(self._orig_models_cache)
+        gateway._MODEL_CIRCUIT.clear()
+        gateway._MODEL_CIRCUIT.update(self._orig_circuit)
+        os.environ.pop("GATEWAY_TOKENS_FILE", None)
+        os.environ.pop("GATEWAY_QUOTA_FILE", None)
+        if self._orig_env_quota is None:
+            os.environ.pop("GATEWAY_QUOTA", None)
+        else:
+            os.environ["GATEWAY_QUOTA"] = self._orig_env_quota
+        for f in (self._tok_file, self._quota_file):
+            if f.exists():
+                f.unlink()
+
+    def _admin_client(self) -> TestClient:
+        cli = TestClient(gateway.app, base_url=ADMIN_HOST)
+        gateway._ADMIN_SESSIONS["ut-alias-admin"] = time.time() + 3600
+        cli.cookies.set(gateway._ADMIN_COOKIE, "ut-alias-admin", domain="admin.example.com")
+        return cli
+
+    def test_max_input_tokens_global_override_and_fast_400(self):
+        adm = self._admin_client()
+        # 1. 设置全局默认最大单次输入 50 tokens
+        r_def = adm.post(
+            "/__gateway/token-rate-defaults",
+            json={"max_concurrency": 0, "rate_limit_count": 0, "rate_limit_window": 60, "max_input_tokens": 50},
+        )
+        self.assertEqual(r_def.status_code, 200)
+        self.assertEqual(r_def.json()["max_input_tokens"], 50)
+
+        # 2. 创建 3 个 key：继承全局 / -1 明确不限 / 单独限制为 20
+        r_inh = adm.post("/api/token/", json={"name": "inh-tok"})
+        r_vip = adm.post("/api/token/", json={"name": "vip-tok", "max_input_tokens": -1})
+        r_cap = adm.post("/api/token/", json={"name": "cap-tok", "max_input_tokens": 20})
+        self.assertEqual(r_inh.status_code, 200)
+        self.assertEqual(r_vip.status_code, 200)
+        self.assertEqual(r_cap.status_code, 200)
+
+        items = {x["name"]: x for x in adm.get("/api/token/").json()["data"]["items"]}
+        self.assertEqual(items["inh-tok"]["effective_limits"]["max_input_tokens"], 50)
+        self.assertEqual(items["vip-tok"]["effective_limits"]["max_input_tokens"], 0)
+        self.assertEqual(items["cap-tok"]["effective_limits"]["max_input_tokens"], 20)
+
+        k_cap = "sk-" + items["cap-tok"]["key"]
+        k_vip = "sk-" + items["vip-tok"]["key"]
+        gateway.quota_store.set_model(k_cap, "gemini-4-neon", 10)
+        gateway.quota_store.set_model(k_vip, "gemini-4-neon", 10)
+
+        upstream_calls = []
+
+        class _FakeClient:
+            def build_request(self, method, url, **kwargs):
+                return gateway.httpx.Request(method, url, **kwargs)
+
+            async def get(self, url, **kwargs):
+                return gateway.httpx.Response(200, json={"data": [{"id": "gemini-4-neon"}]})
+
+            async def request(self, method, url, **kwargs):
+                content = kwargs.get("content") or b"{}"
+                body = json.loads(content.decode("utf-8"))
+                upstream_calls.append(body.get("model"))
+                payload = {
+                    "id": "chatcmpl-intok",
+                    "object": "chat.completion",
+                    "model": body.get("model"),
+                    "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}],
+                    "usage": {"prompt_tokens": 5, "completion_tokens": 2, "total_tokens": 7},
+                }
+                return gateway.httpx.Response(200, json=payload)
+
+            async def send(self, req, stream=False):
+                return await self.request(req.method, str(req.url), content=req.content)
+
+        gateway._client = _FakeClient()
+        pub = TestClient(gateway.app, base_url="http://api.example.com")
+
+        # 3. cap-tok 超限请求：快速返回 400，不调用上游、不扣配额、不触发熔断
+        big_text = "这是一段很长的测试上下文内容用于触发单次输入限制。" * 10
+        r_over = pub.post(
+            "/v1/chat/completions",
+            headers={"Authorization": f"Bearer {k_cap}"},
+            json={"model": "gemini-4-neon", "messages": [{"role": "user", "content": big_text}]},
+        )
+        self.assertEqual(r_over.status_code, 400)
+        err = r_over.json()["error"]
+        self.assertEqual(err["type"], "input_token_limit_exceeded")
+        self.assertIn("20", err["message"])
+        self.assertEqual(upstream_calls, [])
+        self.assertEqual(gateway.quota_store.check(k_cap, "gemini-4-neon")[1], 0)
+        self.assertEqual(len(gateway._MODEL_CIRCUIT), 0)
+
+        # 4. vip-tok (-1 不限) 同样大请求可正常通过
+        r_vip_ok = pub.post(
+            "/v1/chat/completions",
+            headers={"Authorization": f"Bearer {k_vip}"},
+            json={"model": "gemini-4-neon", "messages": [{"role": "user", "content": big_text}]},
+        )
+        self.assertEqual(r_vip_ok.status_code, 200)
+        self.assertEqual(upstream_calls, ["gemini-4-neon"])
+
+        # 5. 自助查额度与虚拟模型「查询额度」均展示单次输入上限
+        r_my = pub.post("/__gateway/my-quota", json={"key": k_cap})
+        self.assertEqual(r_my.status_code, 200)
+        self.assertEqual(r_my.json()["rate_limits"]["max_input_tokens"], 20)
+
+        r_q = pub.post(
+            "/v1/chat/completions",
+            headers={"Authorization": f"Bearer {k_cap}"},
+            json={"model": "查询额度", "messages": [{"role": "user", "content": "查一下"}]},
+        )
+        self.assertEqual(r_q.status_code, 200)
+        self.assertIn("单次输入上限 20 tokens", r_q.json()["choices"][0]["message"]["content"])
+
+    def test_model_aliases_crud_models_proxy_and_stream(self):
+        adm = self._admin_client()
+        pub = TestClient(gateway.app, base_url="http://api.example.com")
+
+        # 1. 校验非法别名（冲突、保留名、含修饰词缀）均返回 400
+        self.assertEqual(
+            adm.put("/api/model-aliases", json={"model_aliases": {"gemini-4-neon": "查询额度"}}).status_code,
+            400,
+        )
+        self.assertEqual(
+            adm.put("/api/model-aliases", json={"model_aliases": {"gemini-4-neon": "抗截断-test"}}).status_code,
+            400,
+        )
+        self.assertEqual(
+            adm.put(
+                "/api/model-aliases",
+                json={"model_aliases": {"gemini-4-neon": "same-name", "gemini-4-argon": "same-name"}},
+            ).status_code,
+            400,
+        )
+
+        # 2. 正常保存别名 + merge 更新
+        r_set = adm.put(
+            "/api/model-aliases",
+            json={
+                "model_aliases": {
+                    "gemini-4-neon": "[满血]doubao-seed2.1-pro",
+                    "gemini-4-argon": "[满血]doubao-seed2.1-lite",
+                }
+            },
+        )
+        self.assertEqual(r_set.status_code, 200)
+        self.assertEqual(r_set.json()["model_aliases"]["gemini-4-neon"], "[满血]doubao-seed2.1-pro")
+
+        # 3. 准备仅放行 gemini-4-neon 的白名单 Key
+        tok = gateway.token_store.create(
+            "alias-key",
+            model_mode="whitelist",
+            allowed_models=["gemini-4-neon"],
+        )
+        key = "sk-" + tok["key"]
+        gateway.quota_store.set_model(key, "gemini-4-neon", 5)
+
+        upstream_models = []
+
+        class _FakeAliasClient:
+            async def get(self, url, **kwargs):
+                return gateway.httpx.Response(
+                    200,
+                    json={
+                        "object": "list",
+                        "data": [
+                            {"id": "gemini-4-neon", "object": "model"},
+                            {"id": "gemini-4-argon", "object": "model"},
+                            {"id": "抗截断-gemini-4-neon", "object": "model"},
+                            {"id": "流式扛截断-gemini-4-neon", "object": "model"},
+                        ],
+                    },
+                )
+
+            def build_request(self, method, url, **kwargs):
+                return gateway.httpx.Request(method, url, **kwargs)
+
+            async def request(self, method, url, **kwargs):
+                if str(url).endswith("/v1/models") or "/v1/models" in str(url):
+                    return await self.get(url, **kwargs)
+                content = kwargs.get("content") or b"{}"
+                body = json.loads(content.decode("utf-8"))
+                upstream_models.append(body.get("model"))
+                return gateway.httpx.Response(
+                    200,
+                    json={
+                        "id": "chatcmpl-alias",
+                        "object": "chat.completion",
+                        "model": body.get("model"),
+                        "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}],
+                        "usage": {"prompt_tokens": 3, "completion_tokens": 2, "total_tokens": 5},
+                    },
+                )
+
+            def stream(self, method, url, headers=None, content=None, **kwargs):
+                body = json.loads((content or b"{}").decode("utf-8"))
+                upstream_models.append(body.get("model"))
+                chunks = [
+                    f'data: {json.dumps({"id": "c1", "object": "chat.completion.chunk", "model": body.get("model"), "choices": [{"index": 0, "delta": {"content": "hi"}, "finish_reason": None}]})}\n\n',
+                    "data: [DONE]\n\n",
+                ]
+
+                class _FakeStreamResp:
+                    status_code = 200
+                    headers = {"content-type": "text/event-stream"}
+
+                    async def aiter_bytes(self):
+                        for c in chunks:
+                            yield c.encode("utf-8")
+
+                    async def aread(self):
+                        return b"".join(c.encode("utf-8") for c in chunks)
+
+                class _CM:
+                    async def __aenter__(self):
+                        return _FakeStreamResp()
+
+                    async def __aexit__(self, exc_type, exc, tb):
+                        return False
+
+                return _CM()
+
+            async def send(self, req, stream=False):
+                return await self.request(req.method, str(req.url), content=req.content)
+
+        async def _noop_async():
+            return None
+
+        gateway._client = _FakeAliasClient()
+        gateway._MODELS_CACHE["at"] = 0.0
+
+        # 4. /v1/models 返回重命名后的基础模型 + 缓存 + 抗截断 + 流式扛截断，且白名单仍生效（过滤 argon）
+        r_models = pub.get("/v1/models", headers={"Authorization": f"Bearer {key}"})
+        self.assertEqual(r_models.status_code, 200)
+        ids = [m["id"] for m in r_models.json()["data"]]
+        self.assertIn("[满血]doubao-seed2.1-pro", ids)
+        self.assertIn("[满血]doubao-seed2.1-pro-缓存", ids)
+        self.assertIn("抗截断-[满血]doubao-seed2.1-pro", ids)
+        self.assertIn("流式扛截断-[满血]doubao-seed2.1-pro", ids)
+        self.assertNotIn("[满血]doubao-seed2.1-lite", ids)
+
+        # 5. 非流式请求使用别名：上游收到真实模型，配额扣在真实模型，响应 model 回写为别名
+        r_chat = pub.post(
+            "/v1/chat/completions",
+            headers={"Authorization": f"Bearer {key}"},
+            json={"model": "[满血]doubao-seed2.1-pro", "messages": [{"role": "user", "content": "hello"}]},
+        )
+        self.assertEqual(r_chat.status_code, 200)
+        self.assertEqual(upstream_models[-1], "gemini-4-neon")
+        self.assertEqual(r_chat.json()["model"], "[满血]doubao-seed2.1-pro")
+        self.assertEqual(gateway.quota_store.check(key, "gemini-4-neon")[1], 1)
+
+        # 6. 流式请求使用带前缀的别名：上游收到真实带前缀模型，SSE chunk model 回写为别名
+        r_stream = pub.post(
+            "/v1/chat/completions",
+            headers={"Authorization": f"Bearer {key}"},
+            json={"model": "流式扛截断-[满血]doubao-seed2.1-pro", "stream": True, "messages": [{"role": "user", "content": "hello"}]},
+        )
+        self.assertEqual(r_stream.status_code, 200)
+        self.assertEqual(upstream_models[-1], "流式扛截断-gemini-4-neon")
+        self.assertIn('"model": "流式扛截断-[满血]doubao-seed2.1-pro"', r_stream.text)
+
+        # 7. 白名单拦截未放行的别名模型
+        r_deny = pub.post(
+            "/v1/chat/completions",
+            headers={"Authorization": f"Bearer {key}"},
+            json={"model": "[满血]doubao-seed2.1-lite", "messages": [{"role": "user", "content": "hello"}]},
+        )
+        self.assertEqual(r_deny.status_code, 403)
+
+        # 8. 自助查额度与 UI 控件检查
+        r_my = pub.post("/__gateway/my-quota", json={"key": key})
+        self.assertEqual(r_my.status_code, 200)
+        my_models = {x["model"]: x for x in r_my.json()["rows"]}
+        self.assertEqual(my_models["gemini-4-neon"]["display_model"], "[满血]doubao-seed2.1-pro")
+        admin_html = adm.get("/admin").text
+        self.assertIn("set-tok-max-in-tok", admin_html)
+        self.assertIn("def-key-max-in-tok", admin_html)
+        self.assertIn("js-qd-alias", admin_html)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
