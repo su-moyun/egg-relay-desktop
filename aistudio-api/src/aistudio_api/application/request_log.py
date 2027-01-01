@@ -325,6 +325,7 @@ def record(
     state: str = "done",
     tokens_in: int | None = None,
     tokens_out: int | None = None,
+    tokens_reasoning: int | None = None,
     ttft_ms: float | None = None,
     content_chars: int | None = None,
     has_output: bool | None = None,
@@ -366,6 +367,7 @@ def record(
             "state": state,
             "tokens_in": tokens_in,
             "tokens_out": tokens_out,
+            "tokens_reasoning": tokens_reasoning,
             "ttft_ms": ttft_ms,
             # 正文/提示词字符数：用来区分「上游真没返内容」和「只是 usage 没给」
             "content_chars": content_chars,
@@ -604,33 +606,50 @@ def extract_error_status(text: str) -> int | None:
     return 502
 
 
-def extract_usage(text: str) -> tuple[int | None, int | None]:
-    """从响应文本里抠 (输入 token, 输出 token)。
+def extract_usage_detail(text: str) -> tuple[int | None, int | None, int | None]:
+    """从响应文本里抠 (输入 token, 输出 token, 思考 token)。
 
     兼容两种形状：
       Gemini  ``"usageMetadata":{"promptTokenCount":N,"candidatesTokenCount":M,"thoughtsTokenCount":T}``
-      OpenAI  ``"usage":{"prompt_tokens":N,"completion_tokens":M}``
+      OpenAI  ``"usage":{"prompt_tokens":N,"completion_tokens":M,"completion_tokens_details":{"reasoning_tokens":T}}``
     取最后一次出现（流式里 usage 在尾包）。
+    注意：Gemini 的 candidatesTokenCount 不含 thoughtsTokenCount；OpenAI 的 completion_tokens 已含 reasoning_tokens。
     """
     if not text:
-        return None, None
+        return None, None, None
 
-    prompt = candidates = thoughts = None
+    prompt = candidates = gemini_thoughts = None
     for match in re.finditer(r'"promptTokenCount"\s*:\s*(\d+)', text):
         prompt = int(match.group(1))
     for match in re.finditer(r'"candidatesTokenCount"\s*:\s*(\d+)', text):
         candidates = int(match.group(1))
     for match in re.finditer(r'"thoughtsTokenCount"\s*:\s*(\d+)', text):
-        thoughts = int(match.group(1))
+        gemini_thoughts = int(match.group(1))
 
+    openai_completion = openai_reasoning = None
     if prompt is None:
         for match in re.finditer(r'"prompt_tokens"\s*:\s*(\d+)', text):
             prompt = int(match.group(1))
     if candidates is None:
         for match in re.finditer(r'"completion_tokens"\s*:\s*(\d+)', text):
-            candidates = int(match.group(1))
+            openai_completion = int(match.group(1))
+    if gemini_thoughts is None:
+        for match in re.finditer(r'"reasoning_tokens"\s*:\s*(\d+)', text):
+            openai_reasoning = int(match.group(1))
 
     out: int | None = None
-    if candidates is not None or thoughts is not None:
-        out = (candidates or 0) + (thoughts or 0)
+    if candidates is not None or gemini_thoughts is not None:
+        out = (candidates or 0) + (gemini_thoughts or 0)
+    elif openai_completion is not None:
+        out = openai_completion
+    elif openai_reasoning is not None:
+        out = openai_reasoning
+
+    reasoning = gemini_thoughts if gemini_thoughts is not None else openai_reasoning
+    return prompt, out, reasoning
+
+
+def extract_usage(text: str) -> tuple[int | None, int | None]:
+    """从响应文本里抠 (输入 token, 输出 token)。"""
+    prompt, out, _ = extract_usage_detail(text)
     return prompt, out

@@ -36,6 +36,7 @@ interface RequestEntry {
   state: string
   tokens_in: number | null
   tokens_out: number | null
+  tokens_reasoning?: number | null
   ttft_ms: number | null
 }
 
@@ -312,9 +313,27 @@ const currentCycleKey = computed(() =>
   stats.value.current_cycle || cycleKeyFromDate(new Date(), resetHour.value),
 )
 
+function matchesStatusAndSource(e: RequestEntry): boolean {
+  if (statusFilter.value === 'ok' && !e.ok) return false
+  if (statusFilter.value === 'bad' && e.ok) return false
+  if (sourceFilter.value !== 'all' && (e.source || '本地直连') !== sourceFilter.value) return false
+  return true
+}
+
+const cycleFilterBaseEntries = computed(() =>
+  entries.value.filter((e) => {
+    if (modelFilter.value !== 'all' && baseModel(e.model) !== modelFilter.value) return false
+    return matchesStatusAndSource(e)
+  }),
+)
+
 const cycleOptions = computed(() => {
   const counts = new Map<string, number>()
   for (const e of entries.value) {
+    const k = entryCycleKey(e)
+    if (k && !counts.has(k)) counts.set(k, 0)
+  }
+  for (const e of cycleFilterBaseEntries.value) {
     const k = entryCycleKey(e)
     if (!k) continue
     counts.set(k, (counts.get(k) || 0) + 1)
@@ -375,13 +394,20 @@ const canStepNextCycle = computed(() => {
   return idx > 0
 })
 
+const modelFilterBaseEntries = computed(() =>
+  cycleEntries.value.filter((e) => matchesStatusAndSource(e)),
+)
+
 const models = computed(() => {
-  // 按**真实模型名**聚合：抗截断-/续写- 只是同一次上游调用的不同包装方式，
-  // 展示时合并成一行，避免下拉里出现一堆同模型的不同前缀。
+  // 按**真实模型名**聚合：抗截断-/流式扛截断-/-缓存等包装变体统一归到真实模型下，
+  // 且数量与左侧日期/状态/来源筛选联动。
   const seen = new Map<string, number>()
-  for (const e of cycleEntries.value) {
+  for (const e of modelFilterBaseEntries.value) {
     const key = baseModel(e.model)
     seen.set(key, (seen.get(key) || 0) + 1)
+  }
+  if (modelFilter.value !== 'all' && !seen.has(modelFilter.value)) {
+    seen.set(modelFilter.value, 0)
   }
   return [...seen.entries()]
     .sort((a, b) => b[1] - a[1])
@@ -513,15 +539,17 @@ async function copyText(text: string) {
   }
 }
 
-/** 去掉抗截断相关前缀，缓存和号池都按真实模型名对齐 */
+/** 去掉抗截断/流式扛截断/缓存等包装前后缀，下拉筛选、汇总、缓存和号池均按实际底层模型对齐 */
 function baseModel(model: string): string {
-  return model
-    .replace(/^抗截断-/, '')
-    .replace(/^续写-/, '')
-    .replace(/^antitrunc-/, '')
-    .replace(/^anti-truncation-/, '')
-    .replace(/^continuation-/, '')
-    .replace(/^continue-/, '')
+  let s = String(model || '').trim()
+  const prefixRe = /^(?:流式扛截断-|流式抗截断-|扛截断-|抗截断-|续写-|stream-antitrunc-|stream-anti-truncation-|antitrunc-|anti-truncation-|continuation-|continue-|models\/)/i
+  const suffixRe = /(?:-缓存|-cache)$/i
+  while (true) {
+    const next = s.replace(prefixRe, '').replace(suffixRe, '')
+    if (next === s) break
+    s = next
+  }
+  return s
 }
 
 async function armCache(model: string) {
@@ -986,14 +1014,14 @@ const tokenTotals = computed(() => {
             class="text-xs px-2.5 py-1.5 rounded-lg border border-gray-200 bg-white text-gray-700 cursor-pointer"
             :title="'按每天 ' + pad2(resetHour) + ':00 分界查看'"
           >
-            <option value="all">全部日期 ({{ entries.length }})</option>
+            <option value="all">全部日期 ({{ cycleFilterBaseEntries.length }})</option>
             <option v-for="opt in cycleOptions" :key="opt.key" :value="opt.key">{{ opt.label }}</option>
           </select>
           <select
             v-model="modelFilter"
             class="text-xs px-2.5 py-1.5 rounded-lg border border-gray-200 bg-white text-gray-700 cursor-pointer"
           >
-            <option value="all">全部模型</option>
+            <option value="all">全部模型 ({{ modelFilterBaseEntries.length }})</option>
             <option v-for="m in models" :key="m.name" :value="m.name">{{ m.name }} ({{ m.count }})</option>
           </select>
           <div class="flex rounded-lg overflow-hidden border border-gray-200">
@@ -1117,7 +1145,14 @@ const tokenTotals = computed(() => {
                 <td class="px-3 py-2.5 text-right tabular-nums text-gray-700 whitespace-nowrap">{{ fmtDur(e.duration_ms) }}</td>
                 <td class="px-3 py-2.5 text-right tabular-nums text-blue-600 whitespace-nowrap">{{ fmtDur(e.ttft_ms) }}</td>
                 <td class="px-3 py-2.5 text-right tabular-nums text-fuchsia-600 whitespace-nowrap">{{ fmtNum(e.tokens_in) }}</td>
-                <td class="px-3 py-2.5 text-right tabular-nums text-emerald-600 whitespace-nowrap">{{ fmtNum(e.tokens_out) }}</td>
+                <td class="px-3 py-2.5 text-right tabular-nums text-emerald-600 whitespace-nowrap">
+                  <span>{{ fmtNum(e.tokens_out) }}</span>
+                  <span
+                    v-if="e.tokens_reasoning != null && e.tokens_reasoning > 0"
+                    class="ml-1 text-[10px] px-1 py-0.5 rounded bg-violet-50 text-violet-600 font-medium"
+                    :title="`其中思考 Token: ${fmtNum(e.tokens_reasoning)}`"
+                  >思 {{ fmtNum(e.tokens_reasoning) }}</span>
+                </td>
                 <td class="px-3 py-2.5 text-xs text-gray-500 whitespace-nowrap">
                   <button
                     v-if="!isRevealed(e.id)"
@@ -1146,6 +1181,20 @@ const tokenTotals = computed(() => {
                     <div><span class="text-gray-400">方法</span><div class="font-mono text-gray-800">{{ e.method }}</div></div>
                     <div><span class="text-gray-400">流式</span><div class="text-gray-800">{{ e.stream ? '是' : '否' }}</div></div>
                     <div><span class="text-gray-400">状态</span><div class="text-gray-800">{{ e.status }} {{ e.ok ? '(成功)' : '(失败)' }}</div></div>
+                    <div><span class="text-gray-400">提示输入</span><div class="font-mono text-fuchsia-600 tabular-nums">{{ fmtNum(e.tokens_in) }}</div></div>
+                    <div>
+                      <span class="text-gray-400">输出正文</span>
+                      <div class="font-mono text-emerald-600 tabular-nums">
+                        {{ e.tokens_out != null ? fmtNum(Math.max(0, e.tokens_out - (e.tokens_reasoning || 0))) : '-' }}
+                      </div>
+                    </div>
+                    <div>
+                      <span class="text-gray-400">思考 Token</span>
+                      <div class="font-mono text-violet-600 tabular-nums font-medium">
+                        {{ e.tokens_reasoning != null ? fmtNum(e.tokens_reasoning) : '-' }}
+                      </div>
+                    </div>
+                    <div><span class="text-gray-400">输出合计</span><div class="font-mono text-gray-800 tabular-nums">{{ fmtNum(e.tokens_out) }}</div></div>
                     <div class="col-span-2 sm:col-span-4">
                       <span class="text-gray-400">模型</span>
                       <div class="flex items-center gap-2 flex-wrap mt-0.5">

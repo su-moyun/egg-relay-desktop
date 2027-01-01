@@ -928,7 +928,7 @@ def _split_parts(
     return text, reasoning, calls
 
 
-def _usage_openai(payload: dict[str, Any]) -> dict[str, int]:
+def _usage_openai(payload: dict[str, Any]) -> dict[str, Any]:
     usage = payload.get("usageMetadata")
     if not isinstance(usage, dict):
         return {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
@@ -938,11 +938,14 @@ def _usage_openai(payload: dict[str, Any]) -> dict[str, int]:
     completion = candidates + thoughts
     # 上游 totalTokenCount 不含思考 token，直接用会出现 total < completion，
     # 客户端算账会错，这里按 OpenAI 语义重算。
-    return {
+    result: dict[str, Any] = {
         "prompt_tokens": prompt,
         "completion_tokens": completion,
         "total_tokens": prompt + completion,
     }
+    if thoughts > 0:
+        result["completion_tokens_details"] = {"reasoning_tokens": thoughts}
+    return result
 
 
 def _thinking_as_content() -> bool:

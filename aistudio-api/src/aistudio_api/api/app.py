@@ -965,6 +965,7 @@ async def logging_and_dump_middleware(request, call_next):
         _err_detail: str | None = None
         _tok_in: int | None = None
         _tok_out: int | None = None
+        _tok_reasoning: int | None = None
         _body_text: str = ""
 
         if not is_streaming_resp:
@@ -982,7 +983,7 @@ async def logging_and_dump_middleware(request, call_next):
                 response.body_iterator = _replay_error_body()
                 _err_text = _raw.decode("utf-8", "replace")
                 _buffered_resp_text = _err_text
-                _tok_in, _tok_out = request_log.extract_usage(_err_text)
+                _tok_in, _tok_out, _tok_reasoning = request_log.extract_usage_detail(_err_text)
                 _body_err, _body_blob = request_log.extract_error_info(_err_text)
                 if _body_err:
                     _err_msg = _body_err
@@ -1011,6 +1012,7 @@ async def logging_and_dump_middleware(request, call_next):
             state="streaming" if is_streaming_resp else "done",
             tokens_in=_tok_in,
             tokens_out=_tok_out,
+            tokens_reasoning=_tok_reasoning,
             prompt_chars=_prompt_chars,
             user_agent=_ua,
             source=_req_source,
@@ -1085,7 +1087,7 @@ async def logging_and_dump_middleware(request, call_next):
                     raise
                 finally:
                     _tail_text = _usage_tail.decode("utf-8", "replace")
-                    _tok_i, _tok_o = request_log.extract_usage(_tail_text)
+                    _tok_i, _tok_o, _tok_r = request_log.extract_usage_detail(_tail_text)
                     _frame_err, _frame_blob = request_log.extract_error_info(_tail_text)
                     _final_err = _failed or _frame_err
                     _final_detail = _frame_blob
@@ -1134,6 +1136,7 @@ async def logging_and_dump_middleware(request, call_next):
                         "ttft_ms": _ttft_ms,
                         "tokens_in": _tok_i,
                         "tokens_out": _tok_o,
+                        "tokens_reasoning": _tok_r,
                         "content_chars": _stream_chars,
                         "has_output": _stream_has_output,
                         "finish_reason": _cache_finish,
