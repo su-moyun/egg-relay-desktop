@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "egg-relay-desktop"
-version = "1.1.45.15"
+version = "1.1.45.16"
 description = "Egg Relay desktop launcher, process supervisor and local diagnostics backend"
 requires-python = ">=3.11"
 dependencies = [
