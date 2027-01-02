@@ -205,6 +205,12 @@ async function loadData() {
 onMounted(loadData)
 usePolling(loadData, 8000)
 
+const browserNeedsSetup = computed(() => {
+  const s = browserStatus.value
+  if (!s || !s.available || s.desktop_managed) return false
+  return !s.profile_exists && !s.last_sync_at && !(s.cookie_count && s.cookie_count > 0)
+})
+
 const browserBadge = computed<{ label: string; cls: string; dot: string }>(() => {
   const s = browserStatus.value
   if (!s || !s.available) {
@@ -221,22 +227,29 @@ const browserBadge = computed<{ label: string; cls: string; dot: string }>(() =>
       dot: 'bg-amber-500',
     }
   }
+  if (browserNeedsSetup.value) {
+    return {
+      label: s.keepalive_enabled ? '尚未登录（保活未生效）' : '尚未登录',
+      cls: 'bg-amber-50 text-amber-800 border-amber-200',
+      dot: 'bg-amber-500',
+    }
+  }
   if (s.keepalive_enabled) {
     return {
-      label: '已启用保活',
+      label: '保活生效中',
       cls: 'bg-emerald-50 text-emerald-700 border-emerald-200',
       dot: 'bg-emerald-500',
     }
   }
   return {
-    label: '未配置',
+    label: '已登录（保活已关）',
     cls: 'bg-gray-50 text-gray-600 border-gray-200',
     dot: 'bg-gray-400',
   }
 })
 
 const browserIntervalOptions = computed<number[]>(() => {
-  const base = [60, 90, 120]
+  const base = [30, 45, 60, 90, 120]
   const cur = browserStatus.value?.keepalive_interval_minutes
   if (cur && !base.includes(cur)) {
     return [...base, cur].sort((a, b) => a - b)
@@ -555,14 +568,32 @@ async function handleDeletePreset(presetId: string, name: string) {
             </div>
           </div>
           <Button
-            variant="secondary"
+            :variant="browserNeedsSetup ? 'primary' : 'secondary'"
             size="sm"
             class="shrink-0"
             @click="browserModalOpen = true"
           >
             <Monitor class="w-3.5 h-3.5" />
-            <span>打开内置浏览器</span>
+            <span>{{ browserNeedsSetup ? '立即登录并启用保活' : '打开内置浏览器' }}</span>
           </Button>
+        </div>
+
+        <!-- 未在内置浏览器登录时的醒目引导条 -->
+        <div
+          v-if="browserNeedsSetup"
+          class="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 px-3.5 py-2.5 bg-amber-50 border-b border-amber-200/80 text-xs text-amber-900"
+        >
+          <div class="leading-relaxed">
+            <strong>⚠ 后台自动保活尚未生效：</strong>当前内置浏览器中还没有登录过任何 Google 账号（仅通过「导入 Cookies」或 Edge 扩展导入的号不会由内置浏览器自动续期）。
+            点击右侧按钮登录一次账号（支持多号），首次采集成功后即按周期全自动保活，避免 401/403 掉线。
+          </div>
+          <button
+            type="button"
+            class="px-2.5 py-1 rounded-lg bg-amber-600 text-white hover:bg-amber-700 font-medium text-[11px] shrink-0 cursor-pointer transition-colors"
+            @click="browserModalOpen = true"
+          >
+            去登录账号 →
+          </button>
         </div>
 
         <!-- 中部：保活开关 / 周期 / 同步状态 -->
@@ -678,6 +709,12 @@ async function handleDeletePreset(presetId: string, name: string) {
           </button>
         </div>
       </div>
+    </div>
+
+    <!-- Route Scope Guide Tip -->
+    <div class="rounded-lg border border-purple-200/70 bg-purple-50/40 px-3 py-2 text-[11px] text-purple-900/90 flex flex-wrap items-center gap-x-2 gap-y-1">
+      <span class="font-semibold">额度用途隔离：</span>
+      <span>每行可直接切换整个账号为 <strong>通用 / 仅本地 / 仅中转</strong>；点击行右侧 <strong>「按模型设用途」</strong> 可展开模型明细，为单个模型（如 <code class="font-mono">gemini-4-carbon</code>）单独设定仅本地或仅中转（单模型设置优先于账号设置）。</span>
     </div>
 
     <!-- Group Tabs Filter Bar -->

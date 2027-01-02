@@ -5028,6 +5028,52 @@ class TestMaxInputTokensAndModelAliases(unittest.TestCase):
         self.assertIn("set-tok-max-in-tok", admin_html)
         self.assertIn("def-key-max-in-tok", admin_html)
         self.assertIn("js-qd-alias", admin_html)
+        self.assertIn("js-qm-alias", admin_html)
+
+        # 9. 单密钥自定义模型别名覆写：Key A 独立覆写，Key B 仍走全局别名，互不干扰
+        tok_b = gateway.token_store.create("alias-key-b")
+        key_b = "sk-" + tok_b["key"]
+        gateway.quota_store.set_model(key_b, "gemini-4-neon", 5)
+
+        r_ka_set = adm.post(
+            "/__gateway/quota/model-aliases",
+            json={"key": key, "model_aliases": {"gemini-4-neon": "[小塔专属]doubao-pro"}, "merge": True},
+        )
+        self.assertEqual(r_ka_set.status_code, 200)
+        self.assertEqual(r_ka_set.json()["effective_model_aliases"]["gemini-4-neon"], "[小塔专属]doubao-pro")
+
+        # Key A 的 /v1/models 看到专属别名，Key B 仍看到全局别名
+        ids_a = [m["id"] for m in pub.get("/v1/models", headers={"Authorization": f"Bearer {key}"}).json()["data"]]
+        ids_b = [m["id"] for m in pub.get("/v1/models", headers={"Authorization": f"Bearer {key_b}"}).json()["data"]]
+        self.assertIn("[小塔专属]doubao-pro", ids_a)
+        self.assertIn("流式扛截断-[小塔专属]doubao-pro", ids_a)
+        self.assertNotIn("[满血]doubao-seed2.1-pro", ids_a)
+        self.assertIn("[满血]doubao-seed2.1-pro", ids_b)
+        self.assertNotIn("[小塔专属]doubao-pro", ids_b)
+
+        # Key A 用专属别名发起请求，上游收到真实模型，响应回写专属别名
+        r_ka_chat = pub.post(
+            "/v1/chat/completions",
+            headers={"Authorization": f"Bearer {key}"},
+            json={"model": "[小塔专属]doubao-pro", "messages": [{"role": "user", "content": "hi"}]},
+        )
+        self.assertEqual(r_ka_chat.status_code, 200)
+        self.assertEqual(upstream_models[-1], "gemini-4-neon")
+        self.assertEqual(r_ka_chat.json()["model"], "[小塔专属]doubao-pro")
+
+        # 管理台单密钥配额详情返回 alias / global_alias / effective_alias
+        q_detail = adm.get(f"/__gateway/quota?key={key}").json()
+        q_rows = {x["model"]: x for x in q_detail["rows"]}
+        self.assertEqual(q_rows["gemini-4-neon"]["alias"], "[小塔专属]doubao-pro")
+        self.assertEqual(q_rows["gemini-4-neon"]["global_alias"], "[满血]doubao-seed2.1-pro")
+
+        # 清空单密钥别名后自动回退到全局别名
+        r_ka_clr = adm.post(
+            "/__gateway/quota/model-aliases",
+            json={"key": key, "model_aliases": {"gemini-4-neon": ""}, "merge": True},
+        )
+        self.assertEqual(r_ka_clr.status_code, 200)
+        self.assertEqual(r_ka_clr.json()["effective_model_aliases"]["gemini-4-neon"], "[满血]doubao-seed2.1-pro")
 
 
 if __name__ == "__main__":

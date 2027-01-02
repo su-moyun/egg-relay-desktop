@@ -893,7 +893,12 @@ async def logging_and_dump_middleware(request, call_next):
         except Exception:
             body_text = "(failed to read request body)"
 
+    from aistudio_api.application import thinking_settings as _thinking_settings
+
     acct_token, acct_slot = request_log.begin_request_account()
+    _thinking_src_token = _thinking_settings.begin_request_source(
+        _detect_request_source(request)
+    )
     try:
         response = await call_next(request)
     except Exception as exc:
@@ -946,6 +951,7 @@ async def logging_and_dump_middleware(request, call_next):
             )
         raise exc
     finally:
+        _thinking_settings.end_request_source(_thinking_src_token)
         request_log.end_request_account(acct_token)
 
     elapsed_ms = (time.perf_counter() - start_time) * 1000

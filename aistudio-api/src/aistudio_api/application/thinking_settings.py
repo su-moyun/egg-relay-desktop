@@ -26,6 +26,7 @@ Gemini 的 ``thinkingConfig.thinkingLevel`` 控制模型回答前「想多久」
 
 from __future__ import annotations
 
+from contextvars import ContextVar, Token
 import json
 import threading
 from pathlib import Path
@@ -42,6 +43,26 @@ DEFAULT_LEVEL = "low"
 
 _lock = threading.Lock()
 _cache: dict[str, Any] | None = None
+_request_source_var: ContextVar[str] = ContextVar("aistudio_thinking_source", default="local")
+
+
+def _normalize_source(raw: object) -> str:
+    val = str(raw or "").strip().lower()
+    if val in ("relay", "中转站", "gateway", "sumo-gateway"):
+        return "relay"
+    return "local"
+
+
+def begin_request_source(source: object) -> Token[str]:
+    return _request_source_var.set(_normalize_source(source))
+
+
+def end_request_source(token: Token[str]) -> None:
+    _request_source_var.reset(token)
+
+
+def current_request_source() -> str:
+    return _request_source_var.get()
 
 
 def _storage_path() -> Path:
@@ -53,40 +74,12 @@ def _normalize_level(raw: object, fallback: str = DEFAULT_LEVEL) -> str:
     return value if value in LEVELS else fallback
 
 
-def load() -> dict[str, Any]:
-    global _cache
-    with _lock:
-        if _cache is not None:
-            return {"default": _cache["default"], "models": dict(_cache["models"]), "levels": list(LEVELS)}
-    path = _storage_path()
-    default_level = DEFAULT_LEVEL
+def _normalize_profile(raw: object, fallback_default: str = DEFAULT_LEVEL) -> dict[str, Any]:
+    if not isinstance(raw, dict):
+        return {"default": fallback_default, "models": {}}
+    default_level = _normalize_level(raw.get("default"), fallback_default)
     models: dict[str, str] = {}
-    if path.is_file():
-        try:
-            data = json.loads(path.read_text(encoding="utf-8"))
-            default_level = _normalize_level(data.get("default"), DEFAULT_LEVEL)
-            raw_models = data.get("models")
-            if isinstance(raw_models, dict):
-                for name, lv in raw_models.items():
-                    key = str(name or "").strip()
-                    if not key:
-                        continue
-                    norm = str(lv or "").strip().lower()
-                    if norm in LEVELS:
-                        models[key] = norm
-        except Exception as exc:  # noqa: BLE001
-            logger.warning("读取思考强度配置失败，用默认 %s: %s", DEFAULT_LEVEL, exc)
-    cfg = {"default": default_level, "models": models}
-    with _lock:
-        _cache = cfg
-    return {"default": default_level, "models": dict(models), "levels": list(LEVELS)}
-
-
-def save(cfg: dict[str, Any]) -> dict[str, Any]:
-    global _cache
-    default_level = _normalize_level(cfg.get("default"), DEFAULT_LEVEL)
-    models: dict[str, str] = {}
-    raw_models = cfg.get("models")
+    raw_models = raw.get("models")
     if isinstance(raw_models, dict):
         for name, lv in raw_models.items():
             key = str(name or "").strip()
@@ -95,7 +88,74 @@ def save(cfg: dict[str, Any]) -> dict[str, Any]:
             norm = str(lv or "").strip().lower()
             if norm in LEVELS:
                 models[key] = norm
-    payload = {"default": default_level, "models": models}
+    return {"default": default_level, "models": models}
+
+
+def load() -> dict[str, Any]:
+    global _cache
+    with _lock:
+        if _cache is not None:
+            return {
+                "default": _cache["default"],
+                "models": dict(_cache["models"]),
+                "relay": {
+                    "default": _cache["relay"]["default"],
+                    "models": dict(_cache["relay"]["models"]),
+                },
+                "levels": list(LEVELS),
+            }
+    path = _storage_path()
+    local_prof = {"default": DEFAULT_LEVEL, "models": {}}
+    relay_prof: dict[str, Any] | None = None
+    if path.is_file():
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                local_prof = _normalize_profile(data, DEFAULT_LEVEL)
+                if isinstance(data.get("relay"), dict):
+                    relay_prof = _normalize_profile(data.get("relay"), local_prof["default"])
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("读取思考强度配置失败，用默认 %s: %s", DEFAULT_LEVEL, exc)
+    if relay_prof is None:
+        # 旧配置升级时默认继承原有配置，避免行为突变；保存后两者完全独立
+        relay_prof = {
+            "default": local_prof["default"],
+            "models": dict(local_prof["models"]),
+        }
+    cfg = {
+        "default": local_prof["default"],
+        "models": local_prof["models"],
+        "relay": relay_prof,
+    }
+    with _lock:
+        _cache = cfg
+    return {
+        "default": cfg["default"],
+        "models": dict(cfg["models"]),
+        "relay": {
+            "default": cfg["relay"]["default"],
+            "models": dict(cfg["relay"]["models"]),
+        },
+        "levels": list(LEVELS),
+    }
+
+
+def save(cfg: dict[str, Any]) -> dict[str, Any]:
+    global _cache
+    prev = load()
+    local_prof = _normalize_profile(cfg, prev["default"])
+    if isinstance(cfg.get("relay"), dict):
+        relay_prof = _normalize_profile(cfg.get("relay"), prev["relay"]["default"])
+    else:
+        relay_prof = {
+            "default": prev["relay"]["default"],
+            "models": dict(prev["relay"]["models"]),
+        }
+    payload = {
+        "default": local_prof["default"],
+        "models": local_prof["models"],
+        "relay": relay_prof,
+    }
 
     path = _storage_path()
     try:
@@ -105,9 +165,21 @@ def save(cfg: dict[str, Any]) -> dict[str, Any]:
     with _lock:
         _cache = payload
     logger.info(
-        "思考强度已更新: default=%s, 单独指定的模型 %d 个", default_level, len(models)
+        "思考强度已更新: 本地 default=%s(%d个单独), 中转站 default=%s(%d个单独)",
+        local_prof["default"],
+        len(local_prof["models"]),
+        relay_prof["default"],
+        len(relay_prof["models"]),
     )
-    return {"default": default_level, "models": dict(models), "levels": list(LEVELS)}
+    return {
+        "default": payload["default"],
+        "models": dict(payload["models"]),
+        "relay": {
+            "default": payload["relay"]["default"],
+            "models": dict(payload["relay"]["models"]),
+        },
+        "levels": list(LEVELS),
+    }
 
 
 def _normalize_model_name(model: str | None) -> str:
@@ -126,19 +198,21 @@ def _normalize_model_name(model: str | None) -> str:
     return name.lower()
 
 
-def level_for(model: str | None) -> str:
-    """取该模型生效的思考强度（``off`` 表示发 budget=0）。"""
+def level_for(model: str | None, *, source: str | None = None) -> str:
+    """取该模型在指定来源（local=本地直连 / relay=中转站）下生效的思考强度（``off`` 表示发 budget=0）。"""
     cfg = load()
+    src = _normalize_source(source) if source is not None else current_request_source()
+    prof = cfg["relay"] if src == "relay" else cfg
     key = _normalize_model_name(model)
     if key:
-        models = cfg["models"]
+        models = prof["models"]
         if key in models:
             return models[key]
         # 容忍 "gemini-4-hydrogen-001" 这类后缀变体
         for name, lv in models.items():
             if key.startswith(name) or name.startswith(key):
                 return lv
-    return cfg["default"]
+    return prof["default"]
 
 
 def default_level() -> str:

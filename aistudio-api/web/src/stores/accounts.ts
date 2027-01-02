@@ -230,6 +230,52 @@ export const useAccountsStore = defineStore('accounts', () => {
     }
   }
 
+  async function updateAccountRouteScope(id: string, routeScope: 'both' | 'local' | 'relay') {
+    const toast = useToastStore()
+    try {
+      await accountsApi.updateRouteScope(id, routeScope)
+      const label =
+        routeScope === 'local'
+          ? '仅本地直连'
+          : routeScope === 'relay'
+            ? '仅中转站'
+            : '通用（本地+中转）'
+      toast.success(`账号用途已切换为「${label}」`)
+      await fetchAll()
+      return true
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : '更新账号用途失败'
+      toast.error(msg)
+      return false
+    }
+  }
+
+  async function updateAccountModelRouteScope(
+    id: string,
+    model: string,
+    routeScope: 'both' | 'local' | 'relay' | null,
+  ) {
+    const toast = useToastStore()
+    try {
+      await accountsApi.updateModelRouteScope(id, model, routeScope)
+      const label =
+        routeScope === 'local'
+          ? '仅本地直连'
+          : routeScope === 'relay'
+            ? '仅中转站'
+            : routeScope === 'both'
+              ? '通用（本地+中转）'
+              : '跟随账号默认'
+      toast.success(`模型 ${model} 用途已设为「${label}」`)
+      await fetchAll()
+      return true
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : '更新模型用途失败'
+      toast.error(msg)
+      return false
+    }
+  }
+
   async function importCookies(payload: ImportCookiesRequest) {
     const toast = useToastStore()
     importing.value = true
@@ -340,6 +386,8 @@ export const useAccountsStore = defineStore('accounts', () => {
     deleteCookieGroup,
     updateAccountName,
     updateAccountConcurrency,
+    updateAccountRouteScope,
+    updateAccountModelRouteScope,
     importCookies,
     probeAndImport,
     importBundle,

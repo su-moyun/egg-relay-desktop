@@ -75,6 +75,8 @@ class AccountResponse(BaseModel):
     max_concurrency: int | None = None
     effective_max_concurrency: int = 5
     concurrency_source: str = "default"
+    route_scope: str = "both"
+    model_route_scopes: dict[str, str] = Field(default_factory=dict)
 
 
 def _resolve_eff_map(account_service: AccountService) -> dict[str, dict[str, Any]]:
@@ -145,6 +147,8 @@ def to_account_response(
         max_concurrency=manual_mc,
         effective_max_concurrency=effective_mc,
         concurrency_source=source,
+        route_scope=getattr(account, "route_scope", "both") or "both",
+        model_route_scopes=dict(getattr(account, "model_route_scopes", None) or {}),
     )
 
 
@@ -169,6 +173,15 @@ class UpdateAccountConcurrencyRequest(BaseModel):
         if isinstance(v, bool):
             raise ValueError("max_concurrency 不能为布尔值")
         return v
+
+
+class UpdateAccountRouteScopeRequest(BaseModel):
+    route_scope: str = "both"
+
+
+class UpdateAccountModelRouteScopeRequest(BaseModel):
+    model: str
+    route_scope: str | None = None
 
 
 class ToggleAccountRequest(BaseModel):
@@ -605,6 +618,55 @@ async def update_account_concurrency(
         "账号并发上限已更新: id=%s, max_concurrency=%s",
         account.id,
         account.max_concurrency,
+    )
+    eff_map = _resolve_eff_map(account_service)
+    return to_account_response(account, eff_info=eff_map.get(account.id))
+
+
+@router.put("/{account_id}/route-scope", response_model=AccountResponse)
+async def update_account_route_scope(
+    account_id: str = FastApiPath(..., pattern=r"^[a-zA-Z0-9_\-\.@]+$"),
+    req: UpdateAccountRouteScopeRequest = Body(...),
+    account_service: AccountService = Depends(get_account_service),
+) -> AccountResponse:
+    """更新单账号调度用途范围（both=通用 / local=仅本地直连 / relay=仅中转站）。"""
+    try:
+        account = account_service.update_account_route_scope(
+            account_id, req.route_scope
+        )
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e)) from e
+    if account is None:
+        raise HTTPException(status_code=404, detail="账号不存在")
+    log.info(
+        "账号调度用途范围已更新: id=%s, route_scope=%s",
+        account.id,
+        account.route_scope,
+    )
+    eff_map = _resolve_eff_map(account_service)
+    return to_account_response(account, eff_info=eff_map.get(account.id))
+
+
+@router.put("/{account_id}/model-route-scope", response_model=AccountResponse)
+async def update_account_model_route_scope(
+    account_id: str = FastApiPath(..., pattern=r"^[a-zA-Z0-9_\-\.@]+$"),
+    req: UpdateAccountModelRouteScopeRequest = Body(...),
+    account_service: AccountService = Depends(get_account_service),
+) -> AccountResponse:
+    """更新单个账号下指定模型的调度用途范围（null/inherit=跟随账号）。"""
+    try:
+        account = account_service.update_account_model_route_scope(
+            account_id, req.model, req.route_scope
+        )
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e)) from e
+    if account is None:
+        raise HTTPException(status_code=404, detail="账号不存在")
+    log.info(
+        "账号模型用途范围已更新: id=%s, model=%s, route_scope=%s",
+        account.id,
+        req.model,
+        req.route_scope,
     )
     eff_map = _resolve_eff_map(account_service)
     return to_account_response(account, eff_info=eff_map.get(account.id))

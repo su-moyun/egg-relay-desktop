@@ -68,6 +68,87 @@ def _generate_account_id() -> str:
     return f"acc_{secrets.token_hex(4)}"
 
 
+ROUTE_SCOPES: tuple[str, ...] = ("both", "local", "relay")
+
+
+def normalize_route_scope(raw: object) -> str:
+    val = str(raw or "").strip().lower()
+    if val in ("local", "本地", "本地直连", "仅本地", "仅本地直连"):
+        return "local"
+    if val in ("relay", "中转", "中转站", "仅中转", "仅中转站", "gateway"):
+        return "relay"
+    return "both"
+
+
+def normalize_model_route_key(model: object) -> str:
+    raw = str(model or "").strip()
+    if not raw:
+        return ""
+    try:
+        from aistudio_api.application.model_alias import split_model_alias
+
+        raw = split_model_alias(raw)[0]
+    except Exception:  # noqa: BLE001
+        pass
+    for pfx in ("models/", "流式扛截断-", "流式抗截断-", "扛截断-", "抗截断-", "续写-"):
+        if raw.startswith(pfx):
+            raw = raw[len(pfx):]
+    for sfx in ("-缓存", "-cache"):
+        if raw.lower().endswith(sfx):
+            raw = raw[: -len(sfx)]
+    return raw.strip().lower()
+
+
+def _normalize_model_route_scopes(raw: object) -> dict[str, str]:
+    if not isinstance(raw, dict):
+        return {}
+    out: dict[str, str] = {}
+    for k, v in raw.items():
+        mk = normalize_model_route_key(k)
+        if not mk:
+            continue
+        sv = str(v or "").strip().lower()
+        if not sv or sv in ("inherit", "default", "跟随"):
+            continue
+        out[mk] = normalize_route_scope(sv)
+    return out
+
+
+def is_account_allowed_for_source(
+    route_scope: object,
+    source: str | None = None,
+    *,
+    model: str | None = None,
+    model_route_scopes: dict[str, str] | None = None,
+) -> bool:
+    """判断账号（及可选的具体模型）用途范围（both/local/relay）是否允许处理当前来源请求（local/relay）。"""
+    effective_scope = normalize_route_scope(route_scope)
+    if model and isinstance(model_route_scopes, dict) and model_route_scopes:
+        mk = normalize_model_route_key(model)
+        if mk:
+            matched: str | None = model_route_scopes.get(mk)
+            if matched is None:
+                for k, v in model_route_scopes.items():
+                    if mk.startswith(k) or k.startswith(mk):
+                        matched = v
+                        break
+            if matched is not None:
+                effective_scope = normalize_route_scope(matched)
+    if effective_scope == "both":
+        return True
+    if source is None:
+        try:
+            from aistudio_api.application import thinking_settings
+
+            src = thinking_settings.current_request_source()
+        except Exception:  # noqa: BLE001
+            src = "local"
+    else:
+        raw = str(source or "").strip().lower()
+        src = "relay" if raw in ("relay", "中转站", "gateway", "sumo-gateway") else "local"
+    return effective_scope == src
+
+
 @dataclass
 class AccountMeta:
     """账号元数据。"""
@@ -86,6 +167,8 @@ class AccountMeta:
     group: str = "default"
     notes: str = ""
     max_concurrency: int | None = None
+    route_scope: str = "both"
+    model_route_scopes: dict[str, str] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, object]:
         return asdict(self)
@@ -129,6 +212,8 @@ class AccountMeta:
             group=raw_group or "default",
             notes=str(data.get("notes") or ""),
             max_concurrency=max_concurrency,
+            route_scope=normalize_route_scope(data.get("route_scope")),
+            model_route_scopes=_normalize_model_route_scopes(data.get("model_route_scopes")),
         )
 
 
@@ -830,6 +915,53 @@ class AccountStore:
         if acc is None:
             return None
         acc.max_concurrency = normalized
+        account_dir = _safe_account_dir(self._accounts_dir, acc.id)
+        meta_path = account_dir / "meta.json"
+        if meta_path.exists():
+            _atomic_write_json(meta_path, acc.to_dict())
+        self._save_registry(registry)
+        return acc
+
+    def update_account_route_scope(
+        self, account_id: str, route_scope: str
+    ) -> AccountMeta | None:
+        """更新单个账号的调度用途范围：both（通用）/ local（仅本地直连）/ relay（仅中转站）。"""
+        raw = str(route_scope or "").strip().lower()
+        if raw not in ("both", "local", "relay", "通用", "本地", "本地直连", "仅本地", "仅本地直连", "中转", "中转站", "仅中转", "仅中转站"):
+            raise ValueError("route_scope 必须是 both / local / relay")
+        normalized = normalize_route_scope(raw)
+        registry = self._load_registry()
+        acc = self._find_registered_account(registry, account_id)
+        if acc is None:
+            return None
+        acc.route_scope = normalized
+        account_dir = _safe_account_dir(self._accounts_dir, acc.id)
+        meta_path = account_dir / "meta.json"
+        if meta_path.exists():
+            _atomic_write_json(meta_path, acc.to_dict())
+        self._save_registry(registry)
+        return acc
+
+    def update_account_model_route_scope(
+        self, account_id: str, model: str, route_scope: str | None
+    ) -> AccountMeta | None:
+        """更新单个账号下指定模型的调度用途范围（None/inherit 表示取消覆盖、跟随账号默认）。"""
+        mk = normalize_model_route_key(model)
+        if not mk:
+            raise ValueError("model 不能为空")
+        raw = str(route_scope or "").strip().lower()
+        registry = self._load_registry()
+        acc = self._find_registered_account(registry, account_id)
+        if acc is None:
+            return None
+        scopes = dict(getattr(acc, "model_route_scopes", None) or {})
+        if not raw or raw in ("inherit", "default", "跟随"):
+            scopes.pop(mk, None)
+        elif raw in ("both", "local", "relay", "通用", "本地", "本地直连", "仅本地", "仅本地直连", "中转", "中转站", "仅中转", "仅中转站"):
+            scopes[mk] = normalize_route_scope(raw)
+        else:
+            raise ValueError("route_scope 必须是 both / local / relay / inherit(null)")
+        acc.model_route_scopes = scopes
         account_dir = _safe_account_dir(self._accounts_dir, acc.id)
         meta_path = account_dir / "meta.json"
         if meta_path.exists():

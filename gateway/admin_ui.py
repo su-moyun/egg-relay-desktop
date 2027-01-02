@@ -512,7 +512,7 @@ ADMIN_HTML = r"""<!doctype html>
   </div>
 </div>
 <div id="quota-modal" class="modal-mask hidden" role="dialog" aria-modal="true">
-  <div class="modal-box" style="width:min(760px,100%)">
+  <div class="modal-box" style="width:min(920px,100%)">
     <div class="modal-hd">
       <div class="row" style="gap:10px">
         <strong>密钥配额与刷新设置</strong>
@@ -1183,7 +1183,34 @@ window.addEventListener('message', (ev) => {
   }
 });
 
+let _activeTab = 'overview';
+let _logsPollTimer = null;
+let _logsLoading = false;
+
+function _stopLogsAutoRefresh() {
+  if (_logsPollTimer !== null) {
+    clearInterval(_logsPollTimer);
+    _logsPollTimer = null;
+  }
+}
+
+function _startLogsAutoRefresh() {
+  _stopLogsAutoRefresh();
+  _logsPollTimer = setInterval(() => {
+    if (document.hidden || _activeTab !== 'logs' || _logsLoading) return;
+    loadLogs().catch(() => {});
+  }, 5000);
+}
+
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden && _activeTab === 'logs' && !_logsLoading) {
+    loadLogs().catch(() => {});
+  }
+});
+
 function switchTab(tab, upPath) {
+  _activeTab = tab;
+  if (tab !== 'logs') _stopLogsAutoRefresh();
   if (tab === 'upstream') {
     openUpstream(upPath || '/');
     return;
@@ -1194,7 +1221,7 @@ function switchTab(tab, upPath) {
   document.querySelectorAll('main > section').forEach(s => s.classList.toggle('hidden', s.id !== 'tab-' + tab));
   if (tab === 'overview') { loadOverview().catch(err => showErrorToast(err, 'gateway')); return; }
   if (tab === 'tokens') loadTokens();
-  if (tab === 'logs') loadLogs();
+  if (tab === 'logs') { loadLogs().catch(err => showErrorToast(err, 'gateway')); _startLogsAutoRefresh(); }
   if (tab === 'friend') loadFriend();
   if (tab === 'cache') loadCache();
 }
@@ -1223,6 +1250,10 @@ $('btn-logout').addEventListener('click', run(async () => {
 $('btn-tok-create').addEventListener('click', run(createToken));
 $('btn-tok-refresh').addEventListener('click', run(loadTokens));
 $('btn-log-refresh').addEventListener('click', run(loadLogs));
+['log-key', 'log-model', 'log-cycle', 'log-fail'].forEach(id => {
+  const el = $(id);
+  if (el) el.addEventListener('change', run(loadLogs));
+});
 if ($('btn-log-go-upstream')) {
   $('btn-log-go-upstream').addEventListener('click', () => switchTab('upstream', '/requests'));
 }
@@ -2730,15 +2761,17 @@ async function loadQuotaDetail() {
   $('q-def').value = s.default ?? 0;
   if (s.refresh) renderRefreshState('q-refresh', s.refresh);
   const models = s.rows || [];
-  $('q-models-box').innerHTML = `<table><thead><tr><th>模型</th><th>已用</th><th>上限（留空用默认）</th><th>剩余</th><th>操作</th></tr></thead><tbody>` +
+  $('q-models-box').innerHTML = `<table><thead><tr><th>原模型名</th><th>自定义显示名（留空跟随全局/原名）</th><th>已用</th><th>上限（留空用默认）</th><th>剩余</th><th>操作</th></tr></thead><tbody>` +
     (models.map((m, i) => {
       const qLabel = m.quota === -1 ? '不限' : esc(m.quota ?? 0);
       const rLabel = m.remaining === -1 ? '不限' : esc(m.remaining ?? 0);
+      const aliasPh = m.global_alias ? `全局(${esc(m.global_alias)})` : '留空用原名';
       return `
       <tr>
         <td class="mono">${esc(m.model)}</td>
+        <td><input type="text" class="js-qm-alias" data-idx="${i}" value="${esc(m.alias || '')}" placeholder="${aliasPh}" style="width:185px" /></td>
         <td>${esc(m.used ?? 0)}</td>
-        <td><input type="number" min="-1" class="js-qm-val" data-idx="${i}" value="${m.personal ? esc(m.quota) : ''}" placeholder="默认(${qLabel})" style="width:110px" /></td>
+        <td><input type="number" min="-1" class="js-qm-val" data-idx="${i}" value="${m.personal ? esc(m.quota) : ''}" placeholder="默认(${qLabel})" style="width:105px" /></td>
         <td><b>${rLabel}</b></td>
         <td class="row">
           <button class="btn primary js-qm-save" data-idx="${i}">保存</button>
@@ -2746,15 +2779,19 @@ async function loadQuotaDetail() {
           <button class="btn js-qm-def" data-idx="${i}">恢复默认</button>
         </td>
       </tr>`;
-    }).join('') || '<tr><td colspan="5">暂无已知模型（发起一次请求或拉取模型后出现）</td></tr>') +
+    }).join('') || '<tr><td colspan="6">暂无已知模型（发起一次请求或拉取模型后出现）</td></tr>') +
     `</tbody></table>`;
   $('q-models-box').querySelectorAll('.js-qm-save').forEach(btn => {
     const m = models[Number(btn.dataset.idx)];
     const inp = $('q-models-box').querySelector(`.js-qm-val[data-idx="${btn.dataset.idx}"]`);
+    const aliasInp = $('q-models-box').querySelector(`.js-qm-alias[data-idx="${btn.dataset.idx}"]`);
     btn.addEventListener('click', run(async () => {
       const val = inp.value.trim();
+      const aliasVal = aliasInp ? aliasInp.value.trim() : '';
       await api('/__gateway/quota/model', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({key, model: m.model, n: val === '' ? null : Number(val)})});
+      await api('/__gateway/quota/model-aliases', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({key, model_aliases: {[m.model]: aliasVal}, merge: true})});
       await loadQuotaDetail();
+      toast(`已保存 ${m.model} 的配额与显示名`, 'ok');
     }));
   });
   $('q-models-box').querySelectorAll('.js-qm-reset').forEach(btn => {
@@ -2768,7 +2805,9 @@ async function loadQuotaDetail() {
     const m = models[Number(btn.dataset.idx)];
     btn.addEventListener('click', run(async () => {
       await api('/__gateway/quota/model', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({key, model: m.model, n: null})});
+      await api('/__gateway/quota/model-aliases', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({key, model_aliases: {[m.model]: ''}, merge: true})});
       await loadQuotaDetail();
+      toast(`已恢复 ${m.model} 为默认配额与显示名`, 'ok');
     }));
   });
 }
@@ -2852,47 +2891,52 @@ async function delToken(id) {
 }
 
 async function loadLogs() {
-  const key = $('log-key').value, model = $('log-model').value, cyc = $('log-cycle').value, fail = $('log-fail').checked ? '1' : '';
-  const qs = new URLSearchParams({limit: '300'});
-  if (key) qs.set('key_id', key);
-  if (model) qs.set('model', model);
-  if (fail) qs.set('only_error', '1');
-  if (cyc !== 'all') {
-    const b = cycleBounds(Number(cyc) || 0);
-    qs.set('start_ts', String(b.start));
-    qs.set('end_ts', String(b.end));
-  }
-  const d = await api('/__gateway/logs?' + qs.toString());
+  _logsLoading = true;
+  try {
+    const key = $('log-key').value, model = $('log-model').value, cyc = $('log-cycle').value, fail = $('log-fail').checked ? '1' : '';
+    const qs = new URLSearchParams({limit: '300'});
+    if (key) qs.set('key_id', key);
+    if (model) qs.set('model', model);
+    if (fail) qs.set('only_error', '1');
+    if (cyc !== 'all') {
+      const b = cycleBounds(Number(cyc) || 0);
+      qs.set('start_ts', String(b.start));
+      qs.set('end_ts', String(b.end));
+    }
+    const d = await api('/__gateway/logs?' + qs.toString());
 
-  if ($('log-key').options.length <= 1 && d.keys) {
-    $('log-key').innerHTML = '<option value="">全部密钥</option>' + d.keys.map(k => `<option value="${esc(k.key_id)}">${esc(k.name || k.key_id)}</option>`).join('');
-    $('log-key').value = key;
-  }
-  if ($('log-model').options.length <= 1 && d.models) {
-    $('log-model').innerHTML = '<option value="">全部模型</option>' + d.models.map(m => `<option value="${esc(m)}">${esc(m)}</option>`).join('');
-    $('log-model').value = model;
-  }
-  const st = d.stats || {};
-  $('log-stats').innerHTML = [
-    ['请求数', st.total ?? 0], ['成功', st.ok ?? 0], ['失败', st.error ?? 0],
-    ['输入 Token', st.prompt_tokens ?? 0], ['输出 Token', st.completion_tokens ?? 0], ['总 Token', st.total_tokens ?? 0]
-  ].map(([k, v]) => `<div class="card"><div class="stat-k">${esc(k)}</div><div class="stat-v">${esc(v)}</div></div>`).join('');
+    if (d.keys && d.keys.length) {
+      $('log-key').innerHTML = '<option value="">全部密钥</option>' + d.keys.map(k => `<option value="${esc(k.key_id)}">${esc(k.name || k.key_id)}</option>`).join('');
+      $('log-key').value = key;
+    }
+    if (d.models && d.models.length) {
+      $('log-model').innerHTML = '<option value="">全部模型</option>' + d.models.map(m => `<option value="${esc(m)}">${esc(m)}</option>`).join('');
+      $('log-model').value = model;
+    }
+    const st = d.stats || {};
+    $('log-stats').innerHTML = [
+      ['请求数', st.total ?? 0], ['成功', st.ok ?? 0], ['失败', st.error ?? 0],
+      ['输入 Token', st.prompt_tokens ?? 0], ['输出 Token', st.completion_tokens ?? 0], ['总 Token', st.total_tokens ?? 0]
+    ].map(([k, v]) => `<div class="card"><div class="stat-k">${esc(k)}</div><div class="stat-v">${esc(v)}</div></div>`).join('');
 
-  $('log-body').innerHTML = (d.logs || []).map(e => {
-    const ok = Number(e.status) === 200;
-    const msg = e.error_message || e.error_type || (e.is_cache ? '缓存回放' : 'OK');
-    return `
-    <tr>
-      <td class="mono">${esc(fmtTime(e.ts))}</td>
-      <td>${esc(e.key_name || e.key_id)}</td>
-      <td class="mono">${esc(e.model)}</td>
-      <td><span class="tag ${ok ? 'ok' : 'err'}">${esc(e.status)}</span></td>
-      <td>${esc(Math.round(Number(e.duration_ms || 0)))}ms</td>
-      <td>${e.is_stream ? '流式' : '非流'}</td>
-      <td class="mono">${esc(e.prompt_tokens ?? '-')}/${esc(e.completion_tokens ?? '-')}/${esc(e.total_tokens ?? '-')}</td>
-      <td title="${esc(e.error_message || '')}">${esc(msg)}</td>
-    </tr>`;
-  }).join('') || '<tr><td colspan="8">暂无记录</td></tr>';
+    $('log-body').innerHTML = (d.logs || []).map(e => {
+      const ok = Number(e.status) === 200;
+      const msg = e.error_message || e.error_type || (e.is_cache ? '缓存回放' : 'OK');
+      return `
+      <tr>
+        <td class="mono">${esc(fmtTime(e.ts))}</td>
+        <td>${esc(e.key_name || e.key_id)}</td>
+        <td class="mono">${esc(e.model)}</td>
+        <td><span class="tag ${ok ? 'ok' : 'err'}">${esc(e.status)}</span></td>
+        <td>${esc(Math.round(Number(e.duration_ms || 0)))}ms</td>
+        <td>${e.is_stream ? '流式' : '非流'}</td>
+        <td class="mono">${esc(e.prompt_tokens ?? '-')}/${esc(e.completion_tokens ?? '-')}/${esc(e.total_tokens ?? '-')}</td>
+        <td title="${esc(e.error_message || '')}">${esc(msg)}</td>
+      </tr>`;
+    }).join('') || '<tr><td colspan="8">暂无记录</td></tr>';
+  } finally {
+    _logsLoading = false;
+  }
 }
 
 function revealMaskedHint(el) {

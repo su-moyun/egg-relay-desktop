@@ -18,6 +18,10 @@ export interface Account {
   effective_max_concurrency?: number
   /** 并发来源：manual=单独设置，auto=总并发自动均分，default=全局默认兜底，disabled=已停用 */
   concurrency_source?: 'manual' | 'auto' | 'default' | 'disabled' | string
+  /** 调度用途范围：both=通用（本地+中转），local=仅本地直连，relay=仅中转站 */
+  route_scope?: 'both' | 'local' | 'relay'
+  /** 单账号按模型覆写的调度用途范围（模型基础名 -> both/local/relay） */
+  model_route_scopes?: Record<string, 'both' | 'local' | 'relay'>
 }
 
 export type AccountWithStats = Omit<Account, 'last_used' | 'auth_user' | 'email'> &

@@ -1224,7 +1224,7 @@ async def list_models(request: Request) -> Response:
             }
         )
 
-    aliases = quota_store.get_model_aliases()
+    aliases = quota_store.resolve_model_aliases(_key)
     combined = items + extra
     if aliases:
         mapped_list: list[dict[str, Any]] = []
@@ -3711,6 +3711,59 @@ async def api_model_aliases_set(request: Request) -> Response:
     except ValueError as exc:
         return JSONResponse({"success": False, "message": str(exc)}, status_code=400)
     return JSONResponse({"success": True, "model_aliases": saved})
+
+
+@app.get("/__gateway/quota/model-aliases")
+async def quota_key_model_aliases_get(request: Request) -> Response:
+    deny = _require_admin_api(request)
+    if deny is not None:
+        return deny
+    key = (request.query_params.get("key") or "").strip()
+    if not key:
+        return JSONResponse({"success": False, "message": "缺少 key 参数"}, status_code=400)
+    return JSONResponse(
+        {
+            "success": True,
+            "key_id": quota_store.key_id(key),
+            "model_aliases": quota_store.get_key_model_aliases(key),
+            "global_model_aliases": quota_store.get_model_aliases(),
+            "effective_model_aliases": quota_store.resolve_model_aliases(key),
+        }
+    )
+
+
+@app.post("/__gateway/quota/model-aliases")
+async def quota_key_model_aliases_set(request: Request) -> Response:
+    deny = _require_admin_api(request)
+    if deny is not None:
+        return deny
+    try:
+        body = await request.json()
+    except Exception:
+        return JSONResponse({"success": False, "message": "请求格式错误"}, status_code=400)
+    if not isinstance(body, dict):
+        return JSONResponse({"success": False, "message": "请求格式错误"}, status_code=400)
+    key = str(body.get("key") or "").strip()
+    if not key:
+        return JSONResponse({"success": False, "message": "缺少 key 参数"}, status_code=400)
+    raw_map = body.get("model_aliases") if "model_aliases" in body else body.get("aliases")
+    if raw_map is None and "model" in body:
+        raw_map = {str(body.get("model") or ""): body.get("alias")}
+    if not isinstance(raw_map, dict):
+        return JSONResponse({"success": False, "message": "缺少 model_aliases 参数"}, status_code=400)
+    merge = bool(body.get("merge", True))
+    try:
+        saved = quota_store.set_key_model_aliases(key, raw_map, merge=merge)
+    except ValueError as exc:
+        return JSONResponse({"success": False, "message": str(exc)}, status_code=400)
+    return JSONResponse(
+        {
+            "success": True,
+            "key_id": quota_store.key_id(key),
+            "model_aliases": saved,
+            "effective_model_aliases": quota_store.resolve_model_aliases(key),
+        }
+    )
 
 
 @app.post("/__gateway/quota/model-defaults")
@@ -6695,7 +6748,7 @@ async def my_quota_api(request: Request) -> Response:
             r for r in (summary.get("rows") or []) if token_store.is_model_allowed(tok, str(r.get("model") or ""))
         ]
     cooldown_enabled = _key_error_cooldown_enabled(tok)
-    aliases = quota_store.get_model_aliases()
+    aliases = quota_store.resolve_model_aliases(key)
     for m in summary.get("rows") or []:
         mname = str(m.get("model") or "")
         m["display_model"] = quota_store.apply_model_alias(mname, aliases)
@@ -6806,7 +6859,7 @@ async def _serve_quota_query_model(
         "|---|---:|---:|---:|---|",
     ]
     rows = summary.get("rows") or []
-    aliases = quota_store.get_model_aliases()
+    aliases = quota_store.resolve_model_aliases(api_key)
     for m in rows:
         mname = str(m.get("model") or "")
         disp_name = quota_store.apply_model_alias(mname, aliases)
@@ -7069,7 +7122,7 @@ async def proxy(request: Request, path: str) -> Response:
     headers = _upstream_headers(headers)
     requested_model = _model_of(body) if is_chat else ""
     requested_req_model = _request_model(normalized, body)
-    aliases = quota_store.get_model_aliases()
+    aliases = quota_store.resolve_model_aliases(api_key)
     model = quota_store.resolve_model_alias(requested_model, aliases) if requested_model else ""
     req_model = quota_store.resolve_model_alias(requested_req_model, aliases) if requested_req_model else ""
     if is_chat and model and model != requested_model:

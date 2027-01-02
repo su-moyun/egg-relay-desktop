@@ -22,10 +22,28 @@ const saving = ref(false)
 const error = ref('')
 const notice = ref('')
 
-const defaultLevel = ref('low')
-const modelLevels = ref<Record<string, string>>({})
+const activeSource = ref<'local' | 'relay'>('local')
+const localDefault = ref('low')
+const localModels = ref<Record<string, string>>({})
+const relayDefault = ref('low')
+const relayModels = ref<Record<string, string>>({})
 const groups = ref<Group[]>([])
 const showAll = ref(false)
+
+const defaultLevel = computed({
+  get: () => (activeSource.value === 'relay' ? relayDefault.value : localDefault.value),
+  set: (v: string) => {
+    if (activeSource.value === 'relay') relayDefault.value = v
+    else localDefault.value = v
+  },
+})
+const modelLevels = computed({
+  get: () => (activeSource.value === 'relay' ? relayModels.value : localModels.value),
+  set: (v: Record<string, string>) => {
+    if (activeSource.value === 'relay') relayModels.value = v
+    else localModels.value = v
+  },
+})
 
 const LABEL: Record<string, string> = {
   off: '关闭',
@@ -57,6 +75,8 @@ function clearModel(m: string) {
   modelLevels.value = cp
 }
 
+const localCustomCount = computed(() => Object.keys(localModels.value).length)
+const relayCustomCount = computed(() => Object.keys(relayModels.value).length)
 const customCount = computed(() => Object.keys(modelLevels.value).length)
 
 const visibleGroups = computed(() => {
@@ -79,11 +99,14 @@ async function load(forceRefresh = false) {
     const d = await request<{
       default: string
       models: Record<string, string>
+      relay?: { default: string; models: Record<string, string> }
       levels: string[]
       model_groups: Group[]
     }>(endpoint)
-    defaultLevel.value = d.default || 'low'
-    modelLevels.value = { ...(d.models || {}) }
+    localDefault.value = d.default || 'low'
+    localModels.value = { ...(d.models || {}) }
+    relayDefault.value = d.relay?.default || localDefault.value
+    relayModels.value = { ...(d.relay?.models || {}) }
     groups.value = d.model_groups || []
   } catch (err) {
     error.value = err instanceof Error ? err.message : String(err)
@@ -99,9 +122,16 @@ async function save() {
   try {
     await request('/thinking-config', {
       method: 'PUT',
-      body: JSON.stringify({ default: defaultLevel.value, models: modelLevels.value }),
+      body: JSON.stringify({
+        default: localDefault.value,
+        models: localModels.value,
+        relay: {
+          default: relayDefault.value,
+          models: relayModels.value,
+        },
+      }),
     })
-    notice.value = '已保存，下一次请求按新档位生效'
+    notice.value = '已保存（本地直连与中转站档位均立即生效）'
     setTimeout(() => (notice.value = ''), 4000)
   } catch (err) {
     error.value = err instanceof Error ? err.message : String(err)
@@ -129,9 +159,10 @@ onMounted(() => load(false))
             <Brain class="w-4 h-4 text-purple-500" />思考强度（按模型）
           </h3>
           <p class="text-xs text-gray-400 mt-0.5">
-            每个模型可以单独设档位，未单独设置的走下面的「默认」。
+            支持「本地直连」与「中转站」分别设置默认档位和按模型覆盖。
             只在客户端没有自己传 <code class="text-gray-600">reasoningEffort</code> 时生效。
-            已单独设置 <span class="text-purple-600 font-semibold">{{ customCount }}</span> 个。
+            本地直连默认 <span class="text-purple-600 font-semibold">{{ LABEL[localDefault] }}</span><template v-if="localCustomCount">（{{ localCustomCount }} 单独）</template>
+            · 中转站默认 <span class="text-blue-600 font-semibold">{{ LABEL[relayDefault] }}</span><template v-if="relayCustomCount">（{{ relayCustomCount }} 单独）</template>。
           </p>
         </div>
       </div>
@@ -152,21 +183,43 @@ onMounted(() => load(false))
     </div>
 
     <div v-else class="p-5 space-y-4">
-      <!-- 保存（置顶） -->
-      <div class="flex flex-wrap items-center gap-3 pb-3 border-b border-gray-100">
-        <button
-          type="button"
-          class="text-xs px-4 py-2 rounded-lg bg-purple-500 text-white font-medium hover:bg-purple-600 cursor-pointer flex items-center gap-1.5 disabled:opacity-50"
-          :disabled="saving"
-          @click="save"
-        >
-          <Loader2 v-if="saving" class="w-3.5 h-3.5 animate-spin" />
-          <Save v-else class="w-3.5 h-3.5" />
-          {{ saving ? '保存中…' : '保存' }}
-        </button>
+      <!-- 来源切换 + 保存（置顶） -->
+      <div class="flex flex-wrap items-center justify-between gap-3 pb-3 border-b border-gray-100">
+        <div class="flex items-center gap-2 flex-wrap">
+          <div class="flex rounded-lg overflow-hidden border border-gray-200">
+            <button
+              type="button"
+              class="text-xs px-3 py-1.5 font-medium cursor-pointer transition-colors"
+              :class="activeSource === 'local' ? 'bg-purple-500 text-white' : 'bg-white text-gray-600 hover:bg-gray-50'"
+              @click="activeSource = 'local'"
+            >
+              本地直连
+              <span class="ml-1 text-[10px] opacity-85">({{ LABEL[localDefault] }}<template v-if="localCustomCount">/{{ localCustomCount }}</template>)</span>
+            </button>
+            <button
+              type="button"
+              class="text-xs px-3 py-1.5 font-medium cursor-pointer transition-colors"
+              :class="activeSource === 'relay' ? 'bg-blue-600 text-white' : 'bg-white text-gray-600 hover:bg-gray-50'"
+              @click="activeSource = 'relay'"
+            >
+              中转站
+              <span class="ml-1 text-[10px] opacity-85">({{ LABEL[relayDefault] }}<template v-if="relayCustomCount">/{{ relayCustomCount }}</template>)</span>
+            </button>
+          </div>
+          <button
+            type="button"
+            class="text-xs px-4 py-1.5 rounded-lg bg-purple-500 text-white font-medium hover:bg-purple-600 cursor-pointer flex items-center gap-1.5 disabled:opacity-50"
+            :disabled="saving"
+            @click="save"
+          >
+            <Loader2 v-if="saving" class="w-3.5 h-3.5 animate-spin" />
+            <Save v-else class="w-3.5 h-3.5" />
+            {{ saving ? '保存中…' : '保存全部' }}
+          </button>
+        </div>
         <span class="text-[11px] text-gray-400">
-          默认：<span class="text-gray-700 font-medium">{{ LABEL[defaultLevel] }}</span>
-          <template v-if="customCount"> · 单独：{{ customCount }} 个模型</template>
+          当前编辑：<span class="text-gray-700 font-medium">{{ activeSource === 'relay' ? '中转站（经 Egg Relay 转发）' : '本地直连（直连 :8080）' }}</span>
+          · 默认 {{ LABEL[defaultLevel] }}<template v-if="customCount"> · 单独 {{ customCount }} 个</template>
         </span>
       </div>
 

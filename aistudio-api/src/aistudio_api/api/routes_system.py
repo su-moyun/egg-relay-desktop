@@ -693,24 +693,35 @@ async def get_thinking_config(
     return {
         "default": cfg["default"],
         "models": cfg["models"],
+        "relay": cfg["relay"],
         "levels": cfg["levels"],
         "model_groups": model_groups,
     }
 
 
-class ThinkingConfigPayload(BaseModel):
+class ThinkingProfilePayload(BaseModel):
     default: str = "low"
     models: dict[str, str] = {}
 
 
+class ThinkingConfigPayload(BaseModel):
+    default: str = "low"
+    models: dict[str, str] = {}
+    relay: ThinkingProfilePayload | None = None
+
+
 @protected_router.put("/thinking-config")
 async def put_thinking_config(payload: ThinkingConfigPayload) -> dict[str, object]:
-    """保存按模型的思考强度配置。"""
+    """保存按模型的思考强度配置（支持本地直连与中转站分别设置）。"""
     from aistudio_api.application import thinking_settings
 
-    saved = thinking_settings.save(
-        {"default": payload.default, "models": payload.models}
-    )
+    data: dict[str, object] = {"default": payload.default, "models": payload.models}
+    if payload.relay is not None:
+        data["relay"] = {
+            "default": payload.relay.default,
+            "models": payload.relay.models,
+        }
+    saved = thinking_settings.save(data)
     return {"ok": True, **saved}
 
 

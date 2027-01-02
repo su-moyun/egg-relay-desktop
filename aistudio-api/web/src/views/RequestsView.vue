@@ -66,6 +66,7 @@ const stats = ref<RequestStats>({
 const loadError = ref('')
 const cycleFilter = ref<string>('all')
 const modelFilter = ref<string>('all')
+const accountFilter = ref<string>('all')
 const statusFilter = ref<'all' | 'ok' | 'bad'>('all')
 const sourceFilter = ref<'all' | '本地直连' | '中转站'>('all')
 const expandedId = ref<number | null>(null)
@@ -313,6 +314,10 @@ const currentCycleKey = computed(() =>
   stats.value.current_cycle || cycleKeyFromDate(new Date(), resetHour.value),
 )
 
+function accountKey(e: RequestEntry): string {
+  return (e.account || '').trim() || '-'
+}
+
 function matchesStatusAndSource(e: RequestEntry): boolean {
   if (statusFilter.value === 'ok' && !e.ok) return false
   if (statusFilter.value === 'bad' && e.ok) return false
@@ -323,6 +328,7 @@ function matchesStatusAndSource(e: RequestEntry): boolean {
 const cycleFilterBaseEntries = computed(() =>
   entries.value.filter((e) => {
     if (modelFilter.value !== 'all' && baseModel(e.model) !== modelFilter.value) return false
+    if (accountFilter.value !== 'all' && accountKey(e) !== accountFilter.value) return false
     return matchesStatusAndSource(e)
   }),
 )
@@ -395,12 +401,15 @@ const canStepNextCycle = computed(() => {
 })
 
 const modelFilterBaseEntries = computed(() =>
-  cycleEntries.value.filter((e) => matchesStatusAndSource(e)),
+  cycleEntries.value.filter((e) => {
+    if (accountFilter.value !== 'all' && accountKey(e) !== accountFilter.value) return false
+    return matchesStatusAndSource(e)
+  }),
 )
 
 const models = computed(() => {
   // 按**真实模型名**聚合：抗截断-/流式扛截断-/-缓存等包装变体统一归到真实模型下，
-  // 且数量与左侧日期/状态/来源筛选联动。
+  // 且数量与左侧日期/凭证/状态/来源筛选联动。
   const seen = new Map<string, number>()
   for (const e of modelFilterBaseEntries.value) {
     const key = baseModel(e.model)
@@ -412,6 +421,31 @@ const models = computed(() => {
   return [...seen.entries()]
     .sort((a, b) => b[1] - a[1])
     .map(([name, count]) => ({ name, count }))
+})
+
+const accountFilterBaseEntries = computed(() =>
+  cycleEntries.value.filter((e) => {
+    if (modelFilter.value !== 'all' && baseModel(e.model) !== modelFilter.value) return false
+    return matchesStatusAndSource(e)
+  }),
+)
+
+const accounts = computed(() => {
+  const seen = new Map<string, number>()
+  for (const e of accountFilterBaseEntries.value) {
+    const key = accountKey(e)
+    seen.set(key, (seen.get(key) || 0) + 1)
+  }
+  if (accountFilter.value !== 'all' && !seen.has(accountFilter.value)) {
+    seen.set(accountFilter.value, 0)
+  }
+  return [...seen.entries()]
+    .sort((a, b) => b[1] - a[1])
+    .map(([name, count]) => ({
+      name,
+      label: name === '-' ? '未归属凭证' : name,
+      count,
+    }))
 })
 
 interface ModelSummary {
@@ -461,6 +495,8 @@ const filtered = computed(() => {
   // 筛选值也是真实模型名，所以要用 baseModel 比较
   if (modelFilter.value !== 'all')
     list = list.filter((e) => baseModel(e.model) === modelFilter.value)
+  if (accountFilter.value !== 'all')
+    list = list.filter((e) => accountKey(e) === accountFilter.value)
   if (statusFilter.value === 'ok') list = list.filter((e) => e.ok)
   if (statusFilter.value === 'bad') list = list.filter((e) => !e.ok)
   if (sourceFilter.value !== 'all')
@@ -603,7 +639,7 @@ function setPageSize(n: number) {
 }
 
 // 筛选/排序/每页条数变化时回到第一页
-watch([cycleFilter, modelFilter, statusFilter, sourceFilter, sortKey, sortAsc, pageSize], () => {
+watch([cycleFilter, modelFilter, accountFilter, statusFilter, sourceFilter, sortKey, sortAsc, pageSize], () => {
   currentPage.value = 1
 })
 watch(cycleFilter, () => {
@@ -1023,6 +1059,13 @@ const tokenTotals = computed(() => {
           >
             <option value="all">全部模型 ({{ modelFilterBaseEntries.length }})</option>
             <option v-for="m in models" :key="m.name" :value="m.name">{{ m.name }} ({{ m.count }})</option>
+          </select>
+          <select
+            v-model="accountFilter"
+            class="text-xs px-2.5 py-1.5 rounded-lg border border-gray-200 bg-white text-gray-700 cursor-pointer max-w-[220px]"
+          >
+            <option value="all">全部凭证 ({{ accountFilterBaseEntries.length }})</option>
+            <option v-for="a in accounts" :key="a.name" :value="a.name">{{ a.label }} ({{ a.count }})</option>
           </select>
           <div class="flex rounded-lg overflow-hidden border border-gray-200">
             <button

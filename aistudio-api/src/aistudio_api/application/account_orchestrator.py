@@ -500,9 +500,21 @@ async def ensure_active_account(
                     else {"ultra", "ultra_20x"}
                 )
             )
+            from aistudio_api.infrastructure.account.account_store import (
+                is_account_allowed_for_source,
+            )
+
             tier_tuple = tuple(req_tiers) if req_tiers else tuple(allowed_tiers)
             cur_tier = normalize_benefit_tier(current.tier if current else None)
-            if not current or cur_tier.lower() not in allowed_tiers:
+            if (
+                not current
+                or cur_tier.lower() not in allowed_tiers
+                or not is_account_allowed_for_source(
+                    getattr(current, "route_scope", "both"),
+                    model=model,
+                    model_route_scopes=getattr(current, "model_route_scopes", None),
+                )
+            ):
                 logger.info(
                     "模型 %s 要求 %s 订阅，当前账号 %s (%s)，切换至对应等级账号",
                     model,

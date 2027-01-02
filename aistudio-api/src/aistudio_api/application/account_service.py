@@ -281,6 +281,20 @@ class AccountService:
             raise ValueError("max_concurrency 必须是 >= 0 的整数或 None")
         return self._store.update_account_concurrency(account_id, max_concurrency)
 
+    def update_account_route_scope(
+        self, account_id: str, route_scope: str
+    ) -> AccountMeta | None:
+        """更新账号调度用途范围（both=通用 / local=仅本地直连 / relay=仅中转站）。"""
+        return self._store.update_account_route_scope(account_id, route_scope)
+
+    def update_account_model_route_scope(
+        self, account_id: str, model: str, route_scope: str | None
+    ) -> AccountMeta | None:
+        """更新单个账号下指定模型的调度用途范围（None/inherit=跟随账号）。"""
+        return self._store.update_account_model_route_scope(
+            account_id, model, route_scope
+        )
+
     def list_groups(self) -> list[str]:
         """列出当前存在的所有分组。"""
         return self._store.list_groups()

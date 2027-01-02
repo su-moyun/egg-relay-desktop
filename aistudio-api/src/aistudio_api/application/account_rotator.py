@@ -680,9 +680,19 @@ class AccountRotator:
         return stats
 
     def is_account_available(self, account_id: str, model: str | None = None) -> bool:
-        """检查指定账号在特定模型下是否可用（遵循使能开关、ACL、登录态与真 429 冷却）。"""
+        """检查指定账号在特定模型与当前请求来源下是否可用（遵循使能开关、用途范围、ACL、登录态与真 429 冷却）。"""
+        from aistudio_api.infrastructure.account.account_store import (
+            is_account_allowed_for_source,
+        )
+
         account = self._store.get_account(account_id)
         if not account or not account.enabled:
+            return False
+        if not is_account_allowed_for_source(
+            getattr(account, "route_scope", "both"),
+            model=model,
+            model_route_scopes=getattr(account, "model_route_scopes", None),
+        ):
             return False
         stats = self.get_account_stats(account_id)
         if not (stats and stats.is_available(model)):
@@ -824,6 +834,9 @@ class AccountRotator:
         accounts = self._store.list_accounts()
         candidates: list[tuple[AccountMeta, AccountStats]] = []
 
+        from aistudio_api.infrastructure.account.account_store import (
+            is_account_allowed_for_source,
+        )
         from aistudio_api.infrastructure.account.cookie_parser import (
             normalize_benefit_tier,
         )
@@ -836,6 +849,13 @@ class AccountRotator:
         for account in accounts:
             # 1. 主开关门禁
             if not account.enabled:
+                continue
+            # 1.5 本地直连 / 中转站用途隔离（支持按模型单独覆写）
+            if not is_account_allowed_for_source(
+                getattr(account, "route_scope", "both"),
+                model=model,
+                model_route_scopes=getattr(account, "model_route_scopes", None),
+            ):
                 continue
             # 2. 业务分组过滤
             if active_groups and account.group not in active_groups:

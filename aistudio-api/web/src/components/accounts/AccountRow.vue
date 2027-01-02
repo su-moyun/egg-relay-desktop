@@ -58,6 +58,28 @@ const editingGroup = ref(false)
 const groupInput = ref('')
 const editingConcurrency = ref(false)
 const concurrencyInput = ref('')
+const savingRouteScope = ref(false)
+
+const currentRouteScope = computed<'both' | 'local' | 'relay'>(() => {
+  const s = props.account.route_scope
+  if (s === 'local' || s === 'relay') return s
+  return 'both'
+})
+
+const modelScopeCount = computed(() => {
+  const m = props.account.model_route_scopes
+  return m ? Object.keys(m).length : 0
+})
+
+async function handleSetRouteScope(scope: 'both' | 'local' | 'relay') {
+  if (savingRouteScope.value || currentRouteScope.value === scope) return
+  savingRouteScope.value = true
+  try {
+    await accountsStore.updateAccountRouteScope(props.account.id, scope)
+  } finally {
+    savingRouteScope.value = false
+  }
+}
 const savingConcurrency = ref(false)
 
 const accountTier = computed(() => {
@@ -356,8 +378,8 @@ async function handleDetectTier() {
         </div>
       </div>
 
-      <!-- Sub-Account Stats & Controls -->
-      <div class="flex items-center gap-2 sm:gap-3 shrink-0 flex-wrap">
+      <!-- Sub-Account Stats & Quick Status -->
+      <div class="flex items-center gap-2 sm:gap-2.5 shrink-0 flex-wrap">
         <div class="flex items-center gap-2 text-xs font-mono">
           <span class="text-gray-700">今日: <strong>{{ todayRequests }}</strong></span>
           <span class="text-gray-400">· 累计: <strong>{{ account.requests || 0 }}</strong></span>
@@ -374,20 +396,6 @@ async function handleDetectTier() {
             429: {{ account.rate_limited || 0 }}
           </Badge>
         </div>
-
-        <!-- Concurrency Button (click to edit per-account concurrency) -->
-        <button
-          type="button"
-          class="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-lg border text-[11px] font-mono font-semibold shrink-0 transition-all hover:shadow-xs hover:ring-2 hover:ring-indigo-400/35 cursor-pointer"
-          :class="[concurrencyBadge.cls, { 'ring-2 ring-purple-400/60': editingConcurrency, 'opacity-50 cursor-wait': savingConcurrency }]"
-          :title="concurrencyBadge.title"
-          :disabled="savingConcurrency"
-          @click="startEditConcurrency"
-        >
-          <Gauge class="w-3 h-3" />
-          <span>{{ concurrencyBadge.label }}</span>
-          <Edit2 class="w-2.5 h-2.5 opacity-75 ml-0.5" />
-        </button>
 
         <!-- Status Pill -->
         <div
@@ -419,8 +427,8 @@ async function handleDetectTier() {
           <span>就绪</span>
         </div>
 
-        <!-- Action Buttons -->
-        <div class="flex items-center gap-1.5 ml-1">
+        <!-- Row 1 Action Icons -->
+        <div class="flex items-center gap-1 ml-0.5">
           <!-- 恢复按钮 -->
           <button
             v-if="account.session_expired"
@@ -456,17 +464,7 @@ async function handleDetectTier() {
 
           <button
             type="button"
-            class="p-1 text-gray-400 hover:text-brand-600 hover:bg-gray-100 rounded-lg transition-colors cursor-pointer"
-            :class="{ 'text-brand-600 bg-brand-50': modelsExpanded }"
-            title="展开/收起模型今日配额明细"
-            @click="modelsExpanded = !modelsExpanded"
-          >
-            <Layers class="w-3.5 h-3.5" />
-          </button>
-
-          <button
-            type="button"
-            class="p-1 text-gray-300 hover:text-rose-600 hover:bg-rose-50 rounded-lg transition-colors cursor-pointer border-l border-gray-100 pl-1.5 ml-1"
+            class="p-1 text-gray-300 hover:text-rose-600 hover:bg-rose-50 rounded-lg transition-colors cursor-pointer border-l border-gray-100 pl-1.5 ml-0.5"
             title="删除此子账号"
             @click="emit('delete')"
           >
@@ -474,6 +472,70 @@ async function handleDetectTier() {
           </button>
         </div>
       </div>
+    </div>
+
+    <!-- Row 2: Routing Scope, Per-Model Scope & Concurrency Bar -->
+    <div class="mt-2 pt-2 border-t border-gray-100 flex items-center justify-between gap-2 flex-wrap">
+      <div class="flex items-center gap-2 flex-wrap">
+        <!-- Route Scope Toggle (用途: 通用 / 仅本地 / 仅中转) -->
+        <div
+          class="inline-flex items-center rounded-lg overflow-hidden border border-gray-200 bg-white shrink-0"
+          :class="{ 'opacity-50 pointer-events-none': savingRouteScope }"
+          title="设定该账号额度仅供本地直连、仅供中转站，还是两边通用"
+        >
+          <span class="px-2 py-0.5 text-[10px] font-medium text-gray-400 bg-gray-50 border-r border-gray-200 select-none">用途</span>
+          <button
+            type="button"
+            class="px-2.5 py-0.5 text-[11px] font-medium cursor-pointer transition-colors"
+            :class="currentRouteScope === 'both' ? 'bg-gray-700 text-white' : 'text-gray-500 hover:bg-gray-50'"
+            @click="handleSetRouteScope('both')"
+          >通用</button>
+          <button
+            type="button"
+            class="px-2.5 py-0.5 text-[11px] font-medium cursor-pointer transition-colors border-l border-gray-200"
+            :class="currentRouteScope === 'local' ? 'bg-purple-600 text-white' : 'text-gray-500 hover:bg-gray-50'"
+            @click="handleSetRouteScope('local')"
+          >仅本地</button>
+          <button
+            type="button"
+            class="px-2.5 py-0.5 text-[11px] font-medium cursor-pointer transition-colors border-l border-gray-200"
+            :class="currentRouteScope === 'relay' ? 'bg-blue-600 text-white' : 'text-gray-500 hover:bg-gray-50'"
+            @click="handleSetRouteScope('relay')"
+          >仅中转</button>
+        </div>
+
+        <!-- Per-Model Route Scope & Quota Expand Button -->
+        <button
+          type="button"
+          class="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-lg border text-[11px] font-medium transition-colors cursor-pointer shrink-0"
+          :class="
+            modelsExpanded
+              ? 'bg-brand-50 text-brand-700 border-brand-200'
+              : modelScopeCount > 0
+                ? 'bg-purple-50 text-purple-700 border-purple-200 hover:bg-purple-100'
+                : 'bg-gray-50 text-gray-600 border-gray-200 hover:bg-gray-100 hover:text-brand-600'
+          "
+          title="展开/收起各模型今日配额，并可按单个模型分别设定仅本地/仅中转/通用"
+          @click="modelsExpanded = !modelsExpanded"
+        >
+          <Layers class="w-3 h-3" />
+          <span>{{ modelScopeCount > 0 ? `模型用途 (${modelScopeCount})` : '按模型设用途' }}</span>
+        </button>
+      </div>
+
+      <!-- Concurrency Button (click to edit per-account concurrency) -->
+      <button
+        type="button"
+        class="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-lg border text-[11px] font-mono font-semibold shrink-0 transition-all hover:shadow-xs hover:ring-2 hover:ring-indigo-400/35 cursor-pointer"
+        :class="[concurrencyBadge.cls, { 'ring-2 ring-purple-400/60': editingConcurrency, 'opacity-50 cursor-wait': savingConcurrency }]"
+        :title="concurrencyBadge.title"
+        :disabled="savingConcurrency"
+        @click="startEditConcurrency"
+      >
+        <Gauge class="w-3 h-3" />
+        <span>{{ concurrencyBadge.label }}</span>
+        <Edit2 class="w-2.5 h-2.5 opacity-75 ml-0.5" />
+      </button>
     </div>
 
     <!-- Inline Per-Account Concurrency Editor -->

@@ -793,6 +793,95 @@ def get_model_aliases() -> dict[str, str]:
         return dict(_config().get("model_aliases") or {})
 
 
+def get_key_model_aliases(api_key: str) -> dict[str, str]:
+    """返回单个密钥自己的自定义模型别名覆写（不含全局默认）。"""
+    kid = key_id(api_key)
+    if not kid or kid == _CONFIG_KEY:
+        return {}
+    with _LOCK:
+        item = _DATA.get(kid)
+        if not isinstance(item, dict):
+            return {}
+        return dict(item.get("model_aliases") or {})
+
+
+def resolve_model_aliases(api_key: str | None = None) -> dict[str, str]:
+    """解析指定密钥最终生效的模型别名映射（单密钥覆写优先于全局；覆写为原模型名则强制恢复原名）。"""
+    with _LOCK:
+        eff = dict(_config().get("model_aliases") or {})
+        if api_key:
+            kid = key_id(api_key)
+            item = _DATA.get(kid) if kid and kid != _CONFIG_KEY else None
+            if isinstance(item, dict):
+                personal = item.get("model_aliases") or {}
+                if isinstance(personal, dict):
+                    for real_base, alias in personal.items():
+                        rb = _base_model(str(real_base or "").strip())
+                        al = str(alias or "").strip()
+                        if not rb:
+                            continue
+                        if not al or al == rb:
+                            eff.pop(rb, None)
+                        else:
+                            eff[rb] = al
+        return eff
+
+
+def set_key_model_aliases(
+    api_key: str, aliases: dict[str, Any], *, merge: bool = False
+) -> dict[str, str]:
+    """保存单个密钥的自定义模型显示名覆写；空字符串/None 表示取消覆写并跟随全局默认。"""
+    if not isinstance(aliases, dict):
+        raise ValueError("model_aliases 必须是对象")
+    kid = key_id(api_key)
+    if not kid or kid == _CONFIG_KEY:
+        raise ValueError("无效的密钥")
+    now_ts = time.time()
+    with _LOCK:
+        item = _slot(kid, key_preview(api_key), now_ts=now_ts)
+        global_map = dict(_config().get("model_aliases") or {})
+        personal_map = dict(item.get("model_aliases") or {}) if merge else {}
+        for k, v in aliases.items():
+            real_base = _base_model(str(k or "").strip())
+            if not real_base or real_base == "查询额度":
+                continue
+            alias = str(v or "").strip() if v is not None else ""
+            if not alias:
+                personal_map.pop(real_base, None)
+                continue
+            if alias == "查询额度":
+                raise ValueError("不能将模型重命名为系统保留名「查询额度」")
+            if alias.startswith(_ALIAS_PREFIXES) or alias.endswith(_ALIAS_SUFFIXES):
+                raise ValueError(f"自定义名称「{alias}」不能以抗截断-/流式扛截断-开头或以-缓存结尾")
+            if alias == real_base and real_base not in global_map:
+                personal_map.pop(real_base, None)
+            else:
+                personal_map[real_base] = alias
+
+        # 校验该密钥最终生效的映射不存在重名冲突
+        eff = dict(global_map)
+        for rb, al in personal_map.items():
+            if al == rb:
+                eff.pop(rb, None)
+            else:
+                eff[rb] = al
+        seen: dict[str, str] = {}
+        for rb, al in eff.items():
+            if al in seen and seen[al] != rb:
+                raise ValueError(f"自定义名称「{al}」重复（与 {seen[al]} 冲突）")
+            seen[al] = rb
+
+        if personal_map:
+            item["model_aliases"] = personal_map
+        else:
+            item.pop("model_aliases", None)
+        item["updated_at"] = now_ts
+        _mark_dirty_locked()
+        result = dict(personal_map)
+    flush()
+    return result
+
+
 def set_model_aliases(aliases: dict[str, Any], *, merge: bool = False) -> dict[str, str]:
     """保存自定义模型显示名映射（真实基础模型名 -> 自定义名）；禁止重名或保留字。"""
     if not isinstance(aliases, dict):
@@ -1170,6 +1259,7 @@ def migrate_key(
             _DATA[new_kid] = {
                 "default": old_item.get("default"),
                 "models": dict(old_item.get("models") or {}),
+                "model_aliases": dict(old_item.get("model_aliases") or {}),
                 "used": {} if reset_used else dict(old_item.get("used") or {}),
                 "refresh": _normalize_quota_refresh(old_item.get("refresh"), allow_inherit=True),
                 "last_refresh_at": now_ts if reset_used else (old_item.get("last_refresh_at") or now_ts),
@@ -1218,18 +1308,20 @@ def summary(
         item_snap = {
             "default": item.get("default"),
             "models": dict(item["models"]),
+            "model_aliases": dict(item.get("model_aliases") or {}),
             "used": dict(item["used"]),
             "preview": item.get("preview") or "",
         }
         cfg_snap = {
             "model_defaults": dict(cfg["model_defaults"]),
+            "model_aliases": dict(cfg.get("model_aliases") or {}),
             "fallback_default": int(cfg["fallback_default"]),
         }
     if dirty:
         flush()
 
     models: set[str] = set()
-    for m in list(item_snap["models"].keys()) + list(item_snap["used"].keys()):
+    for m in list(item_snap["models"].keys()) + list(item_snap["used"].keys()) + list(item_snap["model_aliases"].keys()):
         models.add(_base_model(m))
     if known_models:
         for m in known_models:
@@ -1241,6 +1333,14 @@ def summary(
         if item_snap.get("default") is not None
         else fallback
     )
+    global_aliases = cfg_snap["model_aliases"]
+    personal_aliases = item_snap["model_aliases"]
+    eff_aliases = dict(global_aliases)
+    for rb, al in personal_aliases.items():
+        if not al or al == rb:
+            eff_aliases.pop(rb, None)
+        else:
+            eff_aliases[rb] = al
 
     rows = []
     for m in sorted(models):
@@ -1249,6 +1349,10 @@ def summary(
         rows.append(
             {
                 "model": m,
+                "alias": personal_aliases.get(m, ""),
+                "global_alias": global_aliases.get(m, ""),
+                "effective_alias": eff_aliases.get(m, ""),
+                "display_model": apply_model_alias(m, eff_aliases),
                 "quota": q,
                 "used": u,
                 "remaining": (UNLIMITED if q == UNLIMITED else max(0, q - u)),
@@ -1261,6 +1365,9 @@ def summary(
         "preview": item_snap["preview"],
         "default": eff_default,
         "model_defaults": cfg_snap["model_defaults"],
+        "model_aliases": personal_aliases,
+        "global_model_aliases": global_aliases,
+        "effective_model_aliases": eff_aliases,
         "fallback_default": fallback,
         "refresh": refresh_info,
         "rows": rows,

@@ -110,6 +110,24 @@ export const accountsApi = {
     })
   },
 
+  updateRouteScope(id: string, routeScope: 'both' | 'local' | 'relay'): Promise<Account> {
+    return request<Account>(`/api/accounts/${id}/route-scope`, {
+      method: 'PUT',
+      body: JSON.stringify({ route_scope: routeScope }),
+    })
+  },
+
+  updateModelRouteScope(
+    id: string,
+    model: string,
+    routeScope: 'both' | 'local' | 'relay' | null,
+  ): Promise<Account> {
+    return request<Account>(`/api/accounts/${id}/model-route-scope`, {
+      method: 'PUT',
+      body: JSON.stringify({ model, route_scope: routeScope }),
+    })
+  },
+
   importCookies(req: ImportCookiesRequest): Promise<ImportCookiesResponse> {
     return request<ImportCookiesResponse>('/api/accounts/import-cookies', {
       method: 'POST',
